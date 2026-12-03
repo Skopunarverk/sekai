@@ -1,21 +1,32 @@
 //! Deterministic human-geography generation stages built read-only atop `AtlasTerrainArtifact`.
 
+mod gravity;
 mod habitat;
+mod routing;
+mod settlements;
 
 use std::sync::Arc;
 
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::engine::{
-    Artifact, ArtifactError, ArtifactKey, ArtifactValidationError, BuildArtifacts, Diagnostic,
-    GraphError, Stage, StageError, StageGraph, StageGraphBuilder, StageId, StageInputs, StageRng,
+    Artifact, ArtifactError, ArtifactKey, ArtifactValidationError, BuildArtifacts,
+    BuildCancellation, Diagnostic, GraphError, Stage, StageError, StageGraph, StageGraphBuilder,
+    StageId, StageInputs, StageRng,
 };
 use crate::generators::natural::{
     AtlasMetallogenicEnvStage, AtlasTerrainArtifact, AtlasTerrainRequestArtifact, AtlasTerrainStage,
 };
-use crate::world::human::{HabitatSnapshot, HUMAN_HABITAT_MODEL_VERSION};
+use crate::world::human::{
+    HabitatSnapshot, RouteNetworkInput, SettlementRouteSnapshot, SettlementRouteValidationError,
+    HUMAN_HABITAT_MODEL_VERSION, HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_RIVER_DISCHARGE_M3_S,
+};
+use crate::world::natural::AtlasTerrainSnapshot;
 
+pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};
+pub use routing::{build_route_network, RouteBuildError};
 
 /// Validated M1 human-geography base artifact.
 ///
@@ -120,8 +131,226 @@ impl Stage for HabitatStage {
     }
 }
 
-/// Composed Civ Atlas world graph combining the untouched natural terrain stage
-/// with the parallel M1 human-geography base stage.
+/// Errors returned while generating the M2 [`SettlementRouteSnapshot`].
+#[derive(Debug, Error)]
+pub enum SettlementRouteGenerationError {
+    /// Generation stopped because the caller cancelled the build.
+    #[error("settlement-route generation cancelled")]
+    Cancelled,
+    /// Pure spherical route builder failed.
+    #[error("route building failed: {0}")]
+    Routing(#[from] RouteBuildError),
+    /// Brandes gravity classifier failed conservation checks.
+    #[error("gravity classification failed: {0}")]
+    Gravity(#[from] GravityClassificationError),
+    /// Produced snapshot failed domain or cross-layer validation.
+    #[error("settlement-route validation failed: {0}")]
+    Validation(#[from] SettlementRouteValidationError),
+}
+
+/// Pure M2 generator composing M2-A placement, M2-B decoupled spherical routing,
+/// and M2-C Brandes gravity classification on truth layer T.
+pub struct SettlementRouteGenerator;
+
+impl SettlementRouteGenerator {
+    /// Generates settlements, tiered macro roads, and gravity metrics from published
+    /// [`AtlasTerrainSnapshot`] and M1 [`HabitatSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettlementRouteGenerationError`] on cancellation, routing error,
+    /// gravity conservation error, or snapshot validation error.
+    pub fn generate(
+        atlas: &AtlasTerrainSnapshot,
+        habitat: &HabitatSnapshot,
+        root_seed: u64,
+        cancellation: &BuildCancellation,
+    ) -> Result<SettlementRouteSnapshot, SettlementRouteGenerationError> {
+        if cancellation.is_cancelled() {
+            return Err(SettlementRouteGenerationError::Cancelled);
+        }
+
+        // M2-A: Geographic settlement placement + catchment weights + major hubs.
+        let placed = settlements::place_settlements(atlas, habitat, root_seed, cancellation)
+            .map_err(|()| SettlementRouteGenerationError::Cancelled)?;
+
+        // Bind published major river reaches (Q >= 1,500 m^3/s) onto their canonical undirected edges.
+        let surface = atlas.surface();
+        let edges = surface.edges();
+        let cells = surface.cells();
+        let mut major_river_edge_q = vec![0.0_f64; edges.len()];
+        for reach in atlas.rivers() {
+            if reach.mean_discharge_m3_s < MAJOR_RIVER_DISCHARGE_M3_S {
+                continue;
+            }
+            let u = reach.from_cell as usize;
+            let v = reach.to_cell as usize;
+            if u >= cells.len() || v >= cells.len() {
+                continue;
+            }
+            for &eid in &cells[u].boundary_edges {
+                let ei = eid.raw() as usize;
+                let e = &edges[ei];
+                let other = if e.cells[0].raw() as usize == u {
+                    e.cells[1].raw() as usize
+                } else {
+                    e.cells[0].raw() as usize
+                };
+                if other == v {
+                    major_river_edge_q[ei] = major_river_edge_q[ei].max(reach.mean_discharge_m3_s);
+                    break;
+                }
+            }
+        }
+
+        // M2-B: Pure decoupled spherical route-network engine.
+        let input = RouteNetworkInput {
+            cities: &placed.seeds,
+            edge_cost: habitat.land_edge_cost(),
+            major_river_edge_q: &major_river_edge_q,
+        };
+        let network = build_route_network(surface, &input, cancellation)?;
+
+        // M2-C: Brandes gravity flow + fixed-hub 3-tier closure + one-way city tiers.
+        let classified = gravity::classify_by_gravity(
+            &placed.seeds,
+            &placed.city_component,
+            &placed.is_natural_harbor,
+            &placed.is_pass_town,
+            &network,
+        )?;
+
+        let snapshot = SettlementRouteSnapshot::try_new(
+            *atlas.fingerprint(),
+            *habitat.fingerprint(),
+            cells.len(),
+            classified.settlements,
+            classified.routes,
+        )?;
+        snapshot.validate_against(atlas, habitat)?;
+        Ok(snapshot)
+    }
+}
+
+/// Validated M2 settlements and macro road-network artifact.
+///
+/// Hand-implements [`Serialize`] to emit identity `(KEY, version, fingerprint)` only,
+/// matching `AtlasTerrainArtifact` and `HabitatArtifact`.
+#[derive(Debug)]
+pub struct SettlementRouteArtifact {
+    snapshot: SettlementRouteSnapshot,
+}
+
+impl Serialize for SettlementRouteArtifact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            Self::KEY.as_str(),
+            HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION,
+            self.snapshot.fingerprint(),
+        )
+            .serialize(serializer)
+    }
+}
+
+impl SettlementRouteArtifact {
+    /// Wraps an already-validated [`SettlementRouteSnapshot`].
+    pub(crate) fn new(snapshot: SettlementRouteSnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    /// Borrows the authoritative M2 settlement-route snapshot.
+    pub const fn snapshot(&self) -> &SettlementRouteSnapshot {
+        &self.snapshot
+    }
+}
+
+impl Artifact for SettlementRouteArtifact {
+    const KEY: ArtifactKey = ArtifactKey::new("human.settlement-routes-current");
+
+    fn validate(&self) -> Result<(), ArtifactValidationError> {
+        self.snapshot.validate().map_err(|e| {
+            ArtifactValidationError::new("human.invalid-settlement-routes", e.to_string())
+        })
+    }
+}
+
+/// Read-only upstream dependencies of [`SettlementRouteStage`].
+pub struct SettlementRouteStageInputs {
+    atlas: Arc<AtlasTerrainArtifact>,
+    habitat: Arc<HabitatArtifact>,
+}
+
+impl StageInputs for SettlementRouteStageInputs {
+    fn dependencies() -> &'static [ArtifactKey] {
+        &[AtlasTerrainArtifact::KEY, HabitatArtifact::KEY]
+    }
+
+    fn load(artifacts: &BuildArtifacts) -> Result<Self, ArtifactError> {
+        Ok(Self {
+            atlas: artifacts.get::<AtlasTerrainArtifact>()?,
+            habitat: artifacts.get::<HabitatArtifact>()?,
+        })
+    }
+}
+
+/// Engine stage producing [`SettlementRouteArtifact`] from published natural and M1 artifacts.
+#[derive(Debug, Default)]
+pub struct SettlementRouteStage;
+
+impl Stage for SettlementRouteStage {
+    type Inputs = SettlementRouteStageInputs;
+    type Output = SettlementRouteArtifact;
+
+    fn id(&self) -> StageId {
+        StageId::new("human.settlement-routes-current")
+    }
+
+    fn version(&self) -> u32 {
+        HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION
+    }
+
+    fn namespace(&self) -> &'static str {
+        "sekai.human"
+    }
+
+    fn run(
+        &self,
+        inputs: Self::Inputs,
+        rng: &mut StageRng,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<Self::Output, StageError> {
+        let cancellation = rng.cancellation_signal();
+        let root_seed = u64::from(
+            inputs
+                .atlas
+                .snapshot()
+                .fine_terrain()
+                .coarse_terrain()
+                .params()
+                .seed,
+        );
+        let snapshot = SettlementRouteGenerator::generate(
+            inputs.atlas.snapshot(),
+            inputs.habitat.snapshot(),
+            root_seed,
+            &cancellation,
+        )
+        .map_err(|error| {
+            StageError::new(
+                if cancellation.is_cancelled() {
+                    "engine.cancelled"
+                } else {
+                    "human.settlement-routes-generation-failed"
+                },
+                error.to_string(),
+            )
+        })?;
+        Ok(SettlementRouteArtifact::new(snapshot))
+    }
+}
+
+/// Composed Civ Atlas world graph combining untouched natural stages
+/// with the parallel M1 (`HabitatStage`) and M2 (`SettlementRouteStage`) stages.
 ///
 /// Leaving `generators::natural::atlas_terrain_graph` unmodified prevents any
 /// reverse dependency from `natural` into `human`.
@@ -135,6 +364,7 @@ pub fn civ_atlas_world_graph() -> Result<StageGraph, GraphError> {
         .stage(AtlasTerrainStage)
         .stage(AtlasMetallogenicEnvStage)
         .stage(HabitatStage)
+        .stage(SettlementRouteStage)
         .build()
 }
 
@@ -143,14 +373,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civ_atlas_world_graph_contains_natural_and_human_habitat_stages() {
+    fn civ_atlas_world_graph_contains_natural_and_human_m1_m2_stages() {
         let graph = civ_atlas_world_graph().expect("composed Civ Atlas graph");
         let stages: Vec<(&str, &str, u32)> = graph
             .descriptors()
             .iter()
             .map(|d| (d.namespace(), d.id().as_str(), d.version()))
             .collect();
-        assert_eq!(stages.len(), 3);
+        assert_eq!(stages.len(), 4);
         assert_eq!(stages[0].0, "sekai.civ-atlas");
         assert_eq!(stages[0].1, "natural.atlas-terrain-current");
         assert!(stages.contains(&(
@@ -158,8 +388,99 @@ mod tests {
             "human.habitat-current",
             HUMAN_HABITAT_MODEL_VERSION
         )));
+        assert!(stages.contains(&(
+            "sekai.human",
+            "human.settlement-routes-current",
+            HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION
+        )));
         assert!(stages
             .iter()
             .any(|stage| stage.1 == "natural.atlas-metallogenic-env"));
+    }
+
+    #[test]
+    #[ignore = "Release verification on canonical Atlas seeds 42 and 27276201"]
+    fn m1_m2_release_verification_on_canonical_seeds() {
+        use crate::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
+        use crate::world::human::{RouteTier, SettlementTier};
+        use crate::world::natural::NaturalQualityProfile;
+
+        for seed in [42u32, 27_276_201u32] {
+            let mut req = AtlasTerrainRequest::default();
+            req.author.seed = seed;
+            req.quality = NaturalQualityProfile::Standard;
+            let cancel = BuildCancellation::new();
+            let atlas = AtlasTerrainGenerator::generate(&req, &cancel).expect("atlas");
+            let t0 = std::time::Instant::now();
+            let habitat = HabitatGenerator::generate(atlas.snapshot(), &cancel).expect("habitat");
+            let m1_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = std::time::Instant::now();
+            let sr = SettlementRouteGenerator::generate(
+                atlas.snapshot(),
+                &habitat,
+                u64::from(seed),
+                &cancel,
+            )
+            .expect("settlement routes");
+            let m2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            sr.validate_against(atlas.snapshot(), &habitat)
+                .expect("cross-layer validate");
+
+            let metros = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.tier == SettlementTier::Metropolis)
+                .count();
+            let regionals = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.tier == SettlementTier::RegionalCenter)
+                .count();
+            let towns = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.tier == SettlementTier::Town)
+                .count();
+            let pass_towns = sr.settlements().iter().filter(|s| s.is_pass_town).count();
+
+            let mut len_trunk = 0.0_f64;
+            let mut len_reg = 0.0_f64;
+            let mut len_loc = 0.0_f64;
+            for r in sr.routes() {
+                match r.tier {
+                    RouteTier::Trunk => len_trunk += f64::from(r.length_km),
+                    RouteTier::Regional => len_reg += f64::from(r.length_km),
+                    RouteTier::Local => len_loc += f64::from(r.length_km),
+                }
+            }
+            let total_len = (len_trunk + len_reg + len_loc).max(1.0);
+            println!(
+                "M1+M2 seed={} m1_ms={:.2} m2_ms={:.2} total_ms={:.2} cities={} (M={}, RC={}, T={}, pass_towns={}) segs={} shares=({:.1}%/{:.1}%/{:.1}%)",
+                seed,
+                m1_ms,
+                m2_ms,
+                m1_ms + m2_ms,
+                sr.settlements().len(),
+                metros,
+                regionals,
+                towns,
+                pass_towns,
+                sr.routes().len(),
+                100.0 * len_trunk / total_len,
+                100.0 * len_reg / total_len,
+                100.0 * len_loc / total_len,
+            );
+
+            assert!(sr.settlements().len() >= 300);
+            assert!(metros >= 5);
+            assert!(len_trunk > 0.0 && len_reg > 0.0 && len_loc > 0.0);
+
+            // Verify identity-only artifact serialization stays compact.
+            let artifact = SettlementRouteArtifact::new(sr);
+            let json = serde_json::to_vec(&artifact).expect("identity json");
+            assert!(json.len() < 256);
+        }
     }
 }
