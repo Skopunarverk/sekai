@@ -57,19 +57,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
       - run: cargo test --all-targets --all-features --no-fail-fast
+      - run: cargo test --manifest-path crates/civ-atlas-terrain/Cargo.toml --all-targets --no-fail-fast
 
   field_display_gpu:
     name: Field display GPU reference
     runs-on: ubuntu-latest
     env:
-      SEKAI_REQUIRE_FIELD_GPU: "1"
+      SEKAI_REQUIRE_SPHERICAL_GPU: "1"
       WGPU_BACKEND: vulkan
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-      - run: cargo test --lib gpu::field::renderer::tests::offscreen_scalar_and_category_match_cpu_reference -- --exact
+      - name: Run offscreen spherical GPU color parity test
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(cargo test --lib gpu::spherical::renderer::tests::offscreen_map_and_unlit_globe_scalar_and_category_match_cpu_colors -- --exact 2>&1 | tee /dev/stderr)"
+          if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' <<<"$output"; then
+            echo "ERROR: expected at least 1 GPU reference test to run and pass" >&2
+            exit 1
+          fi
 
   fmt:
     name: Rustfmt
@@ -91,6 +100,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --manifest-path crates/civ-atlas-terrain/Cargo.toml --all-targets -- -D warnings
 
   trunk:
     name: trunk
@@ -208,7 +218,7 @@ jobs:
 
   release:
     name: Formal Release
-    needs: [check, check_wasm, fmt, clippy, trunk, build]
+    needs: [check, check_wasm, test, field_display_gpu, fmt, clippy, trunk, build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -12,6 +12,8 @@
 //! - Fantasy species, target quotas, noise modulation amplitudes, and gameplay
 //!   reserve/size indices are explicitly declared author priors.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -826,17 +828,14 @@ pub enum MineralLayerValidationError {
     InvalidValue,
     #[error("deposit references out-of-bounds species {species_index} or cell {cell}")]
     OutOfBoundsDeposit { species_index: usize, cell: u32 },
+    #[error("display catalog does not match the snapshot's generation-affecting fields")]
+    GenerationCatalogMismatch,
 }
 
-/// Published or preview mineral distribution layer on an Atlas world.
-///
-/// Engine-published artifacts carry `fingerprint = Some(...)`; transient UI drag
-/// previews carry `fingerprint = None` and are never exposed to downstream stages.
-#[derive(Debug, Clone)]
-pub struct MineralLayerSnapshot {
+#[derive(Debug)]
+struct MineralLayerData {
     cell_count: usize,
-    fingerprint: Option<[u8; 32]>,
-    catalog: MineralCatalogSpec,
+    generation_hash: [u8; 32],
     deposits: Vec<MineralDeposit>,
     species_counts: Vec<u32>,
     /// Whole-cell effective potential `f_domain * S` per species, length `cell_count`.
@@ -845,6 +844,22 @@ pub struct MineralLayerSnapshot {
     combined_potential: Vec<f32>,
     /// Sorted lookup `(cell_raw, deposit_index)` for fast O(log N) hover inspection.
     deposits_by_cell: Vec<(u32, usize)>,
+}
+
+/// Published or preview mineral distribution layer on an Atlas world.
+///
+/// Engine-published artifacts carry `fingerprint = Some(...)`; transient UI drag
+/// previews with regenerated geometry carry `fingerprint = None` and are never exposed
+/// to downstream stages.
+///
+/// Heavy per-cell buffers and deposit tables live behind an internal `Arc` so cloning
+/// or rebinding presentation-only catalog metadata (`preset`, `name`, `category`,
+/// `color_srgb`) runs in O(1) without copying per-cell arrays.
+#[derive(Debug, Clone)]
+pub struct MineralLayerSnapshot {
+    fingerprint: Option<[u8; 32]>,
+    catalog: MineralCatalogSpec,
+    data: Arc<MineralLayerData>,
 }
 
 impl MineralLayerSnapshot {
@@ -905,62 +920,89 @@ impl MineralLayerSnapshot {
             deposits_by_cell.push((dep.cell.raw(), idx));
         }
         deposits_by_cell.sort_unstable();
+        let generation_hash = catalog.generation_hash();
         Ok(Self {
-            cell_count,
             fingerprint,
             catalog,
-            deposits,
-            species_counts,
-            species_suitability,
-            combined_potential,
-            deposits_by_cell,
+            data: Arc::new(MineralLayerData {
+                cell_count,
+                generation_hash,
+                deposits,
+                species_counts,
+                species_suitability,
+                combined_potential,
+                deposits_by_cell,
+            }),
+        })
+    }
+
+    /// Returns a snapshot sharing the same immutable deposit and suitability buffers in
+    /// O(1) while replacing presentation-only catalog metadata (`preset`, `name`,
+    /// `category`, `color_srgb`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MineralLayerValidationError::GenerationCatalogMismatch`] if `catalog`
+    /// is invalid or differs in any generation-affecting field.
+    pub fn with_display_catalog(
+        &self,
+        catalog: MineralCatalogSpec,
+    ) -> Result<Self, MineralLayerValidationError> {
+        if catalog.validate().is_err() || catalog.generation_hash() != self.data.generation_hash {
+            return Err(MineralLayerValidationError::GenerationCatalogMismatch);
+        }
+        Ok(Self {
+            fingerprint: self.fingerprint,
+            catalog,
+            data: Arc::clone(&self.data),
         })
     }
 
     /// Number of authoritative surface cells covered by this snapshot.
-    pub const fn cell_count(&self) -> usize {
-        self.cell_count
+    pub fn cell_count(&self) -> usize {
+        self.data.cell_count
     }
 
-    /// Engine artifact fingerprint (`None` for transient UI drag previews).
+    /// Engine artifact fingerprint (`None` for regenerated transient UI drag previews).
     pub const fn fingerprint(&self) -> Option<[u8; 32]> {
         self.fingerprint
     }
 
-    /// Catalog specification used to generate this snapshot.
+    /// Catalog specification paired with this snapshot.
     pub const fn catalog(&self) -> &MineralCatalogSpec {
         &self.catalog
     }
 
     /// All placed mineral deposits.
     pub fn deposits(&self) -> &[MineralDeposit] {
-        &self.deposits
+        &self.data.deposits
     }
 
     /// Placed deposit counts indexed by species index.
     pub fn species_counts(&self) -> &[u32] {
-        &self.species_counts
+        &self.data.species_counts
     }
 
     /// Effective whole-cell potential (`f_domain * S`) for one species.
     pub fn species_suitability(&self, species_index: usize) -> Option<&[f32]> {
-        self.species_suitability
+        self.data
+            .species_suitability
             .get(species_index)
             .map(Vec::as_slice)
     }
 
     /// Per-cell maximum effective potential across all enabled species.
     pub fn combined_potential(&self) -> &[f32] {
-        &self.combined_potential
+        &self.data.combined_potential
     }
 
     /// Computes per-cell maximum effective potential restricted to enabled species
     /// matching `category`.
     pub fn combined_potential_for_category(&self, category: MineralCategory) -> Vec<f32> {
-        let mut out = vec![0.0_f32; self.cell_count];
+        let mut out = vec![0.0_f32; self.data.cell_count];
         for (s_idx, spec) in self.catalog.species.iter().enumerate() {
             if spec.enabled && spec.category == category {
-                for (dst, &v) in out.iter_mut().zip(&self.species_suitability[s_idx]) {
+                for (dst, &v) in out.iter_mut().zip(&self.data.species_suitability[s_idx]) {
                     if v > *dst {
                         *dst = v;
                     }
@@ -973,13 +1015,16 @@ impl MineralLayerSnapshot {
     /// Returns all placed deposits hosted in `cell`.
     pub fn deposits_at_cell(&self, cell: CellId) -> Vec<&MineralDeposit> {
         let raw = cell.raw();
-        let start = self.deposits_by_cell.partition_point(|&(c, _)| c < raw);
+        let start = self
+            .data
+            .deposits_by_cell
+            .partition_point(|&(c, _)| c < raw);
         let mut out = Vec::new();
-        for &(c, idx) in &self.deposits_by_cell[start..] {
+        for &(c, idx) in &self.data.deposits_by_cell[start..] {
             if c != raw {
                 break;
             }
-            out.push(&self.deposits[idx]);
+            out.push(&self.data.deposits[idx]);
         }
         out
     }
@@ -995,6 +1040,7 @@ impl MineralLayerSnapshot {
     ) -> Vec<(usize, f32)> {
         let idx = cell.raw() as usize;
         let mut items: Vec<(usize, f32)> = self
+            .data
             .species_suitability
             .iter()
             .enumerate()
@@ -1487,5 +1533,84 @@ mod tests {
         // Changing target_count DOES change generation hash.
         b.species[0].target_count += 1;
         assert_ne!(a.generation_hash(), b.generation_hash());
+    }
+
+    #[test]
+    fn with_display_catalog_shares_buffers_updates_cosmetic_queries_and_rejects_gen_changes() {
+        let base_catalog = MineralCatalogSpec::from_preset(MineralPreset::RealisticEarth);
+        let species_len = base_catalog.species.len();
+        let cell_count = 4usize;
+        let mut suitability = vec![vec![0.0_f32; cell_count]; species_len];
+        suitability[0] = vec![0.85, 0.20, 0.10, 0.0];
+        let deposit = MineralDeposit {
+            species_index: 0,
+            species_id: base_catalog.species[0].id.clone(),
+            cell: CellId::from_raw(0),
+            position: UnitVector3::new(1.0, 0.0, 0.0).unwrap(),
+            suitability: 0.85,
+            grade: MineralGrade::Rich,
+            size_index: 1.0,
+            dominant_genesis: MineralGenesis::CratonShield,
+        };
+        let fp = [0xAB_u8; 32];
+        let base = MineralLayerSnapshot::new(
+            cell_count,
+            Some(fp),
+            base_catalog.clone(),
+            vec![deposit],
+            suitability,
+        )
+        .unwrap();
+
+        let mut restyled_catalog = base_catalog.clone();
+        restyled_catalog.preset = MineralPreset::FantasyWorld;
+        restyled_catalog.species[0].name = "Review edit".into();
+        restyled_catalog.species[0].color_srgb = [1, 2, 3];
+        restyled_catalog.species[0].category = MineralCategory::Fantasy;
+
+        let restyled = base.with_display_catalog(restyled_catalog).unwrap();
+        assert_eq!(restyled.fingerprint(), Some(fp));
+        assert_eq!(restyled.deposits(), base.deposits());
+        assert!(std::ptr::eq(
+            restyled.combined_potential().as_ptr(),
+            base.combined_potential().as_ptr()
+        ));
+        assert!(std::ptr::eq(
+            restyled.species_suitability(0).unwrap().as_ptr(),
+            base.species_suitability(0).unwrap().as_ptr()
+        ));
+        assert_eq!(restyled.catalog().species[0].name, "Review edit");
+        assert_eq!(restyled.catalog().species[0].color_srgb, [1, 2, 3]);
+        assert_eq!(
+            restyled.catalog().species[0].category,
+            MineralCategory::Fantasy
+        );
+        assert_eq!(
+            restyled.combined_potential_for_category(MineralCategory::Fantasy)[0],
+            0.85
+        );
+        assert_eq!(
+            restyled.top_potentials_at_cell(
+                CellId::from_raw(0),
+                Some(MineralCategory::Fantasy),
+                0.5,
+                4,
+            ),
+            vec![(0, 0.85)]
+        );
+
+        let mut gen_changed = base_catalog.clone();
+        gen_changed.species[0].target_count += 1;
+        assert!(matches!(
+            base.with_display_catalog(gen_changed),
+            Err(MineralLayerValidationError::GenerationCatalogMismatch)
+        ));
+
+        let mut invalid_name = base_catalog;
+        invalid_name.species[0].name = "   ".into();
+        assert!(matches!(
+            base.with_display_catalog(invalid_name),
+            Err(MineralLayerValidationError::GenerationCatalogMismatch)
+        ));
     }
 }

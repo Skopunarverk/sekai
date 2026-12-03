@@ -1001,6 +1001,21 @@ enum StudioSidebarTab {
     Inspect,
 }
 
+/// Engine-published mineral layer paired with current presentation metadata.
+struct PublishedMineralLayer {
+    terrain_fingerprint: [u8; 32],
+    authoring_revision: u64,
+    generation_hash: [u8; 32],
+    layer: Arc<crate::world::natural::MineralLayerSnapshot>,
+}
+
+/// Transient drag preview mineral layer keyed by terrain and generation hash.
+struct PreviewMineralLayer {
+    terrain_fingerprint: [u8; 32],
+    generation_hash: [u8; 32],
+    layer: Arc<crate::world::natural::MineralLayerSnapshot>,
+}
+
 /// A committed authoring session and the current in-memory display resources.
 pub struct TemplateApp {
     world_origin: PersistedWorldOrigin,
@@ -1038,18 +1053,12 @@ pub struct TemplateApp {
     spherical_runtime_error: Option<String>,
     spherical_inspector_cache: SphericalInspectorCache,
     site_climatology: site_climatology::SiteClimatologyPanel,
-    /// Engine-published mineral artifact keyed by `(terrain_fingerprint, authoring_revision)`.
-    published_minerals: Option<(
-        [u8; 32],
-        u64,
-        Arc<crate::generators::natural::AtlasMineralsArtifact>,
-    )>,
-    /// Unfingerprinted transient drag preview keyed by `(terrain_fingerprint, generation_hash)`.
-    preview_minerals: Option<(
-        [u8; 32],
-        [u8; 32],
-        Arc<crate::world::natural::MineralLayerSnapshot>,
-    )>,
+    /// Engine-published mineral layer paired with current presentation metadata.
+    /// Stores the `Arc<MineralLayerSnapshot>` directly so UI redraws share the backing
+    /// buffers in O(1) without cloning per-cell arrays.
+    published_minerals: Option<PublishedMineralLayer>,
+    /// Transient drag preview mineral layer for unapplied UI edits.
+    preview_minerals: Option<PreviewMineralLayer>,
     mineral_view: crate::ui::spherical::MineralViewState,
     mineral_editor: mineral_panel::MineralPanelEditorState,
     mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
@@ -2848,15 +2857,16 @@ impl TemplateApp {
         Ok(())
     }
 
-    /// Returns the active mineral layer for UI rendering: transient drag preview if
-    /// present, otherwise the engine-published `AtlasMineralsArtifact` snapshot.
+    /// Returns the active mineral layer for UI rendering in O(1): transient drag preview
+    /// if present, otherwise the engine-published mineral snapshot paired with current
+    /// presentation metadata.
     fn active_mineral_layer_arc(&self) -> Option<Arc<crate::world::natural::MineralLayerSnapshot>> {
-        if let Some((_, _, preview)) = &self.preview_minerals {
-            return Some(Arc::clone(preview));
+        if let Some(preview) = &self.preview_minerals {
+            return Some(Arc::clone(&preview.layer));
         }
         self.published_minerals
             .as_ref()
-            .map(|(_, _, art)| Arc::new(art.snapshot().clone()))
+            .map(|published| Arc::clone(&published.layer))
     }
 
     /// Synchronizes the engine-published `AtlasMineralsArtifact` against the published
@@ -2881,18 +2891,19 @@ impl TemplateApp {
         };
 
         let rev = self.authoring.revision();
-        let published_matches = self
-            .published_minerals
-            .as_ref()
-            .is_some_and(|(fp, r, _)| *fp == terrain_fp && *r == rev);
+        let published_matches = self.published_minerals.as_ref().is_some_and(|published| {
+            published.terrain_fingerprint == terrain_fp && published.authoring_revision == rev
+        });
         if !published_matches {
             let catalog = self.authoring.draft().mineral_catalog.clone();
+            let gen_hash = catalog.generation_hash();
             let run_result =
-                (|| -> Result<Arc<crate::generators::natural::AtlasMineralsArtifact>, String> {
+                (|| -> Result<Arc<crate::world::natural::MineralLayerSnapshot>, String> {
                     let graph = crate::generators::natural::atlas_minerals_graph()
                         .map_err(|e| e.to_string())?;
                     let req = crate::generators::natural::MineralCatalogRequestArtifact::new(
-                        catalog, root_seed,
+                        catalog.clone(),
+                        root_seed,
                     )
                     .map_err(|e| e.to_string())?;
                     let mut external = crate::engine::ExternalArtifacts::new();
@@ -2910,14 +2921,27 @@ impl TemplateApp {
                             &mut self.stage_cache,
                         )
                         .map_err(|e| e.to_string())?;
-                    outcome
+                    let artifact = outcome
                         .artifacts
                         .get::<crate::generators::natural::AtlasMineralsArtifact>()
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?;
+                    // Stage cache hits reuse the deposit and suitability buffers for cosmetic
+                    // edits (name/color/category/preset); rebind the current catalog in O(1)
+                    // so the UI reflects presentation edits regardless of cache history.
+                    let styled = artifact
+                        .snapshot()
+                        .with_display_catalog(catalog)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Arc::new(styled))
                 })();
             match run_result {
-                Ok(artifact) => {
-                    self.published_minerals = Some((terrain_fp, rev, artifact));
+                Ok(layer) => {
+                    self.published_minerals = Some(PublishedMineralLayer {
+                        terrain_fingerprint: terrain_fp,
+                        authoring_revision: rev,
+                        generation_hash: gen_hash,
+                        layer,
+                    });
                     if self.mineral_view.show_heatmap {
                         self.spherical_canvas_state.mark_overlay_dirty();
                     }
@@ -2937,18 +2961,46 @@ impl TemplateApp {
         if let Some(catalog) = preview_catalog {
             if catalog.validate().is_ok() {
                 let gen_hash = catalog.generation_hash();
-                let preview_matches = self
-                    .preview_minerals
-                    .as_ref()
-                    .is_some_and(|(fp, h, _)| *fp == terrain_fp && *h == gen_hash);
-                if !preview_matches {
-                    if let Ok(layer) = crate::generators::natural::generate_atlas_minerals_preview(
-                        terrain_art.get().snapshot(),
-                        env_art.get().env(),
-                        catalog,
-                        root_seed,
-                    ) {
-                        self.preview_minerals = Some((terrain_fp, gen_hash, Arc::new(layer)));
+                let already_exact = self.preview_minerals.as_ref().is_some_and(|preview| {
+                    preview.terrain_fingerprint == terrain_fp
+                        && preview.generation_hash == gen_hash
+                        && preview.layer.catalog() == catalog
+                });
+                if !already_exact {
+                    let reusable_base = self
+                        .preview_minerals
+                        .as_ref()
+                        .filter(|preview| {
+                            preview.terrain_fingerprint == terrain_fp
+                                && preview.generation_hash == gen_hash
+                        })
+                        .map(|preview| Arc::clone(&preview.layer))
+                        .or_else(|| {
+                            self.published_minerals
+                                .as_ref()
+                                .filter(|published| {
+                                    published.terrain_fingerprint == terrain_fp
+                                        && published.generation_hash == gen_hash
+                                })
+                                .map(|published| Arc::clone(&published.layer))
+                        });
+                    let next_preview = if let Some(base) = reusable_base {
+                        base.with_display_catalog(catalog.clone()).ok()
+                    } else {
+                        crate::generators::natural::generate_atlas_minerals_preview(
+                            terrain_art.get().snapshot(),
+                            env_art.get().env(),
+                            catalog,
+                            root_seed,
+                        )
+                        .ok()
+                    };
+                    if let Some(layer) = next_preview {
+                        self.preview_minerals = Some(PreviewMineralLayer {
+                            terrain_fingerprint: terrain_fp,
+                            generation_hash: gen_hash,
+                            layer: Arc::new(layer),
+                        });
                         if self.mineral_view.show_heatmap {
                             self.spherical_canvas_state.mark_overlay_dirty();
                         }
@@ -6893,6 +6945,93 @@ mod natural_app_tests {
         let rolled_back =
             settle_world_build_stage_cache(working, pending.retained_stage_cache, false);
         assert_eq!(rolled_back.max_entries(), 3);
+    }
+
+    #[test]
+    fn mineral_cosmetic_edits_survive_stage_cache_and_redraws_share_snapshot_arc() {
+        let mut app = TemplateApp::default();
+        edit_inputs(&mut app, |inputs| {
+            inputs.world_pipeline = WorldPipeline::CivAtlas;
+            inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
+            inputs.atlas_shape.cells = *civ_atlas_terrain::TerrainShape::CELLS_RANGE.start();
+        });
+        let candidate = app.build_atlas_candidate_sync().unwrap();
+        let published =
+            PublishedSphericalPresentation::try_new_without_gpu_for_test(candidate).unwrap();
+        app.spherical_presentation
+            .with_resource(|current| *current = Some(published));
+
+        app.sync_mineral_layer();
+        let initial_a = app.active_mineral_layer_arc().expect("published minerals");
+        let initial_b = app.active_mineral_layer_arc().expect("published minerals");
+        assert!(
+            Arc::ptr_eq(&initial_a, &initial_b),
+            "repeated redraw reads must share the published snapshot Arc without deep cloning"
+        );
+        let initial_fp = initial_a.fingerprint();
+        let initial_deposits = initial_a.deposits().to_vec();
+        let initial_buf_ptr = initial_a.combined_potential().as_ptr();
+        let cache_len_after_first = app.stage_cache.len();
+
+        // Cosmetic edits during live preview must reflect immediately (including consecutive edits)
+        // while reusing the backing buffers without regenerating deposits.
+        let mut preview_inputs = app.authoring.draft().clone();
+        preview_inputs.mineral_catalog.species[0].name = "Preview iron".into();
+        preview_inputs.mineral_catalog.species[0].color_srgb = [10, 20, 30];
+        app.input_edit = Some(preview_inputs.clone());
+        app.sync_mineral_layer();
+        let preview_1 = app.active_mineral_layer_arc().expect("preview minerals");
+        assert_eq!(preview_1.catalog().species[0].name, "Preview iron");
+        assert_eq!(preview_1.catalog().species[0].color_srgb, [10, 20, 30]);
+        assert!(std::ptr::eq(
+            preview_1.combined_potential().as_ptr(),
+            initial_buf_ptr
+        ));
+
+        preview_inputs.mineral_catalog.species[0].name = "Review edit".into();
+        preview_inputs.mineral_catalog.species[0].color_srgb = [1, 2, 3];
+        preview_inputs.mineral_catalog.species[0].category =
+            crate::world::natural::MineralCategory::Fantasy;
+        app.input_edit = Some(preview_inputs);
+        app.sync_mineral_layer();
+        let preview_2 = app.active_mineral_layer_arc().expect("updated preview");
+        assert_eq!(preview_2.catalog().species[0].name, "Review edit");
+        assert_eq!(preview_2.catalog().species[0].color_srgb, [1, 2, 3]);
+        assert_eq!(
+            preview_2.catalog().species[0].category,
+            crate::world::natural::MineralCategory::Fantasy
+        );
+        assert!(std::ptr::eq(
+            preview_2.combined_potential().as_ptr(),
+            initial_buf_ptr
+        ));
+
+        // Commit the cosmetic edit: stage_cache hits (no new cache entry, same fingerprint &
+        // deposits & backing buffers), yet published UI layer shows the new name/color/category.
+        app.input_edit = None;
+        edit_inputs(&mut app, |inputs| {
+            inputs.mineral_catalog.species[0].name = "Review edit".into();
+            inputs.mineral_catalog.species[0].color_srgb = [1, 2, 3];
+            inputs.mineral_catalog.species[0].category =
+                crate::world::natural::MineralCategory::Fantasy;
+        });
+        app.sync_mineral_layer();
+        let committed_a = app.active_mineral_layer_arc().expect("committed minerals");
+        let committed_b = app.active_mineral_layer_arc().expect("committed minerals");
+        assert!(Arc::ptr_eq(&committed_a, &committed_b));
+        assert_eq!(app.stage_cache.len(), cache_len_after_first);
+        assert_eq!(committed_a.fingerprint(), initial_fp);
+        assert_eq!(committed_a.deposits(), initial_deposits.as_slice());
+        assert!(std::ptr::eq(
+            committed_a.combined_potential().as_ptr(),
+            initial_buf_ptr
+        ));
+        assert_eq!(committed_a.catalog().species[0].name, "Review edit");
+        assert_eq!(committed_a.catalog().species[0].color_srgb, [1, 2, 3]);
+        assert_eq!(
+            committed_a.catalog().species[0].category,
+            crate::world::natural::MineralCategory::Fantasy
+        );
     }
 
     #[test]
