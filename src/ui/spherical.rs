@@ -3322,6 +3322,20 @@ pub fn paint_spherical_canvas_legend(
     let human_legend_note = (presentation.document().settlement_routes().is_some()
         && (state.show_roads || state.show_settlements))
         .then_some("人文：褐金主干 · 赭色区域 · 细褐支路｜双环大都市 · 圆点中心/城镇");
+    let min_notes_w = [
+        composite_summary.as_deref(),
+        isoline_note,
+        human_legend_note,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| {
+        painter
+            .layout_no_wrap(text.to_owned(), font_tick.clone(), muted)
+            .size()
+            .x
+    })
+    .fold(0.0_f32, f32::max);
     let extra_notes_h = (if composite_summary.is_some() {
         16.0_f32
     } else {
@@ -3399,7 +3413,7 @@ pub fn paint_spherical_canvas_legend(
             let (min_val, max_val) = range.bounds();
             let bar_w = 240.0_f32;
             let bar_h = 14.0_f32;
-            let box_w = bar_w + 2.0 * pad;
+            let box_w = bar_w.max(min_notes_w) + 2.0 * pad;
             let box_h = pad + 18.0 + bar_h + 18.0 + overlay_extra_h + pad;
             let box_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x + margin, rect.max.y - margin - box_h),
@@ -3542,7 +3556,7 @@ pub fn paint_spherical_canvas_legend(
             } else {
                 0.0
             };
-            let box_w = (cols as f32 * col_w).max(min_overlay_w) + 2.0 * pad;
+            let box_w = (cols as f32 * col_w).max(min_overlay_w).max(min_notes_w) + 2.0 * pad;
             let box_h = pad + 18.0 + body_h + overlay_extra_h + pad;
             let box_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x + margin, rect.max.y - margin - box_h),

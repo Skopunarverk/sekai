@@ -673,39 +673,62 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(base_color.rgb, base_color.a * outer_alpha * zoom_fade);
 }
 
+struct RoadOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) local_ndc: vec2<f32>,
+    @location(2) local_px: vec2<f32>,
+    @location(3) segment_len_px: f32,
+    @location(4) half_width_px: f32,
+}
+
+fn clipped_road(color: vec4<f32>) -> RoadOutput {
+    var output: RoadOutput;
+    output.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    output.color = color;
+    output.local_ndc = vec2<f32>(0.0);
+    output.local_px = vec2<f32>(0.0);
+    output.segment_len_px = 0.0;
+    output.half_width_px = 0.0;
+    return output;
+}
+
 fn expanded_road_vertex(
     start: vec4<f32>,
     end: vec4<f32>,
     width: f32,
     color: vec4<f32>,
     vertex: u32,
-) -> OverlayOutput {
+) -> RoadOutput {
     let start_ndc = start.xy / start.w;
     let end_ndc = end.xy / end.w;
     let delta_pixels = (end_ndc - start_ndc) * frame.viewport_pixels * 0.5;
     let pixel_length = length(delta_pixels);
     if pixel_length <= 0.0001 {
-        return clipped_overlay(color, 2u);
+        return clipped_road(color);
     }
     let direction_pixels = delta_pixels / pixel_length;
     let perpendicular_pixels = vec2<f32>(-direction_pixels.y, direction_pixels.x);
-    let perpendicular_ndc = perpendicular_pixels * width / frame.viewport_pixels;
-    // Extend both ends longitudinally by half-width to close polyline miter bends cleanly.
-    let cap_ndc = direction_pixels * width / frame.viewport_pixels;
+    let half_w = max(width * 0.5, 0.25);
+    // Expand the quad by 1.0 physical pixel beyond half-width on all four sides
+    // so analytical round-capsule SDF anti-aliasing never clips against the quad edge.
+    let aa_margin = 1.0;
+    let quad_half_w = half_w + aa_margin;
+    let perpendicular_ndc = perpendicular_pixels * (quad_half_w * 2.0) / frame.viewport_pixels;
+    let cap_ndc = direction_pixels * (quad_half_w * 2.0) / frame.viewport_pixels;
     let along = quad_along(vertex);
     let side = quad_side(vertex);
     let end_sign = along * 2.0 - 1.0;
     let center = mix(start_ndc, end_ndc, along) + cap_ndc * end_sign;
     let ndc = center + perpendicular_ndc * side;
     let clip = mix(start, end, along);
-    var output: OverlayOutput;
+    var output: RoadOutput;
     output.position = vec4<f32>(ndc * clip.w, clip.z, clip.w);
     output.color = color;
-    output.along_arrow = -1.0;
-    output.kind = 2u;
     output.local_ndc = ndc;
-    output.shaft_pixels = pixel_length;
-    output.cross_arrow = side;
+    output.local_px = vec2<f32>(along * pixel_length + end_sign * quad_half_w, side * quad_half_w);
+    output.segment_len_px = pixel_length;
+    output.half_width_px = half_w;
     return output;
 }
 
@@ -717,7 +740,7 @@ fn vs_map_road(
     @location(3) width: f32,
     @location(4) _kind: u32,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> RoadOutput {
     let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
     return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
@@ -732,7 +755,7 @@ fn vs_globe_road(
     @location(4) color: vec4<f32>,
     @location(5) _kind: u32,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> RoadOutput {
     var start_clip = frame.transform * vec4<f32>(start, 1.0);
     var end_clip = frame.transform * vec4<f32>(end, 1.0);
     let start_horizon = start_clip.w * 0.5;
@@ -740,7 +763,7 @@ fn vs_globe_road(
     let start_front = start_clip.z >= start_horizon;
     let end_front = end_clip.z >= end_horizon;
     if !start_front && !end_front {
-        return clipped_overlay(color, 2u);
+        return clipped_road(color);
     }
     if start_front != end_front {
         let start_depth = start_clip.z - start_horizon;
@@ -754,4 +777,31 @@ fn vs_globe_road(
         }
     }
     return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
+}
+
+@fragment
+fn fs_road(input: RoadOutput) -> @location(0) vec4<f32> {
+    if frame.globe_silhouette_clip != 0u {
+        let radius = vec2<f32>(
+            length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
+            length(vec3<f32>(frame.transform[0].y, frame.transform[1].y, frame.transform[2].y)),
+        );
+        let normalized = input.local_ndc / radius;
+        if dot(normalized, normalized) > 1.0 {
+            discard;
+        }
+    }
+    // Analytical round-capsule SDF in render-target pixel space.
+    let clamped_x = clamp(input.local_px.x, 0.0, input.segment_len_px);
+    let dist_px = length(vec2<f32>(input.local_px.x - clamped_x, input.local_px.y));
+    let aa = 0.65;
+    let coverage = 1.0 - smoothstep(
+        max(input.half_width_px - aa, 0.0),
+        input.half_width_px + aa,
+        dist_px,
+    );
+    if coverage <= 0.001 {
+        discard;
+    }
+    return vec4<f32>(input.color.rgb, input.color.a * coverage);
 }

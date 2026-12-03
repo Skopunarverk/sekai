@@ -36,10 +36,10 @@ const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
 const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
 
 /// Visual line widths (logical pixels) for M2 roads (spec §5.2).
-const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 3.4;
-const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 2.0;
-const ROAD_REGIONAL_WIDTH_PX: f32 = 1.5;
-const ROAD_LOCAL_WIDTH_PX: f32 = 1.0;
+const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 4.2;
+const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 2.2;
+const ROAD_REGIONAL_WIDTH_PX: f32 = 1.7;
+const ROAD_LOCAL_WIDTH_PX: f32 = 1.15;
 
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
 /// beside river centerlines when sharing a canonical edge (spec §5.1 #2).

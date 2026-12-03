@@ -1305,7 +1305,7 @@ impl SphericalFieldRenderer {
             &bind_group_layout,
             SphericalRenderMode::Map,
             Some("vs_map_road"),
-            "fs_river",
+            "fs_road",
         );
         let road_globe_pipeline = create_overlay_pipeline(
             device,
@@ -1313,7 +1313,7 @@ impl SphericalFieldRenderer {
             &bind_group_layout,
             SphericalRenderMode::Globe,
             Some("vs_globe_road"),
-            "fs_river",
+            "fs_road",
         );
         let marker_map_pipeline = create_marker_pipeline(
             device,
