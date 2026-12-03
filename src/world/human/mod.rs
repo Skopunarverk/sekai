@@ -3,11 +3,13 @@
 pub mod constants;
 mod fields;
 mod habitat;
+mod routes;
 
 pub use constants::{
     HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX, HUMAN_HABITAT_MODEL_VERSION,
-    MAJOR_RIVER_DISCHARGE_M3_S, PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M,
-    PASS_MIN_VALLEY_DROP_M, RIVER_DISCHARGE_REF_M3_S,
+    HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES, MAJOR_RIVER_DISCHARGE_M3_S,
+    PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M, PASS_MIN_VALLEY_DROP_M,
+    RIVER_DISCHARGE_REF_M3_S,
 };
 pub use fields::{habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas};
 pub use habitat::{
@@ -15,4 +17,9 @@ pub use habitat::{
     evaluate_cell_habitability, evaluate_cell_habitability_from_atlas, ocean_cell_is_ice_free,
     river_freshwater_score, CellHabitInputs, HabitabilityEvaluation, HabitabilityVeto,
     HabitatSnapshot, HabitatValidationError, MountainPass,
+};
+pub use routes::{
+    is_major_landmass, RawRouteSegment, RouteCitySeed, RouteNetwork, RouteNetworkInput,
+    RouteSegment, RouteSegmentId, RouteTier, Settlement, SettlementId, SettlementRouteSnapshot,
+    SettlementRouteValidationError, SettlementTier,
 };

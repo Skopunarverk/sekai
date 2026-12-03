@@ -165,3 +165,109 @@ pub const PASS_MIN_ELEVATION_M: f32 = 600.0;
 pub const PASS_MIN_RIDGE_PROMINENCE_M: f32 = 150.0;
 /// Minimum flanking valley drop (m) on both strong low arms (baseline §6).
 pub const PASS_MIN_VALLEY_DROP_M: f32 = 120.0;
+
+// ---------------------------------------------------------------------------
+// M2: Settlement Placement, Spherical Route Engine, and Gravity Tiering
+// ---------------------------------------------------------------------------
+
+/// Identity version for the M2 `SettlementRouteStage` artifact and fingerprint.
+///
+/// Bump whenever M2 settlement placement, route topology, gravity flow, or
+/// tiering changes published output (`AGENTS.md` artifact versioning rule).
+pub const HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION: u32 = 1;
+
+/// Minimum cell habitability required for standard settlement candidacy
+/// (spec §4.1; Civ Atlas `regions.ts`).
+pub const SETTLEMENT_MIN_HABITABILITY: f32 = 10.0;
+/// Habitability saturation level at which the variable Poisson spacing radius
+/// reaches its minimum scale [`SETTLEMENT_RADIUS_SCALE_MIN`] (spec §4.1).
+pub const SETTLEMENT_HABITABILITY_SATURATION: f32 = 120.0;
+/// Base geodesic spacing radius in kilometres for variable-radius Poisson disk
+/// sampling (Bridson 2007 / Wei 2008; calibrated on 34k mesh to `~462–464` cities,
+/// baseline §6 & spec §8.3).
+pub const SETTLEMENT_BASE_RADIUS_KM: f64 = 460.0;
+/// Maximum spacing multiplier in marginal lands (`H = 0`; Civ Atlas `regions.ts` 2.3→0.7).
+pub const SETTLEMENT_RADIUS_SCALE_MAX: f64 = 2.3;
+/// Minimum spacing multiplier in fertile lands (`H >= 120`; Civ Atlas `regions.ts` 2.3→0.7).
+pub const SETTLEMENT_RADIUS_SCALE_MIN: f64 = 0.7;
+/// Lower bound of the deterministic SplitMix64 candidate-ordering jitter (spec §4.1 & §8.3).
+pub const SETTLEMENT_JITTER_MIN: f64 = 0.92;
+/// Upper bound of the deterministic SplitMix64 candidate-ordering jitter (spec §4.1 & §8.3).
+pub const SETTLEMENT_JITTER_MAX: f64 = 1.08;
+
+/// Minimum cell habitability required for a chartered mountain-pass town (spec §4.1 & §8.3).
+pub const PASS_TOWN_MIN_HABITABILITY: f32 = 5.0;
+/// Minimum geodesic land distance (km) from existing settlements for a chartered pass town
+/// (spec §4.1 & §8.3).
+pub const PASS_TOWN_MIN_SPACING_KM: f64 = 220.0;
+
+/// Minimum city count on a traversable connected landmass to qualify as a
+/// **Major Landmass** (SSOT definition used by hub selection, trunk road closure,
+/// and metropolis allocation; spec §4.1 & §4.3).
+pub const MAJOR_LANDMASS_MIN_CITIES: usize = 8;
+/// Divisor mapping a major landmass's city count to its target initial hub count
+/// `k = min(n, max(2, round(n / 12)))` (spec §4.1 & §8.3).
+pub const MAJOR_HUB_RATIO_DIVISOR: f64 = 12.0;
+/// Spacing coefficient `0.6 * sqrt(comp_area_km2 / k)` for separating major hubs
+/// on a landmass (Civ Atlas `regions.ts`; spec §4.1).
+pub const MAJOR_HUB_SPACING_COEFF: f64 = 0.6;
+
+/// Stretch factor `t = 1.6` for the Althöfer et al. (1993) greedy spanner over
+/// the weighted Urquhart graph and for witness-path parallel spur suppression
+/// (Civ Atlas `routes.ts` `DETOUR = 1.6`; spec §4.2).
+pub const SPANNER_DETOUR_FACTOR: f64 = 1.6;
+/// Build-time cost discount for traversing an already-built road edge
+/// (Azgaar / Civ Atlas trunk-sharing convergence; spec §4.2).
+pub const ROUTE_REUSE_MULTIPLIER: f64 = 0.5;
+/// Endpoint multiplier when a node hosts a settlement (spec §4.2).
+pub const ROUTE_CITY_NODE_MULTIPLIER: f64 = 1.0;
+/// Endpoint multiplier when a node does not host a settlement (spec §4.2).
+pub const ROUTE_OPEN_NODE_MULTIPLIER: f64 = 2.0;
+/// Build-time major-river ford penalty coefficient:
+/// `0.25 * L_e * sqrt(Q_e / RIVER_DISCHARGE_REF_M3_S)` (Civ Atlas `routes.ts`; spec §3.2).
+pub const ROUTE_FORD_COST_COEFF: f64 = 0.25;
+/// Safety margin `(1 - 1e-6)` applied to the spherical A* geodesic lower bound
+/// to absorb `f32` edge-cost rounding without losing admissibility (spec §4.2).
+pub const ASTAR_HEURISTIC_SAFETY: f64 = 1.0 - 1.0e-6;
+
+/// Sub-linear mass elasticity `alpha = 0.75` for Brandes (2001) gravity flow
+/// `A_i = W_i^alpha` (Zipf 1946 / Tobler & Wineburg 1971; spec §4.3 & §8.1).
+pub const GRAVITY_ALPHA: f64 = 0.75;
+/// Distance-decay exponent `beta = 1.5` in `F_ij = A_i A_j / (C_ij + C_0)^beta`
+/// (spec §4.3 & §8.1).
+pub const GRAVITY_BETA: f64 = 1.5;
+/// Softening travel-cost offset `C_0 = 250.0 km` (~2 macro cells) preventing
+/// short-distance divergence in gravity flow (spec §4.3 & §8.1).
+pub const GRAVITY_SOFTENING_KM: f64 = 250.0;
+/// Relative energy-conservation tolerance for the Brandes gravity identity
+/// `|sum(flow * travel) - sum(F * C)| <= 1e-6 * sum(F * C)` (spec §4.3).
+pub const GRAVITY_CONSERVATION_REL_TOL: f64 = 1.0e-6;
+
+/// Cumulative route-length share (top 20% by flow) seeded into `Trunk` closure
+/// on major landmasses (spec §4.3 & §8.2).
+pub const TRUNK_FLOW_LENGTH_SHARE: f64 = 0.20;
+/// Cumulative route-length share (top 55% by flow) seeded into `Regional` on
+/// major landmasses (spec §4.3 & §8.2).
+pub const REGIONAL_FLOW_LENGTH_SHARE: f64 = 0.55;
+/// Cumulative route-length share (top 40% by flow) promoted to `Regional` on
+/// minor landmasses with at least 3 route segments (spec §4.3 & §8.2).
+pub const MINOR_LANDMASS_REGIONAL_SHARE: f64 = 0.40;
+/// Minimum segment count on a minor landmass before promoting top corridors to `Regional`.
+pub const MINOR_LANDMASS_REGIONAL_MIN_SEGMENTS: usize = 3;
+
+/// Base connectivity factor before adding incident road tier weights
+/// (Azgaar 2-tier formula generalized to 3 tiers; spec §4.3 & §8.2).
+pub const SIZE_BASE_CONNECTIVITY: f64 = 0.8;
+/// Connectivity weight per incident `Trunk` route segment (spec §4.3 & §8.2).
+pub const SIZE_TRUNK_CONNECTIVITY_WEIGHT: f64 = 0.25;
+/// Connectivity weight per incident `Regional` route segment (spec §4.3 & §8.2).
+pub const SIZE_REGIONAL_CONNECTIVITY_WEIGHT: f64 = 0.12;
+/// Connectivity weight per incident `Local` route segment (spec §4.3 & §8.2).
+pub const SIZE_LOCAL_CONNECTIVITY_WEIGHT: f64 = 0.05;
+/// Transit-centrality log multiplier weight in `1 + 0.6 * ln(1 + T) / ln(1 + T_95)`
+/// (spec §4.3 & §8.2).
+pub const SIZE_TRANSIT_WEIGHT: f64 = 0.6;
+/// Global target share of settlements classified as `Metropolis` (~5%, major landmasses only; spec §4.3).
+pub const METROPOLIS_TARGET_SHARE: f64 = 0.05;
+/// Per-landmass target share of settlements classified as `RegionalCenter` (~25% including hubs; spec §4.3).
+pub const REGIONAL_CENTER_TARGET_SHARE: f64 = 0.25;
