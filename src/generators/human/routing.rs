@@ -5,7 +5,7 @@
 //! routing solver with zero refactoring (spec §2.1 & §4.2).
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 
 use thiserror::Error;
 
@@ -1375,6 +1375,8 @@ fn extract_compressed_segments(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::generators::spatial::GeodesicVoronoiBuilder;
     use crate::world::human::RouteCitySeed;

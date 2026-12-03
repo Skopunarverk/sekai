@@ -629,14 +629,129 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    // Shape 0: mountain-pass diamond (M1); extensible for M2 settlement symbols.
-    let dist = abs(input.uv.x) + abs(input.uv.y);
-    if dist > 1.0 {
+    if input.shape == 0u {
+        // Shape 0: mountain-pass diamond (M1).
+        let dist = abs(input.uv.x) + abs(input.uv.y);
+        if dist > 1.0 {
+            discard;
+        }
+        let aa = max(fwidth(dist), 0.04);
+        let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
+        let border_mix = smoothstep(0.64 - aa, 0.64 + aa, dist);
+        let base_color = mix(input.fill_color, input.outline_color, border_mix);
+        return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
+    }
+
+    let r = length(input.uv);
+    if r > 1.0 {
         discard;
     }
-    let aa = max(fwidth(dist), 0.04);
-    let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
-    let border_mix = smoothstep(0.64 - aa, 0.64 + aa, dist);
+    let aa = max(fwidth(r), 0.04);
+    let outer_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, r);
+
+    if input.shape == 1u {
+        // Shape 1: Metropolis concentric double-ring emblem (M2).
+        let outer_border = smoothstep(0.80 - aa, 0.80 + aa, r);
+        let inner_ring = smoothstep(0.42 - aa, 0.42 + aa, r) * (1.0 - smoothstep(0.58 - aa, 0.58 + aa, r));
+        let outline_mix = clamp(outer_border + inner_ring, 0.0, 1.0);
+        let base_color = mix(input.fill_color, input.outline_color, outline_mix);
+        return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
+    }
+
+    if input.shape == 2u {
+        // Shape 2: RegionalCenter solid circle with crisp dark outline (M2).
+        let border_mix = smoothstep(0.68 - aa, 0.68 + aa, r);
+        let base_color = mix(input.fill_color, input.outline_color, border_mix);
+        return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
+    }
+
+    // Shape 3: Town soft dot with gentle shader-side zoom fade (M2).
+    let scale_px = length(vec2<f32>(frame.transform[0].x, frame.transform[0].y)) * frame.viewport_pixels.x * 0.5;
+    let zoom_fade = mix(0.42, 1.0, smoothstep(320.0, 1100.0, scale_px));
+    let border_mix = smoothstep(0.60 - aa, 0.60 + aa, r);
     let base_color = mix(input.fill_color, input.outline_color, border_mix);
-    return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
+    return vec4<f32>(base_color.rgb, base_color.a * outer_alpha * zoom_fade);
+}
+
+fn expanded_road_vertex(
+    start: vec4<f32>,
+    end: vec4<f32>,
+    width: f32,
+    color: vec4<f32>,
+    vertex: u32,
+) -> OverlayOutput {
+    let start_ndc = start.xy / start.w;
+    let end_ndc = end.xy / end.w;
+    let delta_pixels = (end_ndc - start_ndc) * frame.viewport_pixels * 0.5;
+    let pixel_length = length(delta_pixels);
+    if pixel_length <= 0.0001 {
+        return clipped_overlay(color, 2u);
+    }
+    let direction_pixels = delta_pixels / pixel_length;
+    let perpendicular_pixels = vec2<f32>(-direction_pixels.y, direction_pixels.x);
+    let perpendicular_ndc = perpendicular_pixels * width / frame.viewport_pixels;
+    // Extend both ends longitudinally by half-width to close polyline miter bends cleanly.
+    let cap_ndc = direction_pixels * width / frame.viewport_pixels;
+    let along = quad_along(vertex);
+    let side = quad_side(vertex);
+    let end_sign = along * 2.0 - 1.0;
+    let center = mix(start_ndc, end_ndc, along) + cap_ndc * end_sign;
+    let ndc = center + perpendicular_ndc * side;
+    let clip = mix(start, end, along);
+    var output: OverlayOutput;
+    output.position = vec4<f32>(ndc * clip.w, clip.z, clip.w);
+    output.color = color;
+    output.along_arrow = -1.0;
+    output.kind = 2u;
+    output.local_ndc = ndc;
+    output.shaft_pixels = pixel_length;
+    output.cross_arrow = side;
+    return output;
+}
+
+@vertex
+fn vs_map_road(
+    @location(0) start: vec2<f32>,
+    @location(1) end: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) width: f32,
+    @location(4) _kind: u32,
+    @builtin(vertex_index) vertex: u32,
+) -> OverlayOutput {
+    let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
+    let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
+    return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
+}
+
+@vertex
+fn vs_globe_road(
+    @location(0) start: vec3<f32>,
+    @location(1) width: f32,
+    @location(2) end: vec3<f32>,
+    @location(3) _arrow_length: f32,
+    @location(4) color: vec4<f32>,
+    @location(5) _kind: u32,
+    @builtin(vertex_index) vertex: u32,
+) -> OverlayOutput {
+    var start_clip = frame.transform * vec4<f32>(start, 1.0);
+    var end_clip = frame.transform * vec4<f32>(end, 1.0);
+    let start_horizon = start_clip.w * 0.5;
+    let end_horizon = end_clip.w * 0.5;
+    let start_front = start_clip.z >= start_horizon;
+    let end_front = end_clip.z >= end_horizon;
+    if !start_front && !end_front {
+        return clipped_overlay(color, 2u);
+    }
+    if start_front != end_front {
+        let start_depth = start_clip.z - start_horizon;
+        let end_depth = end_clip.z - end_horizon;
+        let crossing = clamp(start_depth / (start_depth - end_depth), 0.0, 1.0);
+        let clipped = mix(start_clip, end_clip, crossing);
+        if !start_front {
+            start_clip = clipped;
+        } else {
+            end_clip = clipped;
+        }
+    }
+    return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
 }

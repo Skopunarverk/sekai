@@ -81,6 +81,28 @@ pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];
 /// Linear-space outline color for M1 mountain-pass diamond markers (deep charcoal ink).
 pub const PASS_MARKER_OUTLINE_LINEAR: [f32; 4] = [0.06, 0.05, 0.04, 0.96];
 
+/// Linear-space casing color for M2 `Trunk` macro highways (deep espresso umber).
+pub const ROAD_TRUNK_CASING_LINEAR: [f32; 4] = [0.10, 0.06, 0.03, 0.94];
+/// Linear-space core color for M2 `Trunk` macro highways (warm cartographic amber-gold).
+pub const ROAD_TRUNK_CORE_LINEAR: [f32; 4] = [0.90, 0.54, 0.14, 0.97];
+/// Linear-space stroke color for M2 `Regional` corridors (warm ochre-terracotta).
+pub const ROAD_REGIONAL_CORE_LINEAR: [f32; 4] = [0.68, 0.36, 0.14, 0.90];
+/// Linear-space stroke color for M2 `Local` feeder roads (muted cartographic umber).
+pub const ROAD_LOCAL_CORE_LINEAR: [f32; 4] = [0.36, 0.26, 0.17, 0.72];
+
+/// Linear-space fill color for M2 `Metropolis` double-ring markers (luminous ivory-gold).
+pub const SETTLEMENT_METRO_FILL_LINEAR: [f32; 4] = [0.98, 0.84, 0.36, 0.98];
+/// Linear-space outline color for M2 `Metropolis` markers (deep cartographic ink).
+pub const SETTLEMENT_METRO_OUTLINE_LINEAR: [f32; 4] = [0.05, 0.04, 0.03, 0.98];
+/// Linear-space fill color for M2 `RegionalCenter` solid markers (warm parchment ivory).
+pub const SETTLEMENT_REGIONAL_FILL_LINEAR: [f32; 4] = [0.95, 0.88, 0.72, 0.96];
+/// Linear-space outline color for M2 `RegionalCenter` markers.
+pub const SETTLEMENT_REGIONAL_OUTLINE_LINEAR: [f32; 4] = [0.08, 0.06, 0.05, 0.96];
+/// Linear-space fill color for M2 `Town` soft markers (muted limestone ivory).
+pub const SETTLEMENT_TOWN_FILL_LINEAR: [f32; 4] = [0.85, 0.80, 0.70, 0.88];
+/// Linear-space outline color for M2 `Town` markers.
+pub const SETTLEMENT_TOWN_OUTLINE_LINEAR: [f32; 4] = [0.12, 0.10, 0.08, 0.82];
+
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,
 /// and semantic domain accents.
 ///

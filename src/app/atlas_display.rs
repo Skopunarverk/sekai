@@ -7,16 +7,16 @@ use std::sync::Arc;
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
 use crate::engine::{BuildOutcome, PreparedArtifact};
-use crate::generators::human::HabitatArtifact;
+use crate::generators::human::{HabitatArtifact, SettlementRouteArtifact};
 use crate::generators::natural::{AtlasMetallogenicEnvArtifact, AtlasTerrainArtifact};
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
-    SphericalPresentationSource,
+    PreparedHumanGlobeGeometry, SphericalPresentationSource,
 };
 use crate::world::fields::{FieldId, FieldRegistry, FieldRegistryBuilder, ValueRange};
 use crate::world::human::{
     habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas,
-    HabitatSnapshot, HABITABILITY_DISPLAY_MAX,
+    HabitatSnapshot, SettlementRouteSnapshot, HABITABILITY_DISPLAY_MAX,
 };
 use crate::world::natural::atlas_terrain::{
     atlas_climate_face_resolution, atlas_climate_model_profile,
@@ -35,6 +35,8 @@ pub struct AtlasFieldDocument {
     artifact: PreparedArtifact<AtlasTerrainArtifact>,
     metallogenic_env: PreparedArtifact<AtlasMetallogenicEnvArtifact>,
     habitat: Arc<HabitatArtifact>,
+    settlement_routes: Arc<SettlementRouteArtifact>,
+    human_geometry: PreparedHumanGlobeGeometry,
     land_route_cost_display: Vec<f32>,
     source: SphericalPresentationSource,
     registry: FieldRegistry,
@@ -61,11 +63,24 @@ impl AtlasFieldDocument {
             .artifacts
             .get::<HabitatArtifact>()
             .map_err(|e| e.to_string())?;
+        let settlement_routes = outcome
+            .artifacts
+            .get::<SettlementRouteArtifact>()
+            .map_err(|e| e.to_string())?;
         let snapshot = artifact.get().snapshot();
         habitat
             .snapshot()
             .validate_against(snapshot)
             .map_err(|e| e.to_string())?;
+        settlement_routes
+            .snapshot()
+            .validate_against(snapshot, habitat.snapshot())
+            .map_err(|e| e.to_string())?;
+        let human_geometry = PreparedHumanGlobeGeometry::build(
+            snapshot,
+            habitat.snapshot(),
+            settlement_routes.snapshot(),
+        );
         let land_route_cost_display = habitat.snapshot().finite_land_route_cost_display();
         let surface = snapshot.surface();
         let params = snapshot.fine_terrain().coarse_terrain().params();
@@ -118,6 +133,8 @@ impl AtlasFieldDocument {
             artifact,
             metallogenic_env,
             habitat,
+            settlement_routes,
+            human_geometry,
             land_route_cost_display,
             source,
             registry,
@@ -149,6 +166,15 @@ impl AtlasFieldDocument {
     /// Returns the bound M1 human-geography base snapshot (habitability, land route cost, passes).
     pub fn habitat(&self) -> &HabitatSnapshot {
         self.habitat.snapshot()
+    }
+    /// Returns the bound M2 settlements and tiered macro road-network snapshot.
+    pub fn settlement_routes(&self) -> &SettlementRouteSnapshot {
+        self.settlement_routes.snapshot()
+    }
+    /// Returns the precomputed 3D spherical dry anchors and smoothed road polylines
+    /// used by both GPU upload and same-source screen-space picking.
+    pub fn human_geometry(&self) -> &PreparedHumanGlobeGeometry {
+        &self.human_geometry
     }
     /// Returns the verified presentation identity.
     pub fn presentation_source(&self) -> SphericalPresentationSource {
@@ -319,11 +345,16 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 .size(11.5),
             );
             ui.end_row();
-            label_col(ui, "山脉关隘");
+            label_col(ui, "聚落 / 道路 / 关隘");
             ui.label(
-                egui::RichText::new(document.habitat().mountain_passes().len().to_string())
-                    .monospace()
-                    .size(11.5),
+                egui::RichText::new(format!(
+                    "{} / {} / {}",
+                    document.settlement_routes().settlements().len(),
+                    document.settlement_routes().routes().len(),
+                    document.habitat().mountain_passes().len()
+                ))
+                .monospace()
+                .size(11.5),
             );
             ui.end_row();
         });

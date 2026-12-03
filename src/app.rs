@@ -1874,19 +1874,31 @@ impl TemplateApp {
         render_state: &RenderState,
     ) {
         let Some(atlas_doc) = presentation.document().atlas() else {
+            renderer.clear_human_roads();
+            renderer.clear_human_settlements();
             renderer.clear_human_markers();
             return;
         };
-        let (map_markers, globe_markers) = crate::view::prepare_pass_markers(
-            atlas_doc.snapshot(),
-            atlas_doc.habitat(),
-            presentation.map().projection(),
+        let primitives = atlas_doc
+            .human_geometry()
+            .project_for_view(presentation.map().projection());
+        renderer.set_human_roads(
+            &render_state.device,
+            &render_state.queue,
+            &primitives.map_roads,
+            &primitives.globe_roads,
+        );
+        renderer.set_human_settlements(
+            &render_state.device,
+            &render_state.queue,
+            &primitives.map_settlements,
+            &primitives.globe_settlements,
         );
         renderer.set_human_markers(
             &render_state.device,
             &render_state.queue,
-            &map_markers,
-            &globe_markers,
+            &primitives.map_passes,
+            &primitives.globe_passes,
         );
     }
 

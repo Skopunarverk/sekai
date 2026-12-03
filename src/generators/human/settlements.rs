@@ -121,8 +121,8 @@ pub(crate) fn place_settlements(
             }
             let s0 = adj_offsets[u] as usize;
             let s1 = adj_offsets[u + 1] as usize;
-            for pos in s0..s1 {
-                let v = adj_nb[pos] as usize;
+            for &nb in &adj_nb[s0..s1] {
+                let v = nb as usize;
                 if cell_component[v] == u32::MAX {
                     cell_component[v] = cid;
                     queue.push_back(v);

@@ -73,6 +73,10 @@ pub enum SelectedSurfaceEntity {
     Cell(CellId),
     /// One authoritative surface edge.
     Edge(EdgeId),
+    /// One published M2 settlement on truth layer T.
+    Settlement(crate::world::human::SettlementId),
+    /// One published M2 macro route segment on truth layer T.
+    Route(crate::world::human::RouteSegmentId),
 }
 
 /// The density of prepared vector glyphs.
@@ -1146,7 +1150,12 @@ impl PreparedLayerState {
             diagnostic_scope: state.diagnostic_scope,
             selected_cell: match state.selected_entity {
                 Some(SelectedSurfaceEntity::Cell(cell)) => Some(cell),
-                Some(SelectedSurfaceEntity::Edge(_)) | None => None,
+                Some(
+                    SelectedSurfaceEntity::Edge(_)
+                    | SelectedSurfaceEntity::Settlement(_)
+                    | SelectedSurfaceEntity::Route(_),
+                )
+                | None => None,
             },
             glyph_lod_key: GlyphLodKey::for_surface(
                 state.vector_lod,
@@ -1302,7 +1311,12 @@ impl PreparedFieldLayers {
             && self.prepared_state.selected_cell
                 == match state.selected_entity {
                     Some(SelectedSurfaceEntity::Cell(cell)) => Some(cell),
-                    Some(SelectedSurfaceEntity::Edge(_)) | None => None,
+                    Some(
+                        SelectedSurfaceEntity::Edge(_)
+                        | SelectedSurfaceEntity::Settlement(_)
+                        | SelectedSurfaceEntity::Route(_),
+                    )
+                    | None => None,
                 }
             && self.prepared_state.glyph_lod_key
                 == GlyphLodKey::for_surface(
@@ -2052,6 +2066,7 @@ fn reconcile_spherical_state<F>(
         SelectedSurfaceEntity::Edge(edge) => {
             !edge_overlay_active || edge.raw() as usize >= edge_count
         }
+        SelectedSurfaceEntity::Settlement(_) | SelectedSurfaceEntity::Route(_) => false,
     }) {
         state.selected_entity = None;
     }

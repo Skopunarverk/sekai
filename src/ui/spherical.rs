@@ -74,6 +74,10 @@ pub enum SphericalCanvasAction {
     SetRiversVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
+    /// Shows or hides M2 human-geography macro road network lines.
+    SetRoadsVisible(bool),
+    /// Shows or hides M2 human-geography tiered settlement markers.
+    SetSettlementsVisible(bool),
     /// Shows or hides M1 human-geography mountain-pass markers (Civ Atlas worlds).
     SetPassesVisible(bool),
     /// Shows or hides the restrained cartographic attribution badge in the viewport corner.
@@ -196,6 +200,8 @@ pub struct SphericalCanvasState {
     show_coastlines: bool,
     show_rivers: bool,
     show_isolines: bool,
+    show_roads: bool,
+    show_settlements: bool,
     show_passes: bool,
     show_attribution_badge: bool,
     show_hover_panel: bool,
@@ -225,6 +231,8 @@ impl Default for SphericalCanvasState {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_roads: true,
+            show_settlements: true,
             show_passes: true,
             show_attribution_badge: true,
             show_hover_panel: true,
@@ -365,6 +373,14 @@ impl SphericalCanvasState {
                     self.show_isolines = visible;
                     self.composite_dirty = true;
                 }
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetRoadsVisible(visible) => {
+                self.show_roads = visible;
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetSettlementsVisible(visible) => {
+                self.show_settlements = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SetPassesVisible(visible) => {
@@ -623,6 +639,16 @@ impl SphericalCanvasState {
             return None;
         }
         let direction = self.screen_direction(screen, canvas_size)?;
+        // Same-source screen-space picking priority: Settlement > MountainPass > Route > Edge > Cell.
+        if let Some(atlas_doc) = presentation.document().atlas() {
+            if let Some(human_entity) = self.pick_human_entity_in_screen_space(
+                atlas_doc.human_geometry(),
+                screen,
+                canvas_size,
+            ) {
+                return Some(human_entity);
+            }
+        }
         let cell = presentation.locator().locate_cell(direction)?;
         if self.active_overlay_is_edge(presentation) {
             if let Some(edge) =
@@ -632,6 +658,95 @@ impl SphericalCanvasState {
             }
         }
         Some(SelectedSurfaceEntity::Cell(cell))
+    }
+
+    fn pick_human_entity_in_screen_space(
+        &self,
+        geom: &crate::view::PreparedHumanGlobeGeometry,
+        screen: [f64; 2],
+        canvas_size: [f64; 2],
+    ) -> Option<SelectedSurfaceEntity> {
+        let project_dir = |dir: UnitVector3| -> Option<[f64; 2]> {
+            match self.view_mode {
+                SphericalViewMode::Map => {
+                    let pt = self.projection.forward(dir).ok()?;
+                    let s = self.map_projection_point_to_screen(pt, canvas_size);
+                    (s[0].is_finite() && s[1].is_finite()).then_some(s)
+                }
+                SphericalViewMode::Globe => self
+                    .globe_camera
+                    .project_visible_point_to_screen(dir.components(), canvas_size),
+            }
+        };
+
+        // 1. Settlements (highest priority when visible).
+        if self.show_settlements {
+            let mut best: Option<(crate::world::human::SettlementId, f64)> = None;
+            for s in geom.settlements() {
+                let Some(pos) = project_dir(s.direction) else {
+                    continue;
+                };
+                let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
+                let hit_r = match s.tier {
+                    crate::world::human::SettlementTier::Metropolis => {
+                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 2.0
+                    }
+                    crate::world::human::SettlementTier::RegionalCenter => {
+                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS
+                    }
+                    crate::world::human::SettlementTier::Town => {
+                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS - 1.5
+                    }
+                };
+                if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((s.id, d));
+                }
+            }
+            if let Some((sid, _)) = best {
+                return Some(SelectedSurfaceEntity::Settlement(sid));
+            }
+        }
+
+        // 2. Mountain passes (returns their authoritative CellId, whose inspector expands M1 pass metrics).
+        if self.show_passes {
+            let mut best: Option<(CellId, f64)> = None;
+            for pass in geom.passes() {
+                let Some(pos) = project_dir(pass.direction) else {
+                    continue;
+                };
+                let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
+                if d <= EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 1.5
+                    && best.is_none_or(|(_, bd)| d < bd)
+                {
+                    best = Some((pass.cell, d));
+                }
+            }
+            if let Some((cell, _)) = best {
+                return Some(SelectedSurfaceEntity::Cell(cell));
+            }
+        }
+
+        // 3. Smoothed macro roads (screen-space polyline hit test against rendered geometry).
+        if self.show_roads {
+            let mut best: Option<(crate::world::human::RouteSegmentId, f64)> = None;
+            for poly in geom.routes() {
+                if poly.points.len() < 2 {
+                    continue;
+                }
+                for seg in self.project_polyline_to_screen(&poly.points, canvas_size) {
+                    let d = point_segment_distance(screen, seg[0], seg[1]);
+                    if d <= EDGE_PICK_TOLERANCE_LOGICAL_PIXELS && best.is_none_or(|(_, bd)| d < bd)
+                    {
+                        best = Some((poly.id, d));
+                    }
+                }
+            }
+            if let Some((rid, _)) = best {
+                return Some(SelectedSurfaceEntity::Route(rid));
+            }
+        }
+
+        None
     }
 
     /// Projects a polyline of unit directions into visible logical-pixel
@@ -861,6 +976,8 @@ impl SphericalCanvasStateWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_roads: true,
+            show_settlements: true,
             show_passes: true,
             show_attribution_badge: self.show_attribution_badge,
             show_hover_panel: true,
@@ -1160,6 +1277,8 @@ impl SphericalCanvasPreferencesWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_roads: true,
+            show_settlements: true,
             show_passes: true,
             show_attribution_badge: true,
             show_hover_panel: true,
@@ -1654,6 +1773,10 @@ pub fn queue_spherical_canvas_callback(
     .with_coastlines_visible(state.show_coastlines)
     .with_rivers_visible(state.show_rivers)
     .with_isolines_visible(state.show_isolines)
+    .with_roads_visible(state.show_roads && presentation.document().settlement_routes().is_some())
+    .with_settlements_visible(
+        state.show_settlements && presentation.document().settlement_routes().is_some(),
+    )
     .with_passes_visible(state.show_passes && presentation.document().habitat().is_some());
     ui.painter()
         .add(eframe::egui_wgpu::Callback::new_paint_callback(
@@ -2038,14 +2161,18 @@ fn show_quick_overlay_bar(
         show_composite_overlay_picker(ui, presentation, state, actions);
     });
 
-    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule, optional passes & minerals).
+    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule, optional roads, settlements, passes & minerals).
     let has_human = presentation.document().habitat().is_some();
+    let has_routes = presentation.document().settlement_routes().is_some();
     let has_minerals = mineral_view.is_some();
-    let total_elements = 4 + usize::from(has_human) + usize::from(has_minerals);
+    let total_elements =
+        4 + usize::from(has_human) + 2 * usize::from(has_routes) + usize::from(has_minerals);
     let active_elements = usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule)
+        + usize::from(has_routes && state.show_roads)
+        + usize::from(has_routes && state.show_settlements)
         + usize::from(has_human && state.show_passes)
         + usize::from(mineral_view.as_ref().is_some_and(|m| m.show_deposits));
     let elem_button = egui::Button::new(
@@ -2087,6 +2214,26 @@ fn show_quick_overlay_bar(
             .changed()
         {
             actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
+        }
+        if has_routes {
+            let mut roads = state.show_roads;
+            if ui
+                .checkbox(&mut roads, "道路网络（主干·区域·支路）")
+                .on_hover_text("M2 引力客流分级陆路骨架（褐金双层主干道、赭色区域道与地方支路）")
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetRoadsVisible(roads));
+            }
+            let mut settlements = state.show_settlements;
+            if ui
+                .checkbox(&mut settlements, "聚落点位（大都市·中心·城镇）")
+                .on_hover_text(
+                    "M2 地理泊松聚落与分级标志（双环大都市、实心区域中心、缩放淡显城镇）",
+                )
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetSettlementsVisible(settlements));
+            }
         }
         if has_human {
             let mut passes = state.show_passes;
@@ -3172,11 +3319,18 @@ pub fn paint_spherical_canvas_legend(
     let isoline_note = state
         .show_isolines
         .then_some("等值线：淡蓝 0 °C 冰冻线 · 褐细线 1500/3000 m");
+    let human_legend_note = (presentation.document().settlement_routes().is_some()
+        && (state.show_roads || state.show_settlements))
+        .then_some("人文：褐金主干 · 赭色区域 · 细褐支路｜双环大都市 · 圆点中心/城镇");
     let extra_notes_h = (if composite_summary.is_some() {
         16.0_f32
     } else {
         0.0
     }) + (if isoline_note.is_some() {
+        15.0_f32
+    } else {
+        0.0
+    }) + (if human_legend_note.is_some() {
         15.0_f32
     } else {
         0.0
@@ -3342,6 +3496,16 @@ pub fn paint_spherical_canvas_legend(
                     font_tick.clone(),
                     muted,
                 );
+                y += 15.0;
+            }
+            if let Some(note) = human_legend_note {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, y),
+                    egui::Align2::LEFT_TOP,
+                    note,
+                    font_tick.clone(),
+                    muted,
+                );
             }
         }
         crate::view::PreparedFieldKind::Category => {
@@ -3439,6 +3603,16 @@ pub fn paint_spherical_canvas_legend(
                 extra_y += 16.0;
             }
             if let Some(note) = isoline_note {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, extra_y),
+                    egui::Align2::LEFT_TOP,
+                    note,
+                    font_tick.clone(),
+                    muted,
+                );
+                extra_y += 15.0;
+            }
+            if let Some(note) = human_legend_note {
                 painter.text(
                     egui::pos2(box_rect.min.x + pad, extra_y),
                     egui::Align2::LEFT_TOP,
@@ -4122,20 +4296,24 @@ pub fn show_spherical_hover_panel(
                 },
             );
 
-            // 1a. M1 Human Geography live attribution (shown directly under Location when
-            // CivAtlas human layer is available, so hover inspection gives immediate feedback).
+            // 1a. M1/M2 Human Geography live attribution (shown directly under Location when
+            // human layer is available, so hover inspection gives immediate feedback).
             if let Some(atlas_doc) = presentation.document().atlas() {
-                let human_rows = format_human_cell_rows(
+                let mut human_rows = format_human_cell_rows(
                     atlas_doc.snapshot(),
                     atlas_doc.habitat(),
                     CellId::from_raw(idx as u32),
                 );
+                human_rows.extend(format_cell_settlement_route_rows(
+                    atlas_doc.settlement_routes(),
+                    CellId::from_raw(idx as u32),
+                ));
                 if !human_rows.is_empty() {
                     ui.add_space(2.0);
                     theme::section_card(
                         ui,
                         Some(DomainAccent::Biome),
-                        Some("人文地理（M1）"),
+                        Some("人文地理（M1/M2）"),
                         |ui| {
                             egui::Grid::new("hover_human_m1_grid")
                                 .num_columns(2)
@@ -5157,6 +5335,12 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
             Some(SelectedSurfaceEntity::Edge(edge)) => {
                 theme::status_pill(ui, &format!("Edge {}", edge.raw()), DomainAccent::Ocean);
             }
+            Some(SelectedSurfaceEntity::Settlement(sid)) => {
+                theme::status_pill(ui, &format!("聚落 #{}", sid.raw()), DomainAccent::Warn);
+            }
+            Some(SelectedSurfaceEntity::Route(rid)) => {
+                theme::status_pill(ui, &format!("道路 #{}", rid.raw()), DomainAccent::Biome);
+            }
             None => {
                 ui.label(
                     egui::RichText::new("点击地图或球体以检查实体")
@@ -5173,7 +5357,7 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
         }
         if !model.human_rows().is_empty() {
             ui.add_space(4.0);
-            egui::CollapsingHeader::new("人文地理（M1）")
+            egui::CollapsingHeader::new("人文地理（M1/M2）")
                 .default_open(model.human_expanded_by_default())
                 .show(ui, |ui| {
                     for row in model.human_rows() {
@@ -5667,12 +5851,75 @@ fn build_spherical_inspector_model_with_diagnostics(
             if let Some(atlas_doc) = presentation.document().atlas() {
                 let atlas = atlas_doc.snapshot();
                 let habitat = atlas_doc.habitat();
+                let sr = atlas_doc.settlement_routes();
                 let pass = habitat.pass_at(cell);
                 human_expanded_by_default = state.fill_field()
                     == Some(&crate::world::human::habitability_field_id())
-                    || pass.is_some();
+                    || pass.is_some()
+                    || sr.settlement_at(cell).is_some()
+                    || !sr.routes_touching_cell(cell).is_empty();
                 human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
+                human_rows.extend(format_cell_settlement_route_rows(sr, cell));
             }
+        }
+        Some(SelectedSurfaceEntity::Settlement(sid)) => {
+            let atlas_doc = presentation
+                .document()
+                .atlas()
+                .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
+            let sr = atlas_doc.settlement_routes();
+            let settlement = sr
+                .settlement(sid)
+                .ok_or(SphericalUiError::EntityValueMissing)?;
+            human_expanded_by_default = true;
+            rows.push(SphericalInspectorRow {
+                label: "所在格元",
+                value: format!("Cell {}", settlement.cell.raw()),
+            });
+            human_rows.extend(format_settlement_detail_rows(settlement));
+            human_rows.extend(format_human_cell_rows(
+                atlas_doc.snapshot(),
+                atlas_doc.habitat(),
+                settlement.cell,
+            ));
+        }
+        Some(SelectedSurfaceEntity::Route(rid)) => {
+            let atlas_doc = presentation
+                .document()
+                .atlas()
+                .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
+            let sr = atlas_doc.settlement_routes();
+            let route = sr.route(rid).ok_or(SphericalUiError::EntityValueMissing)?;
+            human_expanded_by_default = true;
+            rows.push(SphericalInspectorRow {
+                label: "道路等级",
+                value: route_tier_label(route.tier).to_owned(),
+            });
+            rows.push(SphericalInspectorRow {
+                label: "物理里程",
+                value: format!("{:.1} km（{} 边）", route.length_km, route.edges.len()),
+            });
+            human_rows.push(SphericalInspectorRow {
+                label: "静态旅行代价",
+                value: format!("{:.1} km eq", route.travel_cost_km),
+            });
+            human_rows.push(SphericalInspectorRow {
+                label: "Brandes 引力客流",
+                value: format!("{:.2}", route.gravity_flow),
+            });
+            let endpoint_str =
+                |opt: Option<crate::world::human::SettlementId>, cell: CellId| match opt {
+                    Some(sid) => format!("聚落 #{}（Cell {}）", sid.raw(), cell.raw()),
+                    None => format!("道路岔口（Cell {}）", cell.raw()),
+                };
+            human_rows.push(SphericalInspectorRow {
+                label: "起讫锚点",
+                value: format!(
+                    "{} ↔ {}",
+                    endpoint_str(route.start_settlement, route.cells[0]),
+                    endpoint_str(route.end_settlement, route.cells[route.cells.len() - 1])
+                ),
+            });
         }
         Some(SelectedSurfaceEntity::Edge(edge)) => {
             let index = edge.raw() as usize;
@@ -5777,7 +6024,12 @@ fn build_spherical_inspector_model_with_diagnostics(
                         .as_ref()
                         .is_none_or(|field| active_fields.contains(&Some(field)))
             }
-            Some(SelectedSurfaceEntity::Edge(_)) | None => {
+            Some(
+                SelectedSurfaceEntity::Edge(_)
+                | SelectedSurfaceEntity::Settlement(_)
+                | SelectedSurfaceEntity::Route(_),
+            )
+            | None => {
                 diagnostic.cell_id.is_none()
                     && diagnostic
                         .field_id
@@ -5871,6 +6123,94 @@ fn format_human_cell_rows(
             value: format!(
                 "高程 {:.0} m｜双侧山脊 +{:.0} m｜双侧谷地 −{:.0} m",
                 pass.elevation_m, pass.ridge_prominence_m, pass.valley_drop_m
+            ),
+        });
+    }
+    rows
+}
+
+fn settlement_tier_label(tier: crate::world::human::SettlementTier) -> &'static str {
+    match tier {
+        crate::world::human::SettlementTier::Metropolis => "大都市（Metropolis）",
+        crate::world::human::SettlementTier::RegionalCenter => "区域中心（Regional Center）",
+        crate::world::human::SettlementTier::Town => "城镇（Town）",
+    }
+}
+
+fn route_tier_label(tier: crate::world::human::RouteTier) -> &'static str {
+    match tier {
+        crate::world::human::RouteTier::Trunk => "主干大道（Trunk）",
+        crate::world::human::RouteTier::Regional => "区域干道（Regional）",
+        crate::world::human::RouteTier::Local => "地方支路（Local）",
+    }
+}
+
+fn format_settlement_detail_rows(
+    s: &crate::world::human::Settlement,
+) -> Vec<SphericalInspectorRow> {
+    let mut rows = vec![
+        SphericalInspectorRow {
+            label: "聚落等级",
+            value: settlement_tier_label(s.tier).to_owned(),
+        },
+        SphericalInspectorRow {
+            label: "相对规模指数",
+            value: format!("{:.2}（流域载荷 {:.0}）", s.size_index, s.catchment_weight),
+        },
+        SphericalInspectorRow {
+            label: "路网连通度",
+            value: format!(
+                "{} 条路段｜过境中心性 {:.2}",
+                s.connectivity, s.traffic_centrality
+            ),
+        },
+    ];
+    let mut tags = Vec::new();
+    if s.is_major_hub {
+        tags.push("陆块枢纽");
+    }
+    if s.is_natural_harbor {
+        tags.push("天然良港代理");
+    }
+    if s.is_pass_town {
+        tags.push("关隘镇");
+    }
+    if !tags.is_empty() {
+        rows.push(SphericalInspectorRow {
+            label: "聚落特征",
+            value: tags.join(" · "),
+        });
+    }
+    rows
+}
+
+fn format_cell_settlement_route_rows(
+    sr: &crate::world::human::SettlementRouteSnapshot,
+    cell: CellId,
+) -> Vec<SphericalInspectorRow> {
+    let mut rows = Vec::new();
+    if let Some(s) = sr.settlement_at(cell) {
+        rows.extend(format_settlement_detail_rows(s));
+    }
+    let touching = sr.routes_touching_cell(cell);
+    if !touching.is_empty() {
+        let mut best_tier = crate::world::human::RouteTier::Local;
+        let mut max_flow = 0.0_f32;
+        for &rid in touching {
+            if let Some(seg) = sr.route(rid) {
+                if seg.tier < best_tier {
+                    best_tier = seg.tier;
+                }
+                max_flow = max_flow.max(seg.gravity_flow);
+            }
+        }
+        rows.push(SphericalInspectorRow {
+            label: "途经道路",
+            value: format!(
+                "{} 条（最高：{}｜峰值客流 {:.1}）",
+                touching.len(),
+                route_tier_label(best_tier),
+                max_flow
             ),
         });
     }

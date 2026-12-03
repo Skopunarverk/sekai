@@ -252,15 +252,16 @@ pub(crate) fn classify_by_gravity(
 
     for (si, seg) in network.segments.iter().enumerate() {
         let tier = seg_tiers[si];
-        for city_opt in [seg.start_settlement, seg.end_settlement] {
-            if let Some(sid) = city_opt {
-                let ci = sid.raw() as usize;
-                conn_total[ci] = conn_total[ci].saturating_add(1);
-                match tier {
-                    RouteTier::Trunk => conn_trunk[ci] += 1,
-                    RouteTier::Regional => conn_regional[ci] += 1,
-                    RouteTier::Local => conn_local[ci] += 1,
-                }
+        for sid in [seg.start_settlement, seg.end_settlement]
+            .into_iter()
+            .flatten()
+        {
+            let ci = sid.raw() as usize;
+            conn_total[ci] = conn_total[ci].saturating_add(1);
+            match tier {
+                RouteTier::Trunk => conn_trunk[ci] += 1,
+                RouteTier::Regional => conn_regional[ci] += 1,
+                RouteTier::Local => conn_local[ci] += 1,
             }
         }
     }
@@ -848,12 +849,12 @@ mod tests {
             .expect("closure succeeds");
 
         // All edges on the backbone 0-1-2-3-4-5 must be Trunk.
-        for i in 0..5 {
-            assert_eq!(classified.routes[i].tier, RouteTier::Trunk);
+        for route in &classified.routes[..5] {
+            assert_eq!(route.tier, RouteTier::Trunk);
         }
         // All hanging non-hub spur edges 2-6-7-8-9 must be peeled off Trunk!
-        for i in 5..9 {
-            assert_ne!(classified.routes[i].tier, RouteTier::Trunk);
+        for route in &classified.routes[5..9] {
+            assert_ne!(route.tier, RouteTier::Trunk);
         }
         // Hubs must be >= RegionalCenter, and at least one Metropolis exists.
         assert!(classified

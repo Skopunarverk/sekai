@@ -83,6 +83,12 @@ impl SphericalWorldFieldDocument {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::habitat)
     }
+
+    /// Returns the published M2 settlements and macro road-network snapshot when active.
+    pub fn settlement_routes(&self) -> Option<&crate::world::human::SettlementRouteSnapshot> {
+        self.atlas()
+            .map(super::atlas_display::AtlasFieldDocument::settlement_routes)
+    }
     /// Returns the verified presentation source derived from the document.
     pub fn presentation_source(&self) -> SphericalPresentationSource {
         match self {

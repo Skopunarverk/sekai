@@ -1,18 +1,53 @@
-//! Renderer-neutral presentation preparation for human-geography markers on truth layer T.
+//! Renderer-neutral presentation preparation for M1/M2 human-geography features on truth layer T.
 //!
-//! Resolves dry-land presentation anchors using the same fine-bed classifier and
-//! `ATLAS_SUPPORT_DEPTH = 2` fan quadrature support as terrain water fractions,
-//! without mutating authoritative truth-layer `CellId` identities.
+//! Resolves dry-land presentation anchors via batch fine-bed surface checks +
+//! `ATLAS_SUPPORT_DEPTH = 2` fan-quadrature fallback, applies presentation-only
+//! river-edge normal offset, performs anchored 3-pass spherical Chaikin smoothing
+//! with wet-midpoint fallback, and splits 2D projected roads across the `±π`
+//! central-meridian seam without mutating authoritative truth-layer identities.
 
-use super::palette::{PASS_MARKER_FILL_LINEAR, PASS_MARKER_OUTLINE_LINEAR};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+use super::palette::{
+    PASS_MARKER_FILL_LINEAR, PASS_MARKER_OUTLINE_LINEAR, ROAD_LOCAL_CORE_LINEAR,
+    ROAD_REGIONAL_CORE_LINEAR, ROAD_TRUNK_CASING_LINEAR, ROAD_TRUNK_CORE_LINEAR,
+    SETTLEMENT_METRO_FILL_LINEAR, SETTLEMENT_METRO_OUTLINE_LINEAR, SETTLEMENT_REGIONAL_FILL_LINEAR,
+    SETTLEMENT_REGIONAL_OUTLINE_LINEAR, SETTLEMENT_TOWN_FILL_LINEAR,
+    SETTLEMENT_TOWN_OUTLINE_LINEAR,
+};
 use super::spherical_mesh::project_unit_direction;
 use super::spherical_projection::SphericalProjection;
-use crate::world::human::HabitatSnapshot;
+use crate::world::human::{
+    HabitatSnapshot, RouteSegmentId, RouteTier, SettlementId, SettlementRouteSnapshot,
+    SettlementTier,
+};
 use crate::world::natural::{AtlasTerrainSnapshot, SurfaceWaterKind};
-use crate::world::CellId;
+use crate::world::spatial::UnitVector3;
+use crate::world::{CellId, EdgeId};
 
-/// Screen-space logical radius (in physical pixels before DPR or logical px) of a pass marker.
+/// Screen-space logical radius of a mountain-pass diamond marker.
 const PASS_MARKER_RADIUS_PX: f32 = 6.5;
+/// Screen-space logical radius of a Metropolis double-ring emblem.
+const METRO_MARKER_RADIUS_PX: f32 = 6.2;
+/// Screen-space logical radius of a RegionalCenter solid dot.
+const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
+/// Screen-space logical radius of a Town soft dot.
+const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
+
+/// Visual line widths (logical pixels) for M2 roads (spec §5.2).
+const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 3.4;
+const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 2.0;
+const ROAD_REGIONAL_WIDTH_PX: f32 = 1.5;
+const ROAD_LOCAL_WIDTH_PX: f32 = 1.0;
+
+/// Angular normal offset (~8 km on Earth) pushing road control points slightly
+/// beside river centerlines when sharing a canonical edge (spec §5.1 #2).
+const RIVER_ROAD_OFFSET_RAD: f64 = 8_000.0 / 6_371_000.0;
+/// Number of anchored spherical Chaikin smoothing passes (Chaikin 1974; spec §5.1 #3).
+const CHAIKIN_ITERATIONS: usize = 3;
+/// Bisection steps for exact `±π` central-meridian seam splitting.
+const SEAM_BISECTION_STEPS: usize = 40;
 
 /// Shape discriminator shared between presentation and the GPU marker shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +55,12 @@ const PASS_MARKER_RADIUS_PX: f32 = 6.5;
 pub enum HumanMarkerShape {
     /// Strategic mountain-pass diamond marker (M1).
     PassDiamond = 0,
+    /// Major metropolis concentric double-ring emblem (M2).
+    MetropolisDoubleRing = 1,
+    /// Secondary regional center solid bordered circle (M2).
+    RegionalCenterDot = 2,
+    /// Local town soft dot with shader-side zoom fade (M2).
+    TownDot = 3,
 }
 
 /// One projected 2D map marker ready for GPU upload.
@@ -52,11 +93,403 @@ pub struct HumanGlobeMarker {
     pub shape: HumanMarkerShape,
 }
 
+/// One projected 2D road segment ready for GPU upload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HumanMapRoadSegment {
+    /// Projected 2D start point.
+    pub start: [f32; 2],
+    /// Projected 2D end point.
+    pub end: [f32; 2],
+    /// Linear-space RGBA color.
+    pub color: [f32; 4],
+    /// Stroke width in logical pixels.
+    pub width_px: f32,
+}
+
+/// One 3D globe road segment ready for GPU upload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HumanGlobeRoadSegment {
+    /// Unit direction of the start point on the sphere.
+    pub start: [f32; 3],
+    /// Unit direction of the end point on the sphere.
+    pub end: [f32; 3],
+    /// Linear-space RGBA color.
+    pub color: [f32; 4],
+    /// Stroke width in logical pixels.
+    pub width_px: f32,
+}
+
+/// One smoothed 3D spherical polyline for a published compressed route segment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedHumanRoutePolyline {
+    /// Authoritative compressed route segment ID.
+    pub id: RouteSegmentId,
+    /// Road tier for styling and picking diagnostics.
+    pub tier: RouteTier,
+    /// Ordered unit directions along the smoothed spherical polyline.
+    pub points: Vec<UnitVector3>,
+}
+
+/// One resolved 3D dry-land anchor for a published settlement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedSettlementAnchor {
+    /// Authoritative settlement ID.
+    pub id: SettlementId,
+    /// Authoritative cell hosting this settlement.
+    pub cell: CellId,
+    /// Settlement tier for symbol styling.
+    pub tier: SettlementTier,
+    /// Resolved dry-land unit direction on the sphere.
+    pub direction: UnitVector3,
+}
+
+/// One resolved 3D dry-land anchor for a published mountain pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedPassAnchor {
+    /// Authoritative pass cell ID.
+    pub cell: CellId,
+    /// Resolved dry-land unit direction on the sphere.
+    pub direction: UnitVector3,
+}
+
+/// Projection-independent 3D spherical presentation geometry for M1 passes and
+/// M2 settlements & smoothed roads, built once per published world.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedHumanGlobeGeometry {
+    passes: Vec<PreparedPassAnchor>,
+    settlements: Vec<PreparedSettlementAnchor>,
+    routes: Vec<PreparedHumanRoutePolyline>,
+}
+
+/// Projection-ready GPU primitives for roads, settlements, and mountain passes.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedHumanGpuPrimitives {
+    /// Ordered 2D road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
+    pub map_roads: Vec<HumanMapRoadSegment>,
+    /// Ordered 3D road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
+    pub globe_roads: Vec<HumanGlobeRoadSegment>,
+    /// Ordered 2D settlement markers (`Town` -> `RegionalCenter` -> `Metropolis`).
+    pub map_settlements: Vec<HumanMapMarker>,
+    /// Ordered 3D settlement markers (`Town` -> `RegionalCenter` -> `Metropolis`).
+    pub globe_settlements: Vec<HumanGlobeMarker>,
+    /// 2D mountain-pass diamond markers.
+    pub map_passes: Vec<HumanMapMarker>,
+    /// 3D mountain-pass diamond markers.
+    pub globe_passes: Vec<HumanGlobeMarker>,
+}
+
+impl PreparedHumanGlobeGeometry {
+    /// Builds projection-independent dry anchors and anchored 3-pass spherical Chaikin
+    /// route polylines in a single batched fine-bed surface check pass (spec §5.1).
+    pub fn build(
+        atlas: &AtlasTerrainSnapshot,
+        habitat: &HabitatSnapshot,
+        settlement_routes: &SettlementRouteSnapshot,
+    ) -> Self {
+        let surface = atlas.surface();
+        let cells = surface.cells();
+        let edges = surface.edges();
+
+        // 1. Collect all unique cells touched by passes, settlements, and route segments.
+        let mut unique_cells: Vec<CellId> = Vec::new();
+        let mut cell_to_slot: HashMap<u32, usize> = HashMap::new();
+        let mut intern = |cell: CellId| {
+            let raw = cell.raw();
+            if let std::collections::hash_map::Entry::Vacant(e) = cell_to_slot.entry(raw) {
+                let slot = unique_cells.len();
+                e.insert(slot);
+                unique_cells.push(cell);
+            }
+        };
+        for pass in habitat.mountain_passes() {
+            intern(pass.cell);
+        }
+        for settlement in settlement_routes.settlements() {
+            intern(settlement.cell);
+        }
+        for route in settlement_routes.routes() {
+            for &cell in &route.cells {
+                intern(cell);
+            }
+        }
+
+        let resolved = resolve_dry_anchors(atlas, &unique_cells);
+        let anchor_of = |cell: CellId| -> [f64; 3] {
+            let slot = cell_to_slot[&cell.raw()];
+            resolved[slot]
+        };
+
+        // 2. Build pass & settlement anchors.
+        let passes: Vec<PreparedPassAnchor> = habitat
+            .mountain_passes()
+            .iter()
+            .filter_map(|pass| {
+                let p = anchor_of(pass.cell);
+                UnitVector3::new(p[0], p[1], p[2])
+                    .ok()
+                    .map(|direction| PreparedPassAnchor {
+                        cell: pass.cell,
+                        direction,
+                    })
+            })
+            .collect();
+
+        let settlements: Vec<PreparedSettlementAnchor> = settlement_routes
+            .settlements()
+            .iter()
+            .filter_map(|s| {
+                let p = anchor_of(s.cell);
+                UnitVector3::new(p[0], p[1], p[2])
+                    .ok()
+                    .map(|direction| PreparedSettlementAnchor {
+                        id: s.id,
+                        cell: s.cell,
+                        tier: s.tier,
+                        direction,
+                    })
+            })
+            .collect();
+
+        // 3. Identify river edges so roads sharing a river edge get a subtle visual offset.
+        let mut river_edges: HashSet<EdgeId> = HashSet::new();
+        for reach in atlas.rivers() {
+            let u = reach.from_cell as usize;
+            let v = reach.to_cell as usize;
+            if u < cells.len() && v < cells.len() {
+                for &eid in &cells[u].boundary_edges {
+                    let e = &edges[eid.raw() as usize];
+                    let other = if e.cells[0].raw() as usize == u {
+                        e.cells[1].raw() as usize
+                    } else {
+                        e.cells[0].raw() as usize
+                    };
+                    if other == v {
+                        river_edges.insert(eid);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4. Construct raw dry-anchor polylines + anchored 3-pass spherical Chaikin smoothing.
+        let mut raw_polylines: Vec<Vec<[f64; 3]>> =
+            Vec::with_capacity(settlement_routes.routes().len());
+        let mut smoothed_polylines: Vec<Vec<[f64; 3]>> =
+            Vec::with_capacity(settlement_routes.routes().len());
+        let mut check_dirs: Vec<[f64; 3]> = Vec::new();
+        let mut check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+
+        for (seg_idx, route) in settlement_routes.routes().iter().enumerate() {
+            let mut base_pts: Vec<[f64; 3]> = route.cells.iter().map(|&c| anchor_of(c)).collect();
+            // Presentation-only normal offset on interior points incident to a river edge.
+            if base_pts.len() >= 3 {
+                let mut offset_pts = base_pts.clone();
+                for k in 1..(base_pts.len() - 1) {
+                    let prev_river = river_edges.contains(&route.edges[k - 1]);
+                    let next_river = river_edges.contains(&route.edges[k]);
+                    if prev_river || next_river {
+                        let tangent = normalize3(sub3(base_pts[k + 1], base_pts[k - 1]));
+                        let normal = normalize3(cross3(base_pts[k], tangent));
+                        offset_pts[k] =
+                            normalize3(add3(base_pts[k], scale3(normal, RIVER_ROAD_OFFSET_RAD)));
+                    }
+                }
+                base_pts = offset_pts;
+            }
+            let smooth = anchored_spherical_chaikin(&base_pts, CHAIKIN_ITERATIONS);
+            // Collect interior smoothed points for batch fine-bed wet-midpoint check.
+            if smooth.len() > 2 {
+                let start = check_dirs.len();
+                for pt in &smooth[1..(smooth.len() - 1)] {
+                    check_dirs.push(*pt);
+                }
+                check_ranges.push((seg_idx, start..check_dirs.len()));
+            }
+            raw_polylines.push(base_pts);
+            smoothed_polylines.push(smooth);
+        }
+
+        // 5. Batch-check smoothed interior points; fall back to unsmoothed dry-anchor chord if any dips wet.
+        if !check_dirs.is_empty() {
+            if let Ok(samples) = atlas.sample_surface_batch(&check_dirs, &|| false) {
+                for (seg_idx, range) in check_ranges {
+                    let any_wet = samples[range]
+                        .iter()
+                        .any(|s| s.water != SurfaceWaterKind::DryLand);
+                    if any_wet {
+                        smoothed_polylines[seg_idx] = raw_polylines[seg_idx].clone();
+                    }
+                }
+            }
+        }
+
+        let routes: Vec<PreparedHumanRoutePolyline> = settlement_routes
+            .routes()
+            .iter()
+            .zip(smoothed_polylines)
+            .map(|(route, pts)| PreparedHumanRoutePolyline {
+                id: route.id,
+                tier: route.tier,
+                points: pts
+                    .into_iter()
+                    .filter_map(|p| UnitVector3::new(p[0], p[1], p[2]).ok())
+                    .collect(),
+            })
+            .collect();
+
+        Self {
+            passes,
+            settlements,
+            routes,
+        }
+    }
+
+    /// Returns resolved 3D pass anchors for rendering and same-source picking.
+    pub fn passes(&self) -> &[PreparedPassAnchor] {
+        &self.passes
+    }
+
+    /// Returns resolved 3D settlement anchors for rendering and same-source picking.
+    pub fn settlements(&self) -> &[PreparedSettlementAnchor] {
+        &self.settlements
+    }
+
+    /// Returns smoothed 3D route polylines for rendering and same-source picking.
+    pub fn routes(&self) -> &[PreparedHumanRoutePolyline] {
+        &self.routes
+    }
+
+    /// Projects the 3D human geometry into layered 2D map and 3D globe GPU primitives
+    /// for `projection`, with true `±π` central-meridian seam splitting on 2D roads.
+    pub fn project_for_view(&self, projection: SphericalProjection) -> PreparedHumanGpuPrimitives {
+        let mut out = PreparedHumanGpuPrimitives::default();
+
+        // 1. Roads: layered draw order (Trunk casing -> Local core -> Regional core -> Trunk core).
+        let mut emit_route_layer = |tier_filter: RouteTier, color: [f32; 4], width_px: f32| {
+            for poly in &self.routes {
+                if poly.tier != tier_filter || poly.points.len() < 2 {
+                    continue;
+                }
+                for pair in poly.points.windows(2) {
+                    let a = pair[0];
+                    let b = pair[1];
+                    let ac = a.components();
+                    let bc = b.components();
+                    out.globe_roads.push(HumanGlobeRoadSegment {
+                        start: [ac[0] as f32, ac[1] as f32, ac[2] as f32],
+                        end: [bc[0] as f32, bc[1] as f32, bc[2] as f32],
+                        color,
+                        width_px,
+                    });
+                    for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
+                        out.map_roads.push(HumanMapRoadSegment {
+                            start: p0,
+                            end: p1,
+                            color,
+                            width_px,
+                        });
+                    }
+                }
+            }
+        };
+
+        emit_route_layer(
+            RouteTier::Trunk,
+            ROAD_TRUNK_CASING_LINEAR,
+            ROAD_TRUNK_CASING_WIDTH_PX,
+        );
+        emit_route_layer(
+            RouteTier::Local,
+            ROAD_LOCAL_CORE_LINEAR,
+            ROAD_LOCAL_WIDTH_PX,
+        );
+        emit_route_layer(
+            RouteTier::Regional,
+            ROAD_REGIONAL_CORE_LINEAR,
+            ROAD_REGIONAL_WIDTH_PX,
+        );
+        emit_route_layer(
+            RouteTier::Trunk,
+            ROAD_TRUNK_CORE_LINEAR,
+            ROAD_TRUNK_CORE_WIDTH_PX,
+        );
+
+        // 2. Settlements: draw order Town -> RegionalCenter -> Metropolis so hubs sit on top.
+        for tier_order in [
+            SettlementTier::Town,
+            SettlementTier::RegionalCenter,
+            SettlementTier::Metropolis,
+        ] {
+            let (radius_px, fill_color, outline_color, shape) = match tier_order {
+                SettlementTier::Metropolis => (
+                    METRO_MARKER_RADIUS_PX,
+                    SETTLEMENT_METRO_FILL_LINEAR,
+                    SETTLEMENT_METRO_OUTLINE_LINEAR,
+                    HumanMarkerShape::MetropolisDoubleRing,
+                ),
+                SettlementTier::RegionalCenter => (
+                    REGIONAL_MARKER_RADIUS_PX,
+                    SETTLEMENT_REGIONAL_FILL_LINEAR,
+                    SETTLEMENT_REGIONAL_OUTLINE_LINEAR,
+                    HumanMarkerShape::RegionalCenterDot,
+                ),
+                SettlementTier::Town => (
+                    TOWN_MARKER_RADIUS_PX,
+                    SETTLEMENT_TOWN_FILL_LINEAR,
+                    SETTLEMENT_TOWN_OUTLINE_LINEAR,
+                    HumanMarkerShape::TownDot,
+                ),
+            };
+            for s in &self.settlements {
+                if s.tier != tier_order {
+                    continue;
+                }
+                let dc = s.direction.components();
+                out.globe_settlements.push(HumanGlobeMarker {
+                    position: [dc[0] as f32, dc[1] as f32, dc[2] as f32],
+                    radius_px,
+                    fill_color,
+                    outline_color,
+                    shape,
+                });
+                if let Some(projected) = project_unit_direction(projection, dc) {
+                    out.map_settlements.push(HumanMapMarker {
+                        position: [projected[0] as f32, projected[1] as f32],
+                        radius_px,
+                        fill_color,
+                        outline_color,
+                        shape,
+                    });
+                }
+            }
+        }
+
+        // 3. Mountain passes (M1).
+        for pass in &self.passes {
+            let dc = pass.direction.components();
+            out.globe_passes.push(HumanGlobeMarker {
+                position: [dc[0] as f32, dc[1] as f32, dc[2] as f32],
+                radius_px: PASS_MARKER_RADIUS_PX,
+                fill_color: PASS_MARKER_FILL_LINEAR,
+                outline_color: PASS_MARKER_OUTLINE_LINEAR,
+                shape: HumanMarkerShape::PassDiamond,
+            });
+            if let Some(projected) = project_unit_direction(projection, dc) {
+                out.map_passes.push(HumanMapMarker {
+                    position: [projected[0] as f32, projected[1] as f32],
+                    radius_px: PASS_MARKER_RADIUS_PX,
+                    fill_color: PASS_MARKER_FILL_LINEAR,
+                    outline_color: PASS_MARKER_OUTLINE_LINEAR,
+                    shape: HumanMarkerShape::PassDiamond,
+                });
+            }
+        }
+
+        out
+    }
+}
+
 /// Prepares projected 2D map markers and 3D globe markers for all M1 mountain passes.
-///
-/// Uses batch fine-bed surface checks on every pass cell's `site`, falling back to
-/// the nearest `DryLand` fan-quadrature leaf center when `site` falls in water,
-/// and deterministically to `cell.centroid` if all quadrature samples are wet.
 pub fn prepare_pass_markers(
     atlas: &AtlasTerrainSnapshot,
     habitat: &HabitatSnapshot,
@@ -112,7 +545,6 @@ pub fn resolve_dry_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> Ve
         return anchors;
     };
 
-    // Collect wet cells that need quadrature fallback.
     let mut wet_indices = Vec::new();
     let mut candidate_dirs = Vec::new();
     let mut candidate_ranges = Vec::new();
@@ -129,7 +561,6 @@ pub fn resolve_dry_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> Ve
             let vb = vertices[ring[(k + 1) % ring.len()].raw() as usize]
                 .position
                 .components();
-            // Level-2 fan quadrature leaf centers (splitting each sector triangle once into 4).
             let mab = normalize3(add3(va, vb));
             let mca = normalize3(add3(center, va));
             let mcb = normalize3(add3(center, vb));
@@ -181,8 +612,166 @@ pub fn resolve_dry_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> Ve
     anchors
 }
 
+/// Anchored spherical Chaikin corner-cutting (Chaikin 1974), keeping start and
+/// end anchor points rigidly locked on the unit sphere.
+pub fn anchored_spherical_chaikin(points: &[[f64; 3]], iterations: usize) -> Vec<[f64; 3]> {
+    if points.len() <= 2 || iterations == 0 {
+        return points.to_vec();
+    }
+    let mut cur = points.to_vec();
+    for _ in 0..iterations {
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for pair in cur.windows(2) {
+            let q = normalize3(add3(scale3(pair[0], 0.75), scale3(pair[1], 0.25)));
+            let r = normalize3(add3(scale3(pair[0], 0.25), scale3(pair[1], 0.75)));
+            next.push(q);
+            next.push(r);
+        }
+        if let Some(&last) = cur.last() {
+            next.push(last);
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Projects one minor spherical arc `(a, b)` into 1 or 2 planar 2D segments,
+/// splitting cleanly at the `±π` central-meridian seam via bisection (spec §5.1 #3).
+pub fn project_spherical_arc_split_at_seam(
+    projection: SphericalProjection,
+    a: UnitVector3,
+    b: UnitVector3,
+) -> Vec<[[f32; 2]; 2]> {
+    let cm = projection.central_meridian();
+    let lon_a = relative_longitude(a, cm);
+    let lon_b = relative_longitude(b, cm);
+    let lat_a = latitude(a);
+    let lat_b = latitude(b);
+
+    let delta = lon_b - lon_a;
+    if delta.abs() <= PI {
+        // Does not cross the antimeridian seam.
+        let Ok(pa) = projection.forward_latitude_relative_longitude(lat_a, lon_a) else {
+            return Vec::new();
+        };
+        let Ok(pb) = projection.forward_latitude_relative_longitude(lat_b, lon_b) else {
+            return Vec::new();
+        };
+        return vec![[
+            [pa.x() as f32, pa.y() as f32],
+            [pb.x() as f32, pb.y() as f32],
+        ]];
+    }
+
+    // Arc crosses the `±π` seam: unwrap `lon_b` across the seam and bisect for seam latitude.
+    let (seam_side_a, unwrapped_b, seam_side_b) = if delta > PI {
+        (-PI, lon_b - 2.0 * PI, PI)
+    } else {
+        (PI, lon_b + 2.0 * PI, -PI)
+    };
+
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let start_is_low = lon_a < seam_side_a;
+    for _ in 0..SEAM_BISECTION_STEPS {
+        let mid = 0.5 * (lo + hi);
+        let Some(dir) = minor_arc_dir(a, b, mid) else {
+            break;
+        };
+        let expected = lon_a + (unwrapped_b - lon_a) * mid;
+        let mid_lon = continuous_rel_lon(dir, cm, expected);
+        if (mid_lon < seam_side_a) == start_is_low {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let seam_dir = minor_arc_dir(a, b, 0.5 * (lo + hi)).unwrap_or(a);
+    let seam_lat = latitude(seam_dir);
+
+    let mut segments = Vec::with_capacity(2);
+    if let (Ok(p_a), Ok(p_seam_a)) = (
+        projection.forward_latitude_relative_longitude(lat_a, lon_a),
+        projection.forward_latitude_relative_longitude(seam_lat, seam_side_a),
+    ) {
+        let seg = [
+            [p_a.x() as f32, p_a.y() as f32],
+            [p_seam_a.x() as f32, p_seam_a.y() as f32],
+        ];
+        if (seg[0][0] - seg[1][0]).hypot(seg[0][1] - seg[1][1]) > 1e-6 {
+            segments.push(seg);
+        }
+    }
+    if let (Ok(p_seam_b), Ok(p_b)) = (
+        projection.forward_latitude_relative_longitude(seam_lat, seam_side_b),
+        projection.forward_latitude_relative_longitude(lat_b, lon_b),
+    ) {
+        let seg = [
+            [p_seam_b.x() as f32, p_seam_b.y() as f32],
+            [p_b.x() as f32, p_b.y() as f32],
+        ];
+        if (seg[0][0] - seg[1][0]).hypot(seg[0][1] - seg[1][1]) > 1e-6 {
+            segments.push(seg);
+        }
+    }
+    segments
+}
+
+fn latitude(dir: UnitVector3) -> f64 {
+    dir.components()[2].clamp(-1.0, 1.0).asin()
+}
+
+fn relative_longitude(dir: UnitVector3, central_meridian: f64) -> f64 {
+    let [x, y, _] = dir.components();
+    wrap_pi(y.atan2(x) - central_meridian)
+}
+
+fn continuous_rel_lon(dir: UnitVector3, central_meridian: f64, expected: f64) -> f64 {
+    let raw = relative_longitude(dir, central_meridian);
+    let turns = ((expected - raw) / (2.0 * PI)).round();
+    raw + turns * 2.0 * PI
+}
+
+fn wrap_pi(mut angle: f64) -> f64 {
+    while angle > PI {
+        angle -= 2.0 * PI;
+    }
+    while angle < -PI {
+        angle += 2.0 * PI;
+    }
+    angle
+}
+
+fn minor_arc_dir(a: UnitVector3, b: UnitVector3, t: f64) -> Option<UnitVector3> {
+    let ac = a.components();
+    let bc = b.components();
+    UnitVector3::new(
+        ac[0] * (1.0 - t) + bc[0] * t,
+        ac[1] * (1.0 - t) + bc[1] * t,
+        ac[2] * (1.0 - t) + bc[2] * t,
+    )
+    .ok()
+}
+
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
@@ -191,5 +780,48 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
         [1.0, 0.0, 0.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::SphericalProjectionKind;
+
+    #[test]
+    fn antimeridian_seam_split_emits_two_clean_half_segments_at_low_and_high_latitude() {
+        let proj = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
+        for lat_deg in [10.0_f64, 65.0_f64] {
+            let lat = lat_deg.to_radians();
+            let lon_a = 175.0_f64.to_radians();
+            let lon_b = (-175.0_f64).to_radians();
+            let a = UnitVector3::new(lat.cos() * lon_a.cos(), lat.cos() * lon_a.sin(), lat.sin())
+                .unwrap();
+            let b = UnitVector3::new(lat.cos() * lon_b.cos(), lat.cos() * lon_b.sin(), lat.sin())
+                .unwrap();
+            let segs = project_spherical_arc_split_at_seam(proj, a, b);
+            assert_eq!(
+                segs.len(),
+                2,
+                "arc crossing +-180 deg must split into 2 halves"
+            );
+            for [p0, p1] in segs {
+                assert!(
+                    (p0[0] - p1[0]).abs() < 0.5,
+                    "split half-segment must not span across the whole map"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_chaikin_preserves_exact_endpoints() {
+        let p0 = normalize3([1.0, 0.0, 0.0]);
+        let p1 = normalize3([0.8, 0.6, 0.2]);
+        let p2 = normalize3([0.5, 0.8, 0.3]);
+        let out = anchored_spherical_chaikin(&[p0, p1, p2], 3);
+        assert!(out.len() > 3);
+        assert_eq!(out[0], p0);
+        assert_eq!(*out.last().unwrap(), p2);
     }
 }
