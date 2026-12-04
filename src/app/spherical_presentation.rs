@@ -95,6 +95,11 @@ impl SphericalWorldFieldDocument {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::settlement_routes)
     }
+    /// Returns the published M5 place-name snapshot when active (Civ Atlas worlds).
+    pub fn toponymy(&self) -> Option<&crate::world::human::ToponymySnapshot> {
+        self.atlas()
+            .map(super::atlas_display::AtlasFieldDocument::toponymy)
+    }
     /// Returns the verified presentation source derived from the document.
     pub fn presentation_source(&self) -> SphericalPresentationSource {
         match self {

@@ -67,10 +67,10 @@ use crate::{
             apply_spherical_canvas_action, derived_pick_rows,
             interact_spherical_canvas_with_minerals, paint_mineral_deposits,
             paint_spherical_attribution_badge, paint_spherical_canvas_legend,
-            paint_spherical_graticule, queue_spherical_canvas_callback, show_spherical_controls,
-            show_spherical_derived_pick, show_spherical_hover_panel, show_spherical_inspector,
-            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
-            SphericalInspectorCache,
+            paint_spherical_graticule, paint_spherical_place_labels,
+            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
+            show_spherical_hover_panel, show_spherical_inspector, SphericalCanvasAction,
+            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -3401,8 +3401,8 @@ impl TemplateApp {
                 {
                     ctx.request_repaint();
                 }
-                let queued = self.spherical_presentation.read_resource(|current| {
-                    current.as_ref().is_some_and(|presentation| {
+                let painted = self.spherical_presentation.read_resource(|current| {
+                    current.as_ref().map(|presentation| {
                         queue_spherical_canvas_callback(
                             ui,
                             presentation,
@@ -3419,6 +3419,12 @@ impl TemplateApp {
                                 &self.mineral_view,
                             );
                         }
+                        let placed_labels = paint_spherical_place_labels(
+                            ui,
+                            presentation,
+                            &self.spherical_canvas_state,
+                            rect,
+                        );
                         paint_spherical_canvas_legend(
                             ui,
                             presentation,
@@ -3426,9 +3432,13 @@ impl TemplateApp {
                             rect,
                         );
                         paint_spherical_attribution_badge(ui, &self.spherical_canvas_state, rect);
-                        true
+                        placed_labels
                     })
                 });
+                let queued = painted.is_some();
+                if let Some(placed_labels) = painted {
+                    self.spherical_canvas_state.set_placed_labels(placed_labels);
+                }
                 if queued
                     && self.build_observation.as_ref().is_some_and(|o| {
                         let metrics = o.metrics.lock().expect("timing lock");

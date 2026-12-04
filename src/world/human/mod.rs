@@ -5,6 +5,7 @@ pub mod constants;
 mod fields;
 mod habitat;
 mod routes;
+mod toponymy;
 
 pub use civilization::{
     classify_culture_archetype, CivilizationSnapshot, CivilizationValidationError, Culture,
@@ -13,9 +14,9 @@ pub use civilization::{
 pub use constants::{
     CIVILIZATION_PALETTE_SLOTS, HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX,
     HUMAN_CIVILIZATION_MODEL_VERSION, HUMAN_HABITAT_MODEL_VERSION,
-    HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES, MAJOR_RIVER_DISCHARGE_M3_S,
-    PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M, PASS_MIN_VALLEY_DROP_M,
-    RIVER_DISCHARGE_REF_M3_S,
+    HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, HUMAN_TOPONYMY_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES,
+    MAJOR_RIVER_DISCHARGE_M3_S, PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M,
+    PASS_MIN_VALLEY_DROP_M, RIVER_DISCHARGE_REF_M3_S,
 };
 pub use fields::{habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas};
 pub use habitat::{
@@ -30,3 +31,7 @@ pub use routes::{
     RouteTier, Settlement, SettlementId, SettlementRouteSnapshot, SettlementRouteValidationError,
     SettlementTier, WaterRouteNetwork,
 };
+pub(crate) use toponymy::{
+    check_place_name, forbidden_junction, write_zh_word, Coda, Onset, Orthography, Syllable, Vowel,
+};
+pub use toponymy::{PlaceName, ToponymTable, ToponymySnapshot, ToponymyValidationError};

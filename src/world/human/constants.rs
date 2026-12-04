@@ -403,3 +403,30 @@ pub const POLITY_BORDER_CROSSING_PENALTY: f32 = 1.45;
 /// Number of distinct curated cartographic atlas hues available for Welsh-Powell graph coloring
 /// of adjacent cultures and polities (matched by `view::palette::POLITY_ATLAS_PALETTE`).
 pub const CIVILIZATION_PALETTE_SLOTS: u8 = 16;
+
+// ---------------------------------------------------------------------------
+// M5: Procedural Toponymy
+// ---------------------------------------------------------------------------
+
+/// Identity version for the M5 `ToponymyStage` artifact and fingerprint.
+///
+/// Bump whenever the phoneme inventory, transliteration table, language sampling,
+/// word building, or naming order changes any published name (`AGENTS.md` artifact
+/// versioning rule).
+pub const HUMAN_TOPONYMY_MODEL_VERSION: u32 = 1;
+/// Minimum Latin length of a specific name. O'Leary's naming-language default is 5; lowered
+/// to 4 so two-syllable names whose Chinese form is two characters remain reachable
+/// (M5 spec §2.4).
+pub const TOPONYM_MIN_LATIN_CHARS: usize = 4;
+/// Maximum Latin length of a specific name (O'Leary naming-language default `maxchar = 12`).
+pub const TOPONYM_MAX_LATIN_CHARS: usize = 12;
+/// Minimum Chinese transliteration length (characters) of a specific name.
+pub const TOPONYM_MIN_ZH_CHARS: usize = 2;
+/// Maximum Chinese transliteration length (characters) of a specific name; an author prior
+/// bounding map label length (M5 spec §8 open question 1).
+pub const TOPONYM_MAX_ZH_CHARS: usize = 5;
+/// Maximum candidate names drawn per `makeName` call before generation reports exhaustion
+/// (bounded replacement for O'Leary's unbounded retry loop).
+pub const TOPONYM_MAX_NAME_ATTEMPTS: usize = 4_096;
+/// Maximum draws when coining one fresh syllable or word before reusing existing morphemes.
+pub const TOPONYM_MAX_SYLLABLE_ATTEMPTS: usize = 64;

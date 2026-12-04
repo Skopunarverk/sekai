@@ -55,6 +55,24 @@ const POLITY_BORDER_CASING_WIDTH_PX: f32 = 3.8;
 const POLITY_BORDER_CORE_WIDTH_PX: f32 = 1.95;
 const FRONTIER_BORDER_WIDTH_PX: f32 = 1.45;
 
+/// Physical screen scale (pixels per radian) where `Town` markers reach full opacity.
+/// Matches the end of the `fs_marker` town fade in `assets/shaders/spherical_field.wgsl`;
+/// town name labels appear from this scale so labels never outrun their faded symbols.
+pub const TOWN_MARKER_FULL_OPACITY_PX_PER_RAD: f64 = 560.0;
+
+/// Returns the physical-pixel billboard radius of a settlement marker (shared by GPU markers
+/// and label collision boxes).
+pub const fn settlement_marker_radius_px(tier: SettlementTier, is_capital: bool) -> f32 {
+    if is_capital {
+        return CAPITAL_MARKER_RADIUS_PX;
+    }
+    match tier {
+        SettlementTier::Metropolis => METRO_MARKER_RADIUS_PX,
+        SettlementTier::RegionalCenter => REGIONAL_MARKER_RADIUS_PX,
+        SettlementTier::Town => TOWN_MARKER_RADIUS_PX,
+    }
+}
+
 /// Physical screen scale (pixels per radian) where `Local` feeder roads begin fading in.
 /// Shared between CPU screen-space picking and `assets/shaders/spherical_field.wgsl`.
 pub const ROAD_LOCAL_FADE_START_PX_PER_RAD: f64 = 340.0;
@@ -704,21 +722,19 @@ impl PreparedHumanGlobeGeometry {
             SettlementTier::RegionalCenter,
             SettlementTier::Metropolis,
         ] {
-            let (radius_px, fill_color, outline_color, shape) = match tier_order {
+            let radius_px = settlement_marker_radius_px(tier_order, false);
+            let (fill_color, outline_color, shape) = match tier_order {
                 SettlementTier::Metropolis => (
-                    METRO_MARKER_RADIUS_PX,
                     SETTLEMENT_METRO_FILL_LINEAR,
                     SETTLEMENT_METRO_OUTLINE_LINEAR,
                     HumanMarkerShape::MetropolisDoubleRing,
                 ),
                 SettlementTier::RegionalCenter => (
-                    REGIONAL_MARKER_RADIUS_PX,
                     SETTLEMENT_REGIONAL_FILL_LINEAR,
                     SETTLEMENT_REGIONAL_OUTLINE_LINEAR,
                     HumanMarkerShape::RegionalCenterDot,
                 ),
                 SettlementTier::Town => (
-                    TOWN_MARKER_RADIUS_PX,
                     SETTLEMENT_TOWN_FILL_LINEAR,
                     SETTLEMENT_TOWN_OUTLINE_LINEAR,
                     HumanMarkerShape::TownDot,

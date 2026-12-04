@@ -7,17 +7,19 @@ use std::sync::Arc;
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
 use crate::engine::{BuildOutcome, PreparedArtifact};
-use crate::generators::human::{CivilizationArtifact, HabitatArtifact, SettlementRouteArtifact};
+use crate::generators::human::{
+    CivilizationArtifact, HabitatArtifact, SettlementRouteArtifact, ToponymyArtifact,
+};
 use crate::generators::natural::{AtlasMetallogenicEnvArtifact, AtlasTerrainArtifact};
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
-    PreparedHumanGlobeGeometry, SphericalPresentationSource,
+    PreparedHumanGlobeGeometry, PreparedMapLabels, SphericalPresentationSource,
 };
 use crate::world::fields::{FieldId, FieldRegistry, FieldRegistryBuilder, ValueRange};
 use crate::world::human::{
     habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas,
     CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, SettlementRouteSnapshot,
-    HABITABILITY_DISPLAY_MAX,
+    ToponymySnapshot, HABITABILITY_DISPLAY_MAX,
 };
 use crate::world::natural::atlas_terrain::{
     atlas_climate_face_resolution, atlas_climate_model_profile,
@@ -38,7 +40,9 @@ pub struct AtlasFieldDocument {
     habitat: Arc<HabitatArtifact>,
     civilization: Arc<CivilizationArtifact>,
     settlement_routes: Arc<SettlementRouteArtifact>,
+    toponymy: Arc<ToponymyArtifact>,
     human_geometry: PreparedHumanGlobeGeometry,
+    map_labels: PreparedMapLabels,
     land_route_cost_display: Vec<f32>,
     source: SphericalPresentationSource,
     registry: FieldRegistry,
@@ -73,6 +77,10 @@ impl AtlasFieldDocument {
             .artifacts
             .get::<SettlementRouteArtifact>()
             .map_err(|e| e.to_string())?;
+        let toponymy = outcome
+            .artifacts
+            .get::<ToponymyArtifact>()
+            .map_err(|e| e.to_string())?;
         let snapshot = artifact.get().snapshot();
         habitat
             .snapshot()
@@ -86,11 +94,22 @@ impl AtlasFieldDocument {
             .snapshot()
             .validate_against(snapshot, habitat.snapshot(), civilization.snapshot())
             .map_err(|e| e.to_string())?;
+        toponymy
+            .snapshot()
+            .validate_against(civilization.snapshot(), settlement_routes.snapshot())
+            .map_err(|e| e.to_string())?;
         let human_geometry = PreparedHumanGlobeGeometry::build(
             snapshot,
             habitat.snapshot(),
             civilization.snapshot(),
             settlement_routes.snapshot(),
+        );
+        let map_labels = PreparedMapLabels::build(
+            snapshot,
+            civilization.snapshot(),
+            settlement_routes.snapshot(),
+            toponymy.snapshot(),
+            &human_geometry,
         );
         let land_route_cost_display = habitat.snapshot().finite_land_route_cost_display();
         let surface = snapshot.surface();
@@ -146,7 +165,9 @@ impl AtlasFieldDocument {
             habitat,
             civilization,
             settlement_routes,
+            toponymy,
             human_geometry,
+            map_labels,
             land_route_cost_display,
             source,
             registry,
@@ -186,6 +207,14 @@ impl AtlasFieldDocument {
     /// Returns the bound M2/M3a/M4 settlements and tiered macro route-network snapshot.
     pub fn settlement_routes(&self) -> &SettlementRouteSnapshot {
         self.settlement_routes.snapshot()
+    }
+    /// Returns the bound M5 place-name snapshot.
+    pub fn toponymy(&self) -> &ToponymySnapshot {
+        self.toponymy.snapshot()
+    }
+    /// Returns the M5 label candidates shared by label painting and label picking.
+    pub fn map_labels(&self) -> &PreparedMapLabels {
+        &self.map_labels
     }
     /// Returns the precomputed 3D spherical dry anchors and smoothed road polylines
     /// used by both GPU upload and same-source screen-space picking.

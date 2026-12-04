@@ -5,6 +5,7 @@ mod gravity;
 mod habitat;
 mod routing;
 mod settlements;
+mod toponymy;
 mod water_routing;
 
 use std::sync::Arc;
@@ -23,8 +24,10 @@ use crate::generators::natural::{
 use crate::world::human::constants::POLITY_BORDER_CROSSING_PENALTY;
 use crate::world::human::{
     CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, RouteNetworkInput,
-    SettlementRouteSnapshot, SettlementRouteValidationError, HUMAN_CIVILIZATION_MODEL_VERSION,
-    HUMAN_HABITAT_MODEL_VERSION, HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_RIVER_DISCHARGE_M3_S,
+    SettlementRouteSnapshot, SettlementRouteValidationError, ToponymySnapshot,
+    HUMAN_CIVILIZATION_MODEL_VERSION, HUMAN_HABITAT_MODEL_VERSION,
+    HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, HUMAN_TOPONYMY_MODEL_VERSION,
+    MAJOR_RIVER_DISCHARGE_M3_S,
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 
@@ -32,6 +35,7 @@ pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};
 pub use routing::{build_route_network, RouteBuildError};
+pub use toponymy::{ToponymyGenerationError, ToponymyGenerator};
 
 /// Validated M1 human-geography base artifact.
 ///
@@ -569,9 +573,133 @@ impl Stage for SettlementRouteStage {
     }
 }
 
+/// Validated M5 place-name artifact.
+///
+/// Hand-implements [`Serialize`] to emit identity `(KEY, version, fingerprint)` only,
+/// matching the other human-geography artifacts.
+#[derive(Debug)]
+pub struct ToponymyArtifact {
+    snapshot: ToponymySnapshot,
+}
+
+impl Serialize for ToponymyArtifact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            Self::KEY.as_str(),
+            HUMAN_TOPONYMY_MODEL_VERSION,
+            self.snapshot.fingerprint(),
+        )
+            .serialize(serializer)
+    }
+}
+
+impl ToponymyArtifact {
+    /// Wraps an already-validated [`ToponymySnapshot`].
+    pub(crate) fn new(snapshot: ToponymySnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    /// Borrows the authoritative M5 place-name snapshot.
+    pub const fn snapshot(&self) -> &ToponymySnapshot {
+        &self.snapshot
+    }
+}
+
+impl Artifact for ToponymyArtifact {
+    const KEY: ArtifactKey = ArtifactKey::new("human.toponymy-current");
+
+    fn validate(&self) -> Result<(), ArtifactValidationError> {
+        self.snapshot
+            .validate()
+            .map_err(|e| ArtifactValidationError::new("human.invalid-toponymy", e.to_string()))
+    }
+}
+
+/// Read-only upstream dependencies of [`ToponymyStage`].
+pub struct ToponymyStageInputs {
+    atlas: Arc<AtlasTerrainArtifact>,
+    civilization: Arc<CivilizationArtifact>,
+    settlement_routes: Arc<SettlementRouteArtifact>,
+}
+
+impl StageInputs for ToponymyStageInputs {
+    fn dependencies() -> &'static [ArtifactKey] {
+        &[
+            AtlasTerrainArtifact::KEY,
+            CivilizationArtifact::KEY,
+            SettlementRouteArtifact::KEY,
+        ]
+    }
+
+    fn load(artifacts: &BuildArtifacts) -> Result<Self, ArtifactError> {
+        Ok(Self {
+            atlas: artifacts.get::<AtlasTerrainArtifact>()?,
+            civilization: artifacts.get::<CivilizationArtifact>()?,
+            settlement_routes: artifacts.get::<SettlementRouteArtifact>()?,
+        })
+    }
+}
+
+/// Engine stage producing [`ToponymyArtifact`] from published M4 civilization and
+/// M2/M3a/M4 settlement artifacts (M5 spec §1.2).
+#[derive(Debug, Default)]
+pub struct ToponymyStage;
+
+impl Stage for ToponymyStage {
+    type Inputs = ToponymyStageInputs;
+    type Output = ToponymyArtifact;
+
+    fn id(&self) -> StageId {
+        StageId::new("human.toponymy-current")
+    }
+
+    fn version(&self) -> u32 {
+        HUMAN_TOPONYMY_MODEL_VERSION
+    }
+
+    fn namespace(&self) -> &'static str {
+        "sekai.human"
+    }
+
+    fn run(
+        &self,
+        inputs: Self::Inputs,
+        rng: &mut StageRng,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<Self::Output, StageError> {
+        let cancellation = rng.cancellation_signal();
+        let root_seed = u64::from(
+            inputs
+                .atlas
+                .snapshot()
+                .fine_terrain()
+                .coarse_terrain()
+                .params()
+                .seed,
+        );
+        let snapshot = ToponymyGenerator::generate(
+            inputs.civilization.snapshot(),
+            inputs.settlement_routes.snapshot(),
+            root_seed,
+            &cancellation,
+        )
+        .map_err(|error| {
+            StageError::new(
+                if cancellation.is_cancelled() {
+                    "engine.cancelled"
+                } else {
+                    "human.toponymy-generation-failed"
+                },
+                error.to_string(),
+            )
+        })?;
+        Ok(ToponymyArtifact::new(snapshot))
+    }
+}
+
 /// Composed Civ Atlas world graph combining untouched natural stages
-/// with the parallel M1 (`HabitatStage`), M4 (`CivilizationStage`), and
-/// M2/M3a/M4 (`SettlementRouteStage`) stages.
+/// with the parallel M1 (`HabitatStage`), M4 (`CivilizationStage`),
+/// M2/M3a/M4 (`SettlementRouteStage`), and M5 (`ToponymyStage`) stages.
 ///
 /// Leaving `generators::natural::atlas_terrain_graph` unmodified prevents any
 /// reverse dependency from `natural` into `human`.
@@ -588,6 +716,7 @@ pub fn civ_atlas_world_graph() -> Result<StageGraph, GraphError> {
         .stage(HabitatStage)
         .stage(CivilizationStage)
         .stage(SettlementRouteStage)
+        .stage(ToponymyStage)
         .build()
 }
 
@@ -596,14 +725,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civ_atlas_world_graph_contains_natural_and_human_m1_to_m4_stages() {
+    fn civ_atlas_world_graph_contains_natural_and_human_m1_to_m5_stages() {
         let graph = civ_atlas_world_graph().expect("composed Civ Atlas graph");
         let stages: Vec<(&str, &str, u32)> = graph
             .descriptors()
             .iter()
             .map(|d| (d.namespace(), d.id().as_str(), d.version()))
             .collect();
-        assert_eq!(stages.len(), 5);
+        assert_eq!(stages.len(), 6);
         assert_eq!(stages[0].0, "sekai.civ-atlas");
         assert_eq!(stages[0].1, "natural.atlas-terrain-current");
         assert!(stages.contains(&(
@@ -620,6 +749,11 @@ mod tests {
             "sekai.human",
             "human.settlement-routes-current",
             HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION
+        )));
+        assert!(stages.contains(&(
+            "sekai.human",
+            "human.toponymy-current",
+            HUMAN_TOPONYMY_MODEL_VERSION
         )));
         assert!(stages
             .iter()
@@ -671,6 +805,43 @@ mod tests {
 
                 sr.validate_against(atlas.snapshot(), &habitat, &civ)
                     .expect("cross-layer validate");
+
+                let t5 = std::time::Instant::now();
+                let names = ToponymyGenerator::generate(&civ, &sr, u64::from(seed), &cancel)
+                    .expect("toponymy");
+                let m5_ms = t5.elapsed().as_secs_f64() * 1000.0;
+                names
+                    .validate_against(&civ, &sr)
+                    .expect("toponymy cross-layer validate");
+                let sample = |list: &[crate::world::human::PlaceName]| {
+                    list.iter()
+                        .take(6)
+                        .map(|n| format!("{}({})", n.zh, n.latin))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let mut per_culture = vec![1_usize; civ.cultures().len()];
+                for p in civ.polities() {
+                    per_culture[p.primary_culture.raw() as usize] += 1;
+                }
+                for s in sr.settlements() {
+                    if let Some(c) = s.culture_id {
+                        per_culture[c.raw() as usize] += 1;
+                    }
+                }
+                println!(
+                    "M5 seed={seed} mode={mode:?} max_names_per_culture={}",
+                    per_culture.iter().max().copied().unwrap_or(0)
+                );
+                println!(
+                    "M5 seed={seed} mode={mode:?} m5_ms={m5_ms:.2} names=({}/{}/{}) cultures: {} | polities: {} | settlements: {}",
+                    names.culture_names().len(),
+                    names.polity_names().len(),
+                    names.settlement_names().len(),
+                    sample(names.culture_names()),
+                    sample(names.polity_names()),
+                    sample(names.settlement_names()),
+                );
 
                 let metros = sr
                     .settlements()

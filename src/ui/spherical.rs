@@ -84,6 +84,8 @@ pub enum SphericalCanvasAction {
     SetSettlementsVisible(bool),
     /// Shows or hides M1 human-geography mountain-pass markers (Civ Atlas worlds).
     SetPassesVisible(bool),
+    /// Shows or hides M5 place-name labels.
+    SetPlaceLabelsVisible(bool),
     /// Shows or hides the restrained cartographic attribution badge in the viewport corner.
     SetAttributionBadgeVisible(bool),
     /// Shows or hides the dedicated right-hand hover inspection panel.
@@ -209,6 +211,7 @@ pub struct SphericalCanvasState {
     show_waterways: bool,
     show_settlements: bool,
     show_passes: bool,
+    show_place_labels: bool,
     show_attribution_badge: bool,
     show_hover_panel: bool,
     composite_layers: Vec<CompositeOverlayLayer>,
@@ -220,6 +223,8 @@ pub struct SphericalCanvasState {
     hovered_direction: Option<UnitVector3>,
     last_probed_cell: Option<(CellId, UnitVector3)>,
     composite_dirty: bool,
+    /// Labels placed by the last painted frame; label picking reads exactly what was drawn.
+    placed_labels: Vec<crate::view::PlacedMapLabel>,
 }
 
 impl Default for SphericalCanvasState {
@@ -242,6 +247,7 @@ impl Default for SphericalCanvasState {
             show_waterways: true,
             show_settlements: true,
             show_passes: true,
+            show_place_labels: true,
             show_attribution_badge: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -252,6 +258,7 @@ impl Default for SphericalCanvasState {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
+            placed_labels: Vec::new(),
             composite_dirty: true,
         }
     }
@@ -402,6 +409,13 @@ impl SphericalCanvasState {
             SphericalCanvasAction::SetPassesVisible(visible) => {
                 self.show_passes = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetPlaceLabelsVisible(visible) => {
+                self.show_place_labels = visible;
+                if !visible {
+                    self.placed_labels.clear();
+                }
+                Ok(SphericalCanvasInvalidation::NONE)
             }
             SphericalCanvasAction::SetAttributionBadgeVisible(visible) => {
                 self.show_attribution_badge = visible;
@@ -618,6 +632,12 @@ impl SphericalCanvasState {
         self.hovered_cell = None;
         self.hovered_direction = None;
         self.last_probed_cell = None;
+        self.placed_labels.clear();
+    }
+
+    /// Stores the labels placed by the frame just painted, for same-source label picking.
+    pub(crate) fn set_placed_labels(&mut self, labels: Vec<crate::view::PlacedMapLabel>) {
+        self.placed_labels = labels;
     }
 
     /// Marks only the composite overlay GPU buffer for refresh without clearing the
@@ -653,6 +673,22 @@ impl SphericalCanvasState {
                 .any(|component| !component.is_finite() || component <= 0.0)
         {
             return None;
+        }
+        // Labels sit on top of every symbol; hit-test exactly the boxes painted last frame.
+        if let Some(label) = self
+            .placed_labels
+            .iter()
+            .find(|label| label.contains(screen))
+        {
+            return Some(match label.target {
+                crate::view::MapLabelTarget::Settlement(id) => {
+                    SelectedSurfaceEntity::Settlement(id)
+                }
+                crate::view::MapLabelTarget::Polity(_)
+                | crate::view::MapLabelTarget::Culture(_) => {
+                    SelectedSurfaceEntity::Cell(label.anchor_cell)
+                }
+            });
         }
         let direction = self.screen_direction(screen, canvas_size)?;
         // Same-source screen-space picking priority: Settlement > MountainPass > Route > Edge > Cell.
@@ -708,18 +744,7 @@ impl SphericalCanvasState {
         canvas_size: [f64; 2],
         pixels_per_point: f64,
     ) -> Option<SelectedSurfaceEntity> {
-        let project_dir = |dir: UnitVector3| -> Option<[f64; 2]> {
-            match self.view_mode {
-                SphericalViewMode::Map => {
-                    let pt = self.projection.forward(dir).ok()?;
-                    let s = self.map_projection_point_to_screen(pt, canvas_size);
-                    (s[0].is_finite() && s[1].is_finite()).then_some(s)
-                }
-                SphericalViewMode::Globe => self
-                    .globe_camera
-                    .project_visible_point_to_screen(dir.components(), canvas_size),
-            }
-        };
+        let project_dir = |dir: UnitVector3| self.project_direction_to_screen(dir, canvas_size);
 
         // 1. Settlements (highest priority when visible).
         if self.show_settlements {
@@ -799,6 +824,25 @@ impl SphericalCanvasState {
         }
 
         None
+    }
+
+    /// Projects one direction to canvas-local logical pixels of the active view, or `None`
+    /// when it is not visible (map outside the projection, globe back hemisphere).
+    fn project_direction_to_screen(
+        &self,
+        dir: UnitVector3,
+        canvas_size: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        match self.view_mode {
+            SphericalViewMode::Map => {
+                let pt = self.projection.forward(dir).ok()?;
+                let s = self.map_projection_point_to_screen(pt, canvas_size);
+                (s[0].is_finite() && s[1].is_finite()).then_some(s)
+            }
+            SphericalViewMode::Globe => self
+                .globe_camera
+                .project_visible_point_to_screen(dir.components(), canvas_size),
+        }
     }
 
     /// Projects a polyline of unit directions into visible logical-pixel
@@ -1033,6 +1077,7 @@ impl SphericalCanvasStateWire {
             show_waterways: true,
             show_settlements: true,
             show_passes: true,
+            show_place_labels: true,
             show_attribution_badge: self.show_attribution_badge,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -1043,6 +1088,7 @@ impl SphericalCanvasStateWire {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
+            placed_labels: Vec::new(),
             composite_dirty: true,
         })
     }
@@ -1336,6 +1382,7 @@ impl SphericalCanvasPreferencesWire {
             show_waterways: true,
             show_settlements: true,
             show_passes: true,
+            show_place_labels: true,
             show_attribution_badge: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -1346,6 +1393,7 @@ impl SphericalCanvasPreferencesWire {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
+            placed_labels: Vec::new(),
             composite_dirty: true,
         })
     }
@@ -2297,10 +2345,11 @@ fn show_quick_overlay_bar(
     let has_minerals = mineral_view.is_some();
     let total_elements = 4
         + usize::from(has_human)
-        + usize::from(has_civ)
+        + 2 * usize::from(has_civ)
         + 3 * usize::from(has_routes)
         + usize::from(has_minerals);
-    let active_elements = usize::from(state.show_isolines)
+    let active_elements = usize::from(has_civ && state.show_place_labels)
+        + usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule)
@@ -2358,6 +2407,14 @@ fn show_quick_overlay_bar(
                 .changed()
             {
                 actions.push(SphericalCanvasAction::SetBordersVisible(borders));
+            }
+            let mut labels = state.show_place_labels;
+            if ui
+                .checkbox(&mut labels, "地名标注（国名·族名·城名）")
+                .on_hover_text("M5 文化语言音译地名：国名居中国土，城名随缩放分级显示并自动避让")
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetPlaceLabelsVisible(labels));
             }
         }
         if has_routes {
@@ -4128,6 +4185,93 @@ pub fn paint_spherical_canvas_legend(
 /// Paints discrete mineral deposit markers (distinct shapes by category, sized by
 /// grade) over both 2D map projections and the 3D globe, plus a compact bottom-right
 /// mineral legend when mineral markers or suitability heatmap are visible.
+/// Places and paints M5 place-name labels over the canvas (2D map and 3D globe share one
+/// path), returning the placed boxes for same-source label picking (M5 spec §4.2–§4.3).
+pub(crate) fn paint_spherical_place_labels(
+    ui: &egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+) -> Vec<crate::view::PlacedMapLabel> {
+    use crate::view::{
+        place_label_ink_rgba, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
+        PLACE_LABEL_HALO_RGBA, TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+    };
+
+    let Some(atlas) = presentation.document().atlas() else {
+        return Vec::new();
+    };
+    if !state.show_place_labels || !atlas.civilization().mode().is_civilization() {
+        return Vec::new();
+    }
+    let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
+    let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
+    let physical_px_per_rad = state.current_view_px_per_rad(canvas_size, pixels_per_point);
+    let layers = state.composite_layers();
+    // Label what is shown: ethnonyms when only the culture layer is on, otherwise polities.
+    let area_layer = if layers.contains(&CompositeOverlayLayer::Cultures)
+        && !layers.contains(&CompositeOverlayLayer::Polities)
+    {
+        AreaLabelLayer::Cultures
+    } else {
+        AreaLabelLayer::Polities
+    };
+    let request = LabelPlacementRequest {
+        canvas_size,
+        logical_px_per_rad: physical_px_per_rad / pixels_per_point,
+        pixels_per_point,
+        area_layer,
+        settlements: state.show_settlements,
+        towns: physical_px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+    };
+    let labels = atlas.map_labels();
+    let placed = place_map_labels(labels, &request, |dir| {
+        state.project_direction_to_screen(dir, canvas_size)
+    });
+
+    let painter = ui.painter_at(rect);
+    let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    let halo = rgba(PLACE_LABEL_HALO_RGBA);
+    let halo_offsets = [
+        egui::vec2(-1.0, 0.0),
+        egui::vec2(1.0, 0.0),
+        egui::vec2(0.0, -1.0),
+        egui::vec2(0.0, 1.0),
+        egui::vec2(-0.8, -0.8),
+        egui::vec2(0.8, -0.8),
+        egui::vec2(-0.8, 0.8),
+        egui::vec2(0.8, 0.8),
+    ];
+    let mut glyph = [0_u8; 4];
+    for label in &placed {
+        let Some(candidate) = labels.candidate(label.candidate) else {
+            continue;
+        };
+        let font = egui::FontId::proportional(label.font_px as f32);
+        let ink = rgba(place_label_ink_rgba(label.style));
+        // Glyph-by-glyph so painted positions equal the placement boxes (1 em CJK advance).
+        for (i, ch) in candidate.text.chars().enumerate() {
+            let text: &str = ch.encode_utf8(&mut glyph);
+            let origin = rect.min
+                + egui::vec2(
+                    (label.rect[0] + i as f64 * label.advance_px) as f32,
+                    (0.5 * (label.rect[1] + label.rect[3])) as f32,
+                );
+            for offset in halo_offsets {
+                painter.text(
+                    origin + offset,
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    font.clone(),
+                    halo,
+                );
+            }
+            painter.text(origin, egui::Align2::LEFT_CENTER, text, font.clone(), ink);
+        }
+    }
+    placed
+}
+
 pub(crate) fn paint_mineral_deposits(
     ui: &egui::Ui,
     state: &SphericalCanvasState,
@@ -4800,17 +4944,15 @@ pub fn show_spherical_hover_panel(
             if let Some(atlas_doc) = presentation.document().atlas() {
                 let hover_cell = CellId::from_raw(idx as u32);
                 let civ = atlas_doc.civilization();
-                let mut human_rows = format_civilization_cell_rows(civ, hover_cell);
+                let names = atlas_doc.toponymy();
+                let sr = atlas_doc.settlement_routes();
+                let mut human_rows = format_civilization_cell_rows(civ, names, sr, hover_cell);
                 human_rows.extend(format_human_cell_rows(
                     atlas_doc.snapshot(),
                     atlas_doc.habitat(),
                     hover_cell,
                 ));
-                human_rows.extend(format_cell_settlement_route_rows(
-                    atlas_doc.settlement_routes(),
-                    civ,
-                    hover_cell,
-                ));
+                human_rows.extend(format_cell_settlement_route_rows(sr, civ, names, hover_cell));
                 if !human_rows.is_empty() {
                     ui.add_space(2.0);
                     theme::section_card(
@@ -4985,7 +5127,10 @@ pub fn show_spherical_hover_panel(
                                     water_kinds,
                                     &catalog,
                                     climate,
-                                    presentation.document().civilization(),
+                                    presentation
+                                        .document()
+                                        .civilization()
+                                        .zip(presentation.document().toponymy()),
                                 );
                                 ui.monospace(value);
                                 ui.end_row();
@@ -5383,7 +5528,10 @@ fn format_composite_layer_probe(
     water_kinds: Option<&[u32]>,
     catalog: &crate::view::FieldCatalog<'_>,
     climate: Option<&crate::world::natural::GlobalCirculationSnapshot>,
-    civilization: Option<&crate::world::human::CivilizationSnapshot>,
+    civilization: Option<(
+        &crate::world::human::CivilizationSnapshot,
+        &crate::world::human::ToponymySnapshot,
+    )>,
 ) -> String {
     use crate::world::natural::*;
     if layer.is_land_only() && effective_water != SurfaceWaterKind::DryLand {
@@ -5575,13 +5723,14 @@ fn format_composite_layer_probe(
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}°"))
         }
         CompositeOverlayLayer::Polities => {
-            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+            let Some((civ, names)) = civilization.filter(|(c, _)| c.mode().is_civilization())
+            else {
                 return "纯地理模式".to_owned();
             };
             let cell = CellId::from_raw(dry_idx as u32);
             if let Some(polity) = civ.polity_at(cell) {
                 let tag = if polity.is_maritime { "·海权" } else { "" };
-                format!("政权 #{}{tag}", polity.id.raw())
+                format!("{}{tag}", polity_name_label(names, polity.id))
             } else if civ.culture_at(cell).is_some() {
                 "部落／无主边疆".to_owned()
             } else {
@@ -5589,19 +5738,23 @@ fn format_composite_layer_probe(
             }
         }
         CompositeOverlayLayer::Cultures => {
-            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+            let Some((civ, names)) = civilization.filter(|(c, _)| c.mode().is_civilization())
+            else {
                 return "纯地理模式".to_owned();
             };
             let cell = CellId::from_raw(dry_idx as u32);
             if let Some(culture) = civ.culture_at(cell) {
-                let arch = culture_archetype_label(culture.archetype);
-                format!("文化 #{}（{arch}）", culture.id.raw())
+                format!(
+                    "{}（{}）",
+                    culture_name_label(names, culture.id),
+                    culture.archetype.label_zh()
+                )
             } else {
                 "无人荒野".to_owned()
             }
         }
         CompositeOverlayLayer::NaturalRegions => {
-            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+            let Some((civ, _)) = civilization.filter(|(c, _)| c.mode().is_civilization()) else {
                 return "纯地理模式".to_owned();
             };
             let cell = CellId::from_raw(dry_idx as u32);
@@ -6399,9 +6552,10 @@ fn build_spherical_inspector_model_with_diagnostics(
                     || sr.settlement_at(cell).is_some()
                     || !sr.routes_touching_cell(cell).is_empty()
                     || civ.polity_at(cell).is_some();
-                human_rows.extend(format_civilization_cell_rows(civ, cell));
+                let names = atlas_doc.toponymy();
+                human_rows.extend(format_civilization_cell_rows(civ, names, sr, cell));
                 human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
-                human_rows.extend(format_cell_settlement_route_rows(sr, civ, cell));
+                human_rows.extend(format_cell_settlement_route_rows(sr, civ, names, cell));
             }
         }
         Some(SelectedSurfaceEntity::Settlement(sid)) => {
@@ -6419,7 +6573,12 @@ fn build_spherical_inspector_model_with_diagnostics(
                 label: "所在格元",
                 value: format!("Cell {}", settlement.cell.raw()),
             });
-            human_rows.extend(format_settlement_detail_rows(settlement, civ, true));
+            human_rows.extend(format_settlement_detail_rows(
+                settlement,
+                civ,
+                atlas_doc.toponymy(),
+                true,
+            ));
             if civ.mode().is_civilization() {
                 if let Some(region) = civ.region_at(settlement.cell) {
                     human_rows.push(SphericalInspectorRow {
@@ -6721,20 +6880,32 @@ fn route_tier_label(tier: crate::world::human::RouteTier) -> &'static str {
     }
 }
 
-fn culture_archetype_label(archetype: crate::world::human::CultureArchetype) -> &'static str {
-    match archetype {
-        crate::world::human::CultureArchetype::Agrarian => "农耕定居",
-        crate::world::human::CultureArchetype::Nomadic => "游牧草原",
-        crate::world::human::CultureArchetype::Highland => "山地高原",
-        crate::world::human::CultureArchetype::Riverine => "河谷冲积",
-        crate::world::human::CultureArchetype::Lacustrine => "湖滨水乡",
-        crate::world::human::CultureArchetype::Maritime => "海洋航商",
-        crate::world::human::CultureArchetype::Woodland => "林地寒带",
-    }
+/// Polity display name `卡尔图罗（Kalturo）` from the published M5 names.
+fn polity_name_label(
+    names: &crate::world::human::ToponymySnapshot,
+    id: crate::world::human::PolityId,
+) -> String {
+    names.polity_name(id).map_or_else(
+        || format!("政权 #{}", id.raw()),
+        |n| format!("{}（{}）", n.zh, n.latin),
+    )
+}
+
+/// Culture display name `瓦嫩人（Vanen）` from the published M5 names.
+fn culture_name_label(
+    names: &crate::world::human::ToponymySnapshot,
+    id: crate::world::human::CultureId,
+) -> String {
+    names.culture_name(id).map_or_else(
+        || format!("文化 #{}", id.raw()),
+        |n| format!("{}（{}）", crate::view::culture_display_name(n), n.latin),
+    )
 }
 
 fn format_civilization_cell_rows(
     civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+    sr: &crate::world::human::SettlementRouteSnapshot,
     cell: CellId,
 ) -> Vec<SphericalInspectorRow> {
     if !civ.mode().is_civilization() {
@@ -6750,12 +6921,18 @@ fn format_civilization_cell_rows(
         } else {
             "陆权"
         };
+        let capital = sr
+            .settlement_at(polity.capital_cell)
+            .and_then(|s| names.settlement_name(s.id))
+            .map_or_else(
+                || format!("Cell {}", polity.capital_cell.raw()),
+                |n| n.zh.clone(),
+            );
         rows.push(SphericalInspectorRow {
             label: "所属政权",
             value: format!(
-                "政权 #{}（{kind}｜首都 Cell {}｜{} 州）",
-                polity.id.raw(),
-                polity.capital_cell.raw(),
+                "{}（{kind}｜首都 {capital}｜{} 州）",
+                polity_name_label(names, polity.id),
                 polity.region_count
             ),
         });
@@ -6774,9 +6951,9 @@ fn format_civilization_cell_rows(
         rows.push(SphericalInspectorRow {
             label: "所属文化",
             value: format!(
-                "文化 #{}（{}｜发源均值 {:+.1} °C）",
-                culture.id.raw(),
-                culture_archetype_label(culture.archetype),
+                "{}（{}｜发源均值 {:+.1} °C）",
+                culture_name_label(names, culture.id),
+                culture.archetype.label_zh(),
                 culture.hearth_mean_temp_c
             ),
         });
@@ -6796,6 +6973,7 @@ fn format_civilization_cell_rows(
 fn format_settlement_detail_rows(
     s: &crate::world::human::Settlement,
     civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
     include_civ_membership: bool,
 ) -> Vec<SphericalInspectorRow> {
     let land_conn = s.connectivity.saturating_sub(s.water_connectivity);
@@ -6804,7 +6982,14 @@ fn format_settlement_detail_rows(
     } else {
         settlement_tier_label(s.tier).to_owned()
     };
-    let mut rows = vec![
+    let mut rows = Vec::with_capacity(8);
+    if let Some(name) = names.settlement_name(s.id) {
+        rows.push(SphericalInspectorRow {
+            label: "聚落名称",
+            value: format!("{}（{}）", name.zh, name.latin),
+        });
+    }
+    rows.extend([
         SphericalInspectorRow {
             label: "聚落等级",
             value: tier_value,
@@ -6820,7 +7005,7 @@ fn format_settlement_detail_rows(
                 land_conn, s.water_connectivity, s.traffic_centrality
             ),
         },
-    ];
+    ]);
     if include_civ_membership && civ.mode().is_civilization() {
         let polity_value = match s.polity_id {
             Some(pid) => {
@@ -6832,7 +7017,7 @@ fn format_settlement_detail_rows(
                     }
                 });
                 let cap_tag = if s.is_capital { "（首都）" } else { "" };
-                format!("政权 #{}{kind}{cap_tag}", pid.raw())
+                format!("{}{kind}{cap_tag}", polity_name_label(names, pid))
             }
             None => "部落／无主边疆".to_owned(),
         };
@@ -6841,12 +7026,10 @@ fn format_settlement_detail_rows(
             value: polity_value,
         });
         if let Some(cid) = s.culture_id {
-            let arch = civ
-                .culture(cid)
-                .map_or("未知", |c| culture_archetype_label(c.archetype));
+            let arch = civ.culture(cid).map_or("未知", |c| c.archetype.label_zh());
             rows.push(SphericalInspectorRow {
                 label: "所属文化",
-                value: format!("文化 #{}（{arch}）", cid.raw()),
+                value: format!("{}（{arch}）", culture_name_label(names, cid)),
             });
         }
     }
@@ -6881,11 +7064,12 @@ fn format_settlement_detail_rows(
 fn format_cell_settlement_route_rows(
     sr: &crate::world::human::SettlementRouteSnapshot,
     civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
     cell: CellId,
 ) -> Vec<SphericalInspectorRow> {
     let mut rows = Vec::new();
     if let Some(s) = sr.settlement_at(cell) {
-        rows.extend(format_settlement_detail_rows(s, civ, false));
+        rows.extend(format_settlement_detail_rows(s, civ, names, false));
     }
     let touching = sr.routes_touching_cell(cell);
     if !touching.is_empty() {

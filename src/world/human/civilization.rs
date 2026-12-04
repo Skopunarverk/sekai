@@ -119,13 +119,13 @@ impl CultureArchetype {
     /// Returns the short Chinese display name for UI legends and inspector rows.
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Agrarian => "农耕平原",
+            Self::Agrarian => "农耕定居",
             Self::Nomadic => "游牧草原",
             Self::Highland => "山地高原",
-            Self::Riverine => "河谷大川",
-            Self::Lacustrine => "湖滨渔农",
-            Self::Maritime => "海洋群岛",
-            Self::Woodland => "林地渔猎",
+            Self::Riverine => "河谷冲积",
+            Self::Lacustrine => "湖滨水乡",
+            Self::Maritime => "海洋航商",
+            Self::Woodland => "林地寒带",
         }
     }
 }

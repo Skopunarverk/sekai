@@ -1,3 +1,4 @@
+use super::map_labels::MapLabelStyle;
 use std::collections::BTreeMap;
 
 use thiserror::Error;
@@ -1408,6 +1409,27 @@ pub const MINERAL_LABEL_FG_RGBA: [u8; 4] = [250, 252, 255, 252];
 pub const MINERAL_LABEL_SHADOW_RGBA: [u8; 4] = [5, 7, 11, 240];
 pub const MINERAL_LEGEND_STROKE_DARK_RGBA: [u8; 4] = [0, 0, 0, 150];
 pub const MINERAL_LEGEND_STROKE_LIGHT_RGBA: [u8; 4] = [18, 22, 28, 125];
+
+/// M5 place-name lettering (sRGB for egui). Labels sit on shaded terrain in both UI themes,
+/// so they use dark ink on a light parchment halo, the standard atlas lettering treatment.
+pub const PLACE_LABEL_HALO_RGBA: [u8; 4] = [250, 246, 236, 215];
+const PLACE_LABEL_POLITY_INK_RGBA: [u8; 4] = [62, 44, 78, 190];
+const PLACE_LABEL_CULTURE_INK_RGBA: [u8; 4] = [104, 66, 32, 210];
+const PLACE_LABEL_CAPITAL_INK_RGBA: [u8; 4] = [120, 20, 18, 255];
+const PLACE_LABEL_SETTLEMENT_INK_RGBA: [u8; 4] = [28, 24, 22, 250];
+
+/// Returns the ink of a place-name label: translucent violet-slate for polities, sepia
+/// for cultures, crimson for capitals (the capital emblem family), near-black otherwise.
+pub const fn place_label_ink_rgba(style: MapLabelStyle) -> [u8; 4] {
+    match style {
+        MapLabelStyle::Polity => PLACE_LABEL_POLITY_INK_RGBA,
+        MapLabelStyle::Culture => PLACE_LABEL_CULTURE_INK_RGBA,
+        MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_INK_RGBA,
+        MapLabelStyle::Metropolis | MapLabelStyle::RegionalCenter | MapLabelStyle::Town => {
+            PLACE_LABEL_SETTLEMENT_INK_RGBA
+        }
+    }
+}
 
 fn finite_min_max(values: &[f32]) -> Option<ResolvedDisplayRange> {
     let mut finite = values.iter().copied().filter(|value| value.is_finite());
