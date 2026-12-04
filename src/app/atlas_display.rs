@@ -96,7 +96,11 @@ impl AtlasFieldDocument {
             .map_err(|e| e.to_string())?;
         toponymy
             .snapshot()
-            .validate_against(civilization.snapshot(), settlement_routes.snapshot())
+            .validate_against(
+                snapshot,
+                civilization.snapshot(),
+                settlement_routes.snapshot(),
+            )
             .map_err(|e| e.to_string())?;
         let human_geometry = PreparedHumanGlobeGeometry::build(
             snapshot,

@@ -1417,14 +1417,23 @@ const PLACE_LABEL_POLITY_INK_RGBA: [u8; 4] = [62, 44, 78, 190];
 const PLACE_LABEL_CULTURE_INK_RGBA: [u8; 4] = [104, 66, 32, 210];
 const PLACE_LABEL_CAPITAL_INK_RGBA: [u8; 4] = [120, 20, 18, 255];
 const PLACE_LABEL_SETTLEMENT_INK_RGBA: [u8; 4] = [28, 24, 22, 250];
+const PLACE_LABEL_SEA_INK_RGBA: [u8; 4] = [34, 88, 148, 205];
+const PLACE_LABEL_OCEAN_INK_RGBA: [u8; 4] = [30, 74, 132, 175];
+const PLACE_LABEL_RIVER_INK_RGBA: [u8; 4] = [22, 92, 166, 240];
+const PLACE_LABEL_RANGE_INK_RGBA: [u8; 4] = [98, 62, 32, 225];
 
 /// Returns the ink of a place-name label: translucent violet-slate for polities, sepia
-/// for cultures, crimson for capitals (the capital emblem family), near-black otherwise.
+/// for cultures, crimson for capitals (the capital emblem family), blue for hydrography
+/// (atlas convention), umber for relief, near-black for other settlements.
 pub const fn place_label_ink_rgba(style: MapLabelStyle) -> [u8; 4] {
     match style {
         MapLabelStyle::Polity => PLACE_LABEL_POLITY_INK_RGBA,
         MapLabelStyle::Culture => PLACE_LABEL_CULTURE_INK_RGBA,
         MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_INK_RGBA,
+        MapLabelStyle::Sea => PLACE_LABEL_SEA_INK_RGBA,
+        MapLabelStyle::Ocean => PLACE_LABEL_OCEAN_INK_RGBA,
+        MapLabelStyle::River => PLACE_LABEL_RIVER_INK_RGBA,
+        MapLabelStyle::Range => PLACE_LABEL_RANGE_INK_RGBA,
         MapLabelStyle::Metropolis | MapLabelStyle::RegionalCenter | MapLabelStyle::Town => {
             PLACE_LABEL_SETTLEMENT_INK_RGBA
         }

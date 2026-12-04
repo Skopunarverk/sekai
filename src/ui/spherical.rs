@@ -224,7 +224,7 @@ pub struct SphericalCanvasState {
     last_probed_cell: Option<(CellId, UnitVector3)>,
     composite_dirty: bool,
     /// Labels placed by the last painted frame; label picking reads exactly what was drawn.
-    placed_labels: Vec<crate::view::PlacedMapLabel>,
+    placed_labels: crate::view::PlacedMapLabels,
 }
 
 impl Default for SphericalCanvasState {
@@ -258,7 +258,7 @@ impl Default for SphericalCanvasState {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
-            placed_labels: Vec::new(),
+            placed_labels: crate::view::PlacedMapLabels::default(),
             composite_dirty: true,
         }
     }
@@ -413,7 +413,7 @@ impl SphericalCanvasState {
             SphericalCanvasAction::SetPlaceLabelsVisible(visible) => {
                 self.show_place_labels = visible;
                 if !visible {
-                    self.placed_labels.clear();
+                    self.placed_labels = crate::view::PlacedMapLabels::default();
                 }
                 Ok(SphericalCanvasInvalidation::NONE)
             }
@@ -632,11 +632,11 @@ impl SphericalCanvasState {
         self.hovered_cell = None;
         self.hovered_direction = None;
         self.last_probed_cell = None;
-        self.placed_labels.clear();
+        self.placed_labels = crate::view::PlacedMapLabels::default();
     }
 
     /// Stores the labels placed by the frame just painted, for same-source label picking.
-    pub(crate) fn set_placed_labels(&mut self, labels: Vec<crate::view::PlacedMapLabel>) {
+    pub(crate) fn set_placed_labels(&mut self, labels: crate::view::PlacedMapLabels) {
         self.placed_labels = labels;
     }
 
@@ -675,17 +675,16 @@ impl SphericalCanvasState {
             return None;
         }
         // Labels sit on top of every symbol; hit-test exactly the boxes painted last frame.
-        if let Some(label) = self
-            .placed_labels
-            .iter()
-            .find(|label| label.contains(screen))
-        {
+        if let Some(label) = self.placed_labels.hit(screen) {
             return Some(match label.target {
                 crate::view::MapLabelTarget::Settlement(id) => {
                     SelectedSurfaceEntity::Settlement(id)
                 }
                 crate::view::MapLabelTarget::Polity(_)
-                | crate::view::MapLabelTarget::Culture(_) => {
+                | crate::view::MapLabelTarget::Culture(_)
+                | crate::view::MapLabelTarget::WaterBody(_)
+                | crate::view::MapLabelTarget::Range(_)
+                | crate::view::MapLabelTarget::River(_) => {
                     SelectedSurfaceEntity::Cell(label.anchor_cell)
                 }
             });
@@ -1088,7 +1087,7 @@ impl SphericalCanvasStateWire {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
-            placed_labels: Vec::new(),
+            placed_labels: crate::view::PlacedMapLabels::default(),
             composite_dirty: true,
         })
     }
@@ -1393,7 +1392,7 @@ impl SphericalCanvasPreferencesWire {
             hovered_cell: None,
             hovered_direction: None,
             last_probed_cell: None,
-            placed_labels: Vec::new(),
+            placed_labels: crate::view::PlacedMapLabels::default(),
             composite_dirty: true,
         })
     }
@@ -4192,17 +4191,17 @@ pub(crate) fn paint_spherical_place_labels(
     presentation: &PublishedSphericalPresentation,
     state: &SphericalCanvasState,
     rect: egui::Rect,
-) -> Vec<crate::view::PlacedMapLabel> {
+) -> crate::view::PlacedMapLabels {
     use crate::view::{
         place_label_ink_rgba, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
         PLACE_LABEL_HALO_RGBA, TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
     };
 
     let Some(atlas) = presentation.document().atlas() else {
-        return Vec::new();
+        return crate::view::PlacedMapLabels::default();
     };
     if !state.show_place_labels || !atlas.civilization().mode().is_civilization() {
-        return Vec::new();
+        return crate::view::PlacedMapLabels::default();
     }
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
     let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
@@ -4223,11 +4222,20 @@ pub(crate) fn paint_spherical_place_labels(
         area_layer,
         settlements: state.show_settlements,
         towns: physical_px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+        rivers: state.show_rivers,
     };
     let labels = atlas.map_labels();
-    let placed = place_map_labels(labels, &request, |dir| {
-        state.project_direction_to_screen(dir, canvas_size)
-    });
+    let locator = presentation.locator();
+    let placed = place_map_labels(
+        labels,
+        &request,
+        |dir| state.project_direction_to_screen(dir, canvas_size),
+        |screen| {
+            state
+                .screen_direction(screen, canvas_size)
+                .and_then(|dir| locator.locate_cell(dir))
+        },
+    );
 
     let painter = ui.painter_at(rect);
     let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
@@ -4243,30 +4251,30 @@ pub(crate) fn paint_spherical_place_labels(
         egui::vec2(0.8, 0.8),
     ];
     let mut glyph = [0_u8; 4];
-    for label in &placed {
+    for label in &placed.labels {
         let Some(candidate) = labels.candidate(label.candidate) else {
             continue;
         };
         let font = egui::FontId::proportional(label.font_px as f32);
         let ink = rgba(place_label_ink_rgba(label.style));
-        // Glyph-by-glyph so painted positions equal the placement boxes (1 em CJK advance).
-        for (i, ch) in candidate.text.chars().enumerate() {
+        // Glyph-by-glyph at the placed centers, so painting and picking share one layout.
+        for (ch, center) in candidate
+            .text
+            .chars()
+            .zip(&placed.glyph_centers[label.glyphs.clone()])
+        {
             let text: &str = ch.encode_utf8(&mut glyph);
-            let origin = rect.min
-                + egui::vec2(
-                    (label.rect[0] + i as f64 * label.advance_px) as f32,
-                    (0.5 * (label.rect[1] + label.rect[3])) as f32,
-                );
+            let origin = rect.min + egui::vec2(center[0] as f32, center[1] as f32);
             for offset in halo_offsets {
                 painter.text(
                     origin + offset,
-                    egui::Align2::LEFT_CENTER,
+                    egui::Align2::CENTER_CENTER,
                     text,
                     font.clone(),
                     halo,
                 );
             }
-            painter.text(origin, egui::Align2::LEFT_CENTER, text, font.clone(), ink);
+            painter.text(origin, egui::Align2::CENTER_CENTER, text, font.clone(), ink);
         }
     }
     placed
@@ -4946,7 +4954,8 @@ pub fn show_spherical_hover_panel(
                 let civ = atlas_doc.civilization();
                 let names = atlas_doc.toponymy();
                 let sr = atlas_doc.settlement_routes();
-                let mut human_rows = format_civilization_cell_rows(civ, names, sr, hover_cell);
+                let mut human_rows = format_named_feature_rows(names, hover_cell);
+                human_rows.extend(format_civilization_cell_rows(civ, names, sr, hover_cell));
                 human_rows.extend(format_human_cell_rows(
                     atlas_doc.snapshot(),
                     atlas_doc.habitat(),
@@ -6553,6 +6562,7 @@ fn build_spherical_inspector_model_with_diagnostics(
                     || !sr.routes_touching_cell(cell).is_empty()
                     || civ.polity_at(cell).is_some();
                 let names = atlas_doc.toponymy();
+                human_rows.extend(format_named_feature_rows(names, cell));
                 human_rows.extend(format_civilization_cell_rows(civ, names, sr, cell));
                 human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
                 human_rows.extend(format_cell_settlement_route_rows(sr, civ, names, cell));
@@ -6880,6 +6890,51 @@ fn route_tier_label(tier: crate::world::human::RouteTier) -> &'static str {
     }
 }
 
+/// Inspector rows naming the M5b river, mountain range, or sea/ocean at `cell`.
+fn format_named_feature_rows(
+    names: &crate::world::human::ToponymySnapshot,
+    cell: CellId,
+) -> Vec<SphericalInspectorRow> {
+    use crate::view::GenericTerm;
+    let mut rows = Vec::new();
+    if let Some(river) = names.river_at(cell) {
+        rows.push(SphericalInspectorRow {
+            label: "所在河流",
+            value: format!(
+                "{}（{}）｜干流 {:.0} km｜河口流量 {:.0} m³/s",
+                GenericTerm::River.apply(&river.name),
+                river.name.latin,
+                river.length_km,
+                river.mouth_discharge_m3_s
+            ),
+        });
+    }
+    if let Some(range) = names.range_at(cell) {
+        rows.push(SphericalInspectorRow {
+            label: "所属山脉",
+            value: format!(
+                "{}（{}）｜面积 {:.1} 万 km²｜最高格元 {:.0} m",
+                GenericTerm::Range.apply(&range.name),
+                range.name.latin,
+                range.area_km2 / 1.0e4,
+                range.max_elevation_m
+            ),
+        });
+    }
+    if let Some(body) = names.water_body_at(cell) {
+        rows.push(SphericalInspectorRow {
+            label: "所属海域",
+            value: format!(
+                "{}（{}）｜面积 {:.0} 万 km²",
+                GenericTerm::water_body(body.kind).apply(&body.name),
+                body.name.latin,
+                body.area_km2 / 1.0e4
+            ),
+        });
+    }
+    rows
+}
+
 /// Polity display name `卡尔图罗（Kalturo）` from the published M5 names.
 fn polity_name_label(
     names: &crate::world::human::ToponymySnapshot,
@@ -6898,7 +6953,13 @@ fn culture_name_label(
 ) -> String {
     names.culture_name(id).map_or_else(
         || format!("文化 #{}", id.raw()),
-        |n| format!("{}（{}）", crate::view::culture_display_name(n), n.latin),
+        |n| {
+            format!(
+                "{}（{}）",
+                crate::view::GenericTerm::Culture.apply(n),
+                n.latin
+            )
+        },
     )
 }
 

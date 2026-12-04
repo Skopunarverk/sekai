@@ -47,8 +47,8 @@ pub use human_overlay::{
     TOWN_MARKER_FULL_OPACITY_PX_PER_RAD, WATERWAY_SEA_MINOR_FADE_START_PX_PER_RAD,
 };
 pub use map_labels::{
-    culture_display_name, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
-    MapLabelCandidate, MapLabelStyle, MapLabelTarget, PlacedMapLabel, PreparedMapLabels,
+    place_map_labels, AreaLabelLayer, GenericTerm, LabelPlacementRequest, MapLabelCandidate,
+    MapLabelStyle, MapLabelTarget, PlacedMapLabel, PlacedMapLabels, PreparedMapLabels,
 };
 pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,

@@ -413,7 +413,7 @@ pub const CIVILIZATION_PALETTE_SLOTS: u8 = 16;
 /// Bump whenever the phoneme inventory, transliteration table, language sampling,
 /// word building, or naming order changes any published name (`AGENTS.md` artifact
 /// versioning rule).
-pub const HUMAN_TOPONYMY_MODEL_VERSION: u32 = 1;
+pub const HUMAN_TOPONYMY_MODEL_VERSION: u32 = 2;
 /// Minimum Latin length of a specific name. O'Leary's naming-language default is 5; lowered
 /// to 4 so two-syllable names whose Chinese form is two characters remain reachable
 /// (M5 spec §2.4).
@@ -430,3 +430,20 @@ pub const TOPONYM_MAX_ZH_CHARS: usize = 5;
 pub const TOPONYM_MAX_NAME_ATTEMPTS: usize = 4_096;
 /// Maximum draws when coining one fresh syllable or word before reusing existing morphemes.
 pub const TOPONYM_MAX_SYLLABLE_ATTEMPTS: usize = 64;
+/// Minimum exposed elevation (m) of a mountain-range cell: the Kapos et al. (2000, UNEP-WCMC
+/// *Developing a map of the world's mountain forests*) mountain classes 1–3, the only classes
+/// defined without a slope or local-relief term, which ~120 km truth cells cannot resolve.
+/// Measured share of land at this threshold: 4.7% (seed 42) and 6.1% (seed 27276201).
+pub const RANGE_MIN_ELEVATION_M: f32 = 2_500.0;
+/// Minimum truth-layer cells of a named range, sea, or river main stem: fewer cells leave the
+/// feature's extent and direction unresolved on truth layer T (2026-11-03 truth-scope rule).
+pub const NAMED_FEATURE_MIN_CELLS: usize = 4;
+/// Ocean-basin persistence merge ratio: two basins meeting at a strait whose distance to
+/// coast is at least this fraction of the smaller basin's inner radius are one water body
+/// (persistence simplification, Edelsbrunner, Letscher & Zomorodian 2002). An author prior:
+/// measured basin counts 49/25 (seeds 42/27276201) here versus 99/58 at 0.85 (oceans
+/// fragment) and 39/16 at 0.4 (marginal seas merge away); M5 spec §8 open question 4.
+pub const SEA_PERSISTENCE_RATIO: f64 = 0.55;
+/// Smallest water body called an ocean (洋) rather than a sea (海): the Arctic Ocean, the
+/// smallest IHO ocean, at 15.558 million km^2 (Eakins & Sharman 2010, ETOPO1 volumes).
+pub const OCEAN_MIN_AREA_KM2: f64 = 15_558_000.0;

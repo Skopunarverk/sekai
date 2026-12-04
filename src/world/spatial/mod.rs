@@ -1,6 +1,7 @@
 //! Immutable planar and spherical cells, edges, topology queries, and validation.
 
 mod audited_platform;
+mod boundary_distance;
 mod natural_surface;
 mod remap;
 mod snapshot;
@@ -14,6 +15,7 @@ mod validation;
 pub use audited_platform::{
     audited_float_platform, float_platform_canary, AUDITED_FLOAT_PLATFORM_CANARY,
 };
+pub use boundary_distance::{boundary_distance_m, nearest_label};
 pub use natural_surface::{
     NaturalSurface, NaturalSurfaceError, PlanarNaturalSurface, SphericalNaturalSurface,
     SphericalSurfaceCellFrame, SphericalSurfaceEdgeFrame, SurfaceCellMetrics, SurfaceEdgeMetrics,

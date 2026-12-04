@@ -34,4 +34,7 @@ pub use routes::{
 pub(crate) use toponymy::{
     check_place_name, forbidden_junction, write_zh_word, Coda, Onset, Orthography, Syllable, Vowel,
 };
-pub use toponymy::{PlaceName, ToponymTable, ToponymySnapshot, ToponymyValidationError};
+pub use toponymy::{
+    NamedRange, NamedRiver, NamedWaterBody, PlaceName, ToponymTable, ToponymySnapshot,
+    ToponymyTables, ToponymyValidationError, WaterBodyKind,
+};

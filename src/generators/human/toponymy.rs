@@ -2,19 +2,24 @@
 //! `mewo2/naming-language`) restricted to a Chinese-transliterable phoneme inventory
 //! (M5 spec §2).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use thiserror::Error;
 
+use super::geofeatures::{extract_main_stems, extract_ranges, extract_water_bodies};
 use crate::engine::BuildCancellation;
 use crate::world::human::constants::{TOPONYM_MAX_NAME_ATTEMPTS, TOPONYM_MAX_SYLLABLE_ATTEMPTS};
 use crate::world::human::{
-    check_place_name, forbidden_junction, write_zh_word, CivilizationSnapshot, Coda,
-    HumanGeographyMode, Onset, Orthography, PlaceName, SettlementRouteSnapshot, Syllable,
-    ToponymySnapshot, ToponymyValidationError, Vowel,
+    check_place_name, forbidden_junction, write_zh_word, CivilizationSnapshot, Coda, CultureId,
+    HumanGeographyMode, NamedRange, NamedRiver, NamedWaterBody, Onset, Orthography, PlaceName,
+    SettlementRouteSnapshot, Syllable, ToponymySnapshot, ToponymyTables, ToponymyValidationError,
+    Vowel, MAJOR_RIVER_DISCHARGE_M3_S,
 };
+use crate::world::natural::AtlasTerrainSnapshot;
+use crate::world::spatial::nearest_label;
+use crate::world::CellId;
 
 /// Domain separator for per-language random streams.
 const LANGUAGE_SEED_DOMAIN: &[u8] = b"sekai.human.toponymy.language.v1\0";
@@ -71,10 +76,13 @@ enum NameKey {
     Culture,
     Polity,
     Settlement,
+    River,
+    Range,
+    Sea,
 }
 
 impl NameKey {
-    const COUNT: usize = 4;
+    const COUNT: usize = 7;
 
     const fn label(self) -> &'static str {
         match self {
@@ -82,6 +90,9 @@ impl NameKey {
             Self::Culture => "culture",
             Self::Polity => "polity",
             Self::Settlement => "settlement",
+            Self::River => "river",
+            Self::Range => "range",
+            Self::Sea => "sea",
         }
     }
 }
@@ -313,10 +324,11 @@ impl Language {
 pub struct ToponymyGenerator;
 
 impl ToponymyGenerator {
-    /// Generates the [`ToponymySnapshot`] for one published civilization and settlement set.
+    /// Generates the [`ToponymySnapshot`] for one published world (spec §2.6, §7).
     ///
     /// # Arguments
     ///
+    /// * `atlas` - Published terrain (rivers, elevation, ocean)
     /// * `civilization` - Published M4 snapshot (one language per culture)
     /// * `settlement_routes` - Published M2/M3a/M4 settlements to name
     /// * `root_seed` - World root seed
@@ -327,6 +339,7 @@ impl ToponymyGenerator {
     /// Returns [`ToponymyGenerationError`] on cancellation, exhausted name space, a settlement
     /// or polity without a culture in Civilization mode, or snapshot validation failure.
     pub fn generate(
+        atlas: &AtlasTerrainSnapshot,
         civilization: &CivilizationSnapshot,
         settlement_routes: &SettlementRouteSnapshot,
         root_seed: u64,
@@ -336,42 +349,16 @@ impl ToponymyGenerator {
             return Err(ToponymyGenerationError::Cancelled);
         }
         let mode = civilization.mode();
-        let mut taken_zh = HashSet::new();
-        let mut culture_names = Vec::new();
-        let mut polity_names = Vec::new();
-        let mut settlement_names = Vec::new();
-        match mode {
-            HumanGeographyMode::Civilization => {
-                let mut languages: Vec<Language> = civilization
-                    .cultures()
-                    .iter()
-                    .map(|culture| Language::new(root_seed, u64::from(culture.id.raw())))
-                    .collect();
-                for language in &mut languages {
-                    culture_names.push(language.make_name(NameKey::Culture, &mut taken_zh)?);
-                }
-                for polity in civilization.polities() {
-                    let language = languages
-                        .get_mut(polity.primary_culture.raw() as usize)
-                        .ok_or(ToponymyGenerationError::MissingCulture {
-                            entity: "polity",
-                            index: polity.id.raw(),
-                        })?;
-                    polity_names.push(language.make_name(NameKey::Polity, &mut taken_zh)?);
-                }
-                for settlement in settlement_routes.settlements() {
-                    let language = settlement
-                        .culture_id
-                        .and_then(|culture| languages.get_mut(culture.raw() as usize))
-                        .ok_or(ToponymyGenerationError::MissingCulture {
-                            entity: "settlement",
-                            index: settlement.id.raw(),
-                        })?;
-                    settlement_names.push(language.make_name(NameKey::Settlement, &mut taken_zh)?);
-                }
-            }
-            // Names come from cultures; the pure-geography baseline has none (spec §2.6).
-            HumanGeographyMode::Geographic => {}
+        let mut tables = ToponymyTables::default();
+        // Names come from cultures; the pure-geography baseline has none (spec §2.6).
+        if mode == HumanGeographyMode::Civilization {
+            name_civilization(
+                atlas,
+                civilization,
+                settlement_routes,
+                root_seed,
+                &mut tables,
+            )?;
         }
         if cancellation.is_cancelled() {
             return Err(ToponymyGenerationError::Cancelled);
@@ -380,13 +367,124 @@ impl ToponymyGenerator {
             mode,
             *civilization.fingerprint(),
             *settlement_routes.fingerprint(),
-            culture_names,
-            polity_names,
-            settlement_names,
+            atlas.surface().cells().len(),
+            tables,
         )?;
-        snapshot.validate_against(civilization, settlement_routes)?;
+        snapshot.validate_against(atlas, civilization, settlement_routes)?;
         Ok(snapshot)
     }
+}
+
+/// Returns the culture nearest to the most cells of a feature (smallest id on ties), given
+/// the per-cell nearest-culture partition (spec §7).
+pub(super) fn feature_culture(nearest: &[Option<u32>], cells: &[CellId]) -> Option<CultureId> {
+    let mut votes: BTreeMap<u32, usize> = BTreeMap::new();
+    for cell in cells {
+        if let Some(c) = nearest[cell.raw() as usize] {
+            *votes.entry(c).or_default() += 1;
+        }
+    }
+    // Ascending BTreeMap order lets the smallest culture id keep ties.
+    votes
+        .into_iter()
+        .fold(None, |best: Option<(u32, usize)>, (c, n)| match best {
+            Some((_, bn)) if bn >= n => best,
+            _ => Some((c, n)),
+        })
+        .map(|(c, _)| CultureId::new(c))
+}
+
+/// Names cultures, polities, settlements, and M5b physical features in Civilization mode.
+fn name_civilization(
+    atlas: &AtlasTerrainSnapshot,
+    civilization: &CivilizationSnapshot,
+    settlement_routes: &SettlementRouteSnapshot,
+    root_seed: u64,
+    tables: &mut ToponymyTables,
+) -> Result<(), ToponymyGenerationError> {
+    let mut taken_zh = HashSet::new();
+    let mut languages: Vec<Language> = civilization
+        .cultures()
+        .iter()
+        .map(|culture| Language::new(root_seed, u64::from(culture.id.raw())))
+        .collect();
+    let mut name = |culture: Option<CultureId>,
+                    key: NameKey,
+                    index: u32,
+                    taken_zh: &mut HashSet<String>|
+     -> Result<PlaceName, ToponymyGenerationError> {
+        culture
+            .and_then(|c| languages.get_mut(c.raw() as usize))
+            .ok_or(ToponymyGenerationError::MissingCulture {
+                entity: key.label(),
+                index,
+            })?
+            .make_name(key, taken_zh)
+    };
+    for culture in civilization.cultures() {
+        let id = culture.id;
+        tables
+            .cultures
+            .push(name(Some(id), NameKey::Culture, id.raw(), &mut taken_zh)?);
+    }
+    for polity in civilization.polities() {
+        let culture = Some(polity.primary_culture);
+        tables.polities.push(name(
+            culture,
+            NameKey::Polity,
+            polity.id.raw(),
+            &mut taken_zh,
+        )?);
+    }
+    for settlement in settlement_routes.settlements() {
+        let index = settlement.id.raw();
+        tables.settlements.push(name(
+            settlement.culture_id,
+            NameKey::Settlement,
+            index,
+            &mut taken_zh,
+        )?);
+    }
+
+    // Physical features take the language of the culture nearest to most of their cells
+    // (exonyms for wilderness and open sea; spec §7).
+    let cell_culture: Vec<Option<u32>> = civilization
+        .cell_culture()
+        .iter()
+        .map(|c| c.map(CultureId::raw))
+        .collect();
+    let nearest = nearest_label(atlas.surface(), &cell_culture);
+    let plurality = |cells: &[CellId]| feature_culture(&nearest, cells);
+    let stems = extract_main_stems(atlas, MAJOR_RIVER_DISCHARGE_M3_S);
+    for (index, stem) in stems.into_iter().enumerate() {
+        let culture = plurality(&stem.cells);
+        tables.rivers.push(NamedRiver {
+            name: name(culture, NameKey::River, index as u32, &mut taken_zh)?,
+            cells: stem.cells,
+            mouth_discharge_m3_s: stem.mouth_discharge_m3_s as f32,
+            length_km: stem.length_km as f32,
+        });
+    }
+    for (index, range) in extract_ranges(atlas).into_iter().enumerate() {
+        let culture = plurality(&range.cells);
+        tables.ranges.push(NamedRange {
+            name: name(culture, NameKey::Range, index as u32, &mut taken_zh)?,
+            cells: range.cells,
+            area_km2: range.area_km2 as f32,
+            max_elevation_m: range.max_elevation_m,
+        });
+    }
+    for (index, body) in extract_water_bodies(atlas).into_iter().enumerate() {
+        let culture = plurality(&body.cells);
+        tables.water_bodies.push(NamedWaterBody {
+            name: name(culture, NameKey::Sea, index as u32, &mut taken_zh)?,
+            kind: body.kind,
+            cells: body.cells,
+            area_km2: body.area_km2 as f32,
+            pole_cell: body.pole_cell,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

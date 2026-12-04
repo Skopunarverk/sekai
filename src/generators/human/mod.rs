@@ -1,6 +1,7 @@
 //! Deterministic human-geography generation stages built read-only atop `AtlasTerrainArtifact`.
 
 mod civilization;
+mod geofeatures;
 mod gravity;
 mod habitat;
 mod routing;
@@ -678,6 +679,7 @@ impl Stage for ToponymyStage {
                 .seed,
         );
         let snapshot = ToponymyGenerator::generate(
+            inputs.atlas.snapshot(),
             inputs.civilization.snapshot(),
             inputs.settlement_routes.snapshot(),
             root_seed,
@@ -807,11 +809,17 @@ mod tests {
                     .expect("cross-layer validate");
 
                 let t5 = std::time::Instant::now();
-                let names = ToponymyGenerator::generate(&civ, &sr, u64::from(seed), &cancel)
-                    .expect("toponymy");
+                let names = ToponymyGenerator::generate(
+                    atlas.snapshot(),
+                    &civ,
+                    &sr,
+                    u64::from(seed),
+                    &cancel,
+                )
+                .expect("toponymy");
                 let m5_ms = t5.elapsed().as_secs_f64() * 1000.0;
                 names
-                    .validate_against(&civ, &sr)
+                    .validate_against(atlas.snapshot(), &civ, &sr)
                     .expect("toponymy cross-layer validate");
                 let sample = |list: &[crate::world::human::PlaceName]| {
                     list.iter()
@@ -820,6 +828,9 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
+                // Names each culture's language must issue, counted with the production
+                // language-assignment rules.
+                let t = names.tables();
                 let mut per_culture = vec![1_usize; civ.cultures().len()];
                 for p in civ.polities() {
                     per_culture[p.primary_culture.raw() as usize] += 1;
@@ -829,18 +840,53 @@ mod tests {
                         per_culture[c.raw() as usize] += 1;
                     }
                 }
+                let cell_culture: Vec<Option<u32>> = civ
+                    .cell_culture()
+                    .iter()
+                    .map(|c| c.map(crate::world::human::CultureId::raw))
+                    .collect();
+                let nearest =
+                    crate::world::spatial::nearest_label(atlas.snapshot().surface(), &cell_culture);
+                let feature_cells = t
+                    .rivers
+                    .iter()
+                    .map(|r| r.cells.as_slice())
+                    .chain(t.ranges.iter().map(|r| r.cells.as_slice()))
+                    .chain(t.water_bodies.iter().map(|w| w.cells.as_slice()));
+                for cells in feature_cells {
+                    if let Some(c) = toponymy::feature_culture(&nearest, cells) {
+                        per_culture[c.raw() as usize] += 1;
+                    }
+                }
+                let feature_names = |list: Vec<&crate::world::human::PlaceName>| {
+                    list.iter()
+                        .take(5)
+                        .map(|n| format!("{}({})", n.zh, n.latin))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 println!(
-                    "M5 seed={seed} mode={mode:?} max_names_per_culture={}",
-                    per_culture.iter().max().copied().unwrap_or(0)
+                    "M5 seed={seed} mode={mode:?} m5_ms={m5_ms:.2} max_names_per_culture={} names=({}/{}/{}) rivers={} ranges={} water_bodies={} (oceans {})",
+                    per_culture.iter().max().copied().unwrap_or(0),
+                    t.cultures.len(),
+                    t.polities.len(),
+                    t.settlements.len(),
+                    t.rivers.len(),
+                    t.ranges.len(),
+                    t.water_bodies.len(),
+                    t.water_bodies
+                        .iter()
+                        .filter(|w| w.kind == crate::world::human::WaterBodyKind::Ocean)
+                        .count(),
                 );
                 println!(
-                    "M5 seed={seed} mode={mode:?} m5_ms={m5_ms:.2} names=({}/{}/{}) cultures: {} | polities: {} | settlements: {}",
-                    names.culture_names().len(),
-                    names.polity_names().len(),
-                    names.settlement_names().len(),
-                    sample(names.culture_names()),
-                    sample(names.polity_names()),
-                    sample(names.settlement_names()),
+                    "M5 seed={seed} mode={mode:?} cultures: {} | polities: {} | settlements: {} | rivers: {} | ranges: {} | seas: {}",
+                    sample(&t.cultures),
+                    sample(&t.polities),
+                    sample(&t.settlements),
+                    feature_names(t.rivers.iter().map(|r| &r.name).collect()),
+                    feature_names(t.ranges.iter().map(|r| &r.name).collect()),
+                    feature_names(t.water_bodies.iter().map(|w| &w.name).collect()),
                 );
 
                 let metros = sr
