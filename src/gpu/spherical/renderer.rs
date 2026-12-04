@@ -2105,7 +2105,7 @@ impl SphericalFieldRenderer {
                 end: seg.end,
                 color: seg.color,
                 width: seg.width_px,
-                kind: COASTLINE_KIND,
+                kind: seg.lod_tier as u32,
                 width_vector: [0.0; 2],
             })
             .collect();
@@ -2117,7 +2117,7 @@ impl SphericalFieldRenderer {
                 end_or_direction: seg.end,
                 length: 0.0,
                 color: seg.color,
-                kind: COASTLINE_KIND,
+                kind: seg.lod_tier as u32,
                 width_vector: [0.0; 3],
             })
             .collect();
@@ -6243,12 +6243,14 @@ mod tests {
             end: [0.3, 0.0],
             color: [0.9, 0.54, 0.14, 1.0],
             width_px: 3.4,
+            lod_tier: crate::view::HumanRoadLodTier::TrunkCore,
         };
         let globe_road = crate::view::HumanGlobeRoadSegment {
             start: [-0.25, 0.0, 0.968],
             end: [0.25, 0.0, 0.968],
             color: [0.9, 0.54, 0.14, 1.0],
             width_px: 3.4,
+            lod_tier: crate::view::HumanRoadLodTier::TrunkCore,
         };
         let map_city = crate::view::HumanMapMarker {
             shape: crate::view::HumanMarkerShape::MetropolisDoubleRing,
@@ -6284,5 +6286,66 @@ mod tests {
             let cities_img = readback_renderer(&device, &queue, &renderer, mode, viewport);
             assert_ne!(cities_img, none_img, "settlements must render in {mode:?}");
         }
+
+        // Verify zoom-gated Local road LOD: culled at global 128px scale, visible once zoomed in.
+        let local_map_road = crate::view::HumanMapRoadSegment {
+            lod_tier: crate::view::HumanRoadLodTier::Local,
+            ..map_road
+        };
+        renderer.set_human_roads(&device, &queue, &[local_map_road], &[]);
+        renderer.set_human_visibility(true, false, false);
+        let far_uniform =
+            SphericalFrameUniform::for_map(&fixture.packet, MapCamera::default(), viewport)
+                .unwrap();
+        renderer
+            .prepare_frame(&queue, SphericalRenderMode::Map, &far_uniform)
+            .unwrap();
+        let far_local = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Map,
+            viewport,
+        );
+        renderer.set_human_visibility(false, false, false);
+        let far_none = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Map,
+            viewport,
+        );
+        assert_eq!(
+            far_local, far_none,
+            "Local feeder roads must be hidden at global far zoom"
+        );
+
+        let mut close_cam = MapCamera::default();
+        assert!(close_cam.zoom_by(fixture.packet.map().projection().kind(), 24.0));
+        let close_uniform =
+            SphericalFrameUniform::for_map(&fixture.packet, close_cam, viewport).unwrap();
+        renderer
+            .prepare_frame(&queue, SphericalRenderMode::Map, &close_uniform)
+            .unwrap();
+        renderer.set_human_visibility(false, false, false);
+        let close_none = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Map,
+            viewport,
+        );
+        renderer.set_human_visibility(true, false, false);
+        let close_local = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Map,
+            viewport,
+        );
+        assert_ne!(
+            close_local, close_none,
+            "Local feeder roads must fade in and render once zoomed past LOD threshold"
+        );
     }
 }

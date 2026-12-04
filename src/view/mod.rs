@@ -38,10 +38,11 @@ pub(crate) use field_layers::{
 };
 pub(crate) use field_layers::{prepare_globe_vector_glyphs, prepare_map_vector_glyphs};
 pub use human_overlay::{
-    anchored_spherical_chaikin, prepare_pass_markers, project_spherical_arc_split_at_seam,
-    resolve_dry_anchors, HumanGlobeMarker, HumanGlobeRoadSegment, HumanMapMarker,
-    HumanMapRoadSegment, HumanMarkerShape, PreparedHumanGlobeGeometry, PreparedHumanGpuPrimitives,
-    PreparedHumanRoutePolyline, PreparedPassAnchor, PreparedSettlementAnchor,
+    anchored_spherical_chaikin, human_route_visible_at_px_per_rad, prepare_pass_markers,
+    project_spherical_arc_split_at_seam, resolve_dry_anchors, HumanGlobeMarker,
+    HumanGlobeRoadSegment, HumanMapMarker, HumanMapRoadSegment, HumanMarkerShape, HumanRoadLodTier,
+    PreparedHumanGlobeGeometry, PreparedHumanGpuPrimitives, PreparedHumanRoutePolyline,
+    PreparedPassAnchor, PreparedSettlementAnchor, ROAD_LOCAL_FADE_START_PX_PER_RAD,
 };
 pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,

@@ -665,12 +665,27 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
     }
 
-    // Shape 3: Town soft dot with gentle shader-side zoom fade (M2).
-    let scale_px = length(vec2<f32>(frame.transform[0].x, frame.transform[0].y)) * frame.viewport_pixels.x * 0.5;
-    let zoom_fade = mix(0.42, 1.0, smoothstep(320.0, 1100.0, scale_px));
+    // Shape 3: Town soft dot with rotation-invariant shader-side zoom fade (M2),
+    // synchronized with Local feeder roads via view_px_per_rad().
+    let px_per_rad = view_px_per_rad();
+    let zoom_fade = mix(0.28, 1.0, smoothstep(260.0, 560.0, px_per_rad));
     let border_mix = smoothstep(0.60 - aa, 0.60 + aa, r);
     let base_color = mix(input.fill_color, input.outline_color, border_mix);
     return vec4<f32>(base_color.rgb, base_color.a * outer_alpha * zoom_fade);
+}
+
+// Rotation-invariant screen scale in physical pixels per radian, shared across
+// Map projections and the orthographic 3D Globe so road & town LOD fade evenly.
+fn view_px_per_rad() -> f32 {
+    if frame.globe_silhouette_clip != 0u {
+        let scale_y = length(vec3<f32>(
+            frame.transform[0].y,
+            frame.transform[1].y,
+            frame.transform[2].y,
+        ));
+        return scale_y * frame.viewport_pixels.y * 0.5;
+    }
+    return abs(frame.transform[0].x) * frame.viewport_pixels.x * 0.5;
 }
 
 struct RoadOutput {
@@ -696,10 +711,34 @@ fn clipped_road(color: vec4<f32>) -> RoadOutput {
 fn expanded_road_vertex(
     start: vec4<f32>,
     end: vec4<f32>,
-    width: f32,
-    color: vec4<f32>,
+    base_width: f32,
+    base_color: vec4<f32>,
+    lod_tier: u32,
     vertex: u32,
 ) -> RoadOutput {
+    // Presentation-only zoom LOD (synced with ROAD_LOCAL_FADE_START_PX_PER_RAD = 340.0):
+    //   0/1 (Trunk):    always visible, widens from 1.00x -> 1.42x on zoom
+    //   2   (Regional): subordinate (0.46) at global scale -> full opacity by ~2x zoom
+    //   3   (Local):    culled below 340 px/rad (~1.8x), fades in smoothly across 340..560
+    let px_per_rad = view_px_per_rad();
+    let zoom_t = smoothstep(200.0, 950.0, px_per_rad);
+    var lod_alpha = 1.0;
+    var width_scale = 1.0;
+    if lod_tier <= 1u {
+        width_scale = mix(1.0, 1.42, zoom_t);
+    } else if lod_tier == 2u {
+        lod_alpha = mix(0.46, 1.0, smoothstep(190.0, 380.0, px_per_rad));
+        width_scale = mix(1.0, 1.45, zoom_t);
+    } else {
+        lod_alpha = smoothstep(340.0, 560.0, px_per_rad);
+        width_scale = mix(1.0, 1.32, zoom_t);
+    }
+    if lod_alpha <= 0.001 {
+        return clipped_road(base_color);
+    }
+    let color = vec4<f32>(base_color.rgb, base_color.a * lod_alpha);
+    let width = base_width * width_scale;
+
     let start_ndc = start.xy / start.w;
     let end_ndc = end.xy / end.w;
     let delta_pixels = (end_ndc - start_ndc) * frame.viewport_pixels * 0.5;
@@ -738,12 +777,12 @@ fn vs_map_road(
     @location(1) end: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) width: f32,
-    @location(4) _kind: u32,
+    @location(4) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
 ) -> RoadOutput {
     let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
-    return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
+    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
 }
 
 @vertex
@@ -753,7 +792,7 @@ fn vs_globe_road(
     @location(2) end: vec3<f32>,
     @location(3) _arrow_length: f32,
     @location(4) color: vec4<f32>,
-    @location(5) _kind: u32,
+    @location(5) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
 ) -> RoadOutput {
     var start_clip = frame.transform * vec4<f32>(start, 1.0);
@@ -776,7 +815,7 @@ fn vs_globe_road(
             end_clip = clipped;
         }
     }
-    return expanded_road_vertex(start_clip, end_clip, width, color, vertex);
+    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
 }
 
 @fragment

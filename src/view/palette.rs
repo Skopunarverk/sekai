@@ -81,14 +81,14 @@ pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];
 /// Linear-space outline color for M1 mountain-pass diamond markers (deep charcoal ink).
 pub const PASS_MARKER_OUTLINE_LINEAR: [f32; 4] = [0.06, 0.05, 0.04, 0.96];
 
-/// Linear-space casing color for M2 `Trunk` macro highways (deep espresso umber).
-pub const ROAD_TRUNK_CASING_LINEAR: [f32; 4] = [0.10, 0.06, 0.03, 1.0];
-/// Linear-space core color for M2 `Trunk` macro highways (warm cartographic amber-gold).
-pub const ROAD_TRUNK_CORE_LINEAR: [f32; 4] = [0.90, 0.54, 0.14, 1.0];
-/// Linear-space stroke color for M2 `Regional` corridors (warm ochre-terracotta).
-pub const ROAD_REGIONAL_CORE_LINEAR: [f32; 4] = [0.68, 0.36, 0.14, 0.98];
-/// Linear-space stroke color for M2 `Local` feeder roads (muted cartographic umber).
-pub const ROAD_LOCAL_CORE_LINEAR: [f32; 4] = [0.38, 0.28, 0.19, 0.88];
+/// Linear-space casing color for M2 `Trunk` macro highways (deep espresso-ink).
+pub const ROAD_TRUNK_CASING_LINEAR: [f32; 4] = [0.07, 0.04, 0.02, 1.0];
+/// Linear-space core color for M2 `Trunk` macro highways (luminous warm amber-gold).
+pub const ROAD_TRUNK_CORE_LINEAR: [f32; 4] = [0.96, 0.60, 0.14, 1.0];
+/// Linear-space stroke color for M2 `Regional` corridors (distinct deeper terracotta-sienna).
+pub const ROAD_REGIONAL_CORE_LINEAR: [f32; 4] = [0.64, 0.29, 0.12, 0.96];
+/// Linear-space stroke color for M2 `Local` feeder roads (muted dusty umber, zoom-revealed).
+pub const ROAD_LOCAL_CORE_LINEAR: [f32; 4] = [0.32, 0.24, 0.18, 0.84];
 
 /// Linear-space fill color for M2 `Metropolis` double-ring markers (luminous ivory-gold).
 pub const SETTLEMENT_METRO_FILL_LINEAR: [f32; 4] = [0.98, 0.84, 0.36, 0.98];

@@ -645,6 +645,7 @@ impl SphericalCanvasState {
                 atlas_doc.human_geometry(),
                 screen,
                 canvas_size,
+                pixels_per_point,
             ) {
                 return Some(human_entity);
             }
@@ -660,11 +661,36 @@ impl SphericalCanvasState {
         Some(SelectedSurfaceEntity::Cell(cell))
     }
 
+    fn current_view_px_per_rad(&self, canvas_size: [f64; 2], pixels_per_point: f64) -> f64 {
+        match self.view_mode {
+            SphericalViewMode::Map => {
+                crate::view::MapScreenTransform::new(self.projection, self.map_camera, canvas_size)
+                    .map_or(0.0, |mapping| {
+                        let [scale_x, _] = mapping.ndc_scale();
+                        scale_x.abs() * (canvas_size[0] * pixels_per_point) * 0.5
+                    })
+            }
+            SphericalViewMode::Globe => {
+                let width = canvas_size[0] * pixels_per_point;
+                let height = canvas_size[1] * pixels_per_point;
+                let aspect = if height > 0.0 { width / height } else { 1.0 };
+                let diameter_scale = self.globe_camera.orthographic_scale();
+                let scale_y = if aspect >= 1.0 {
+                    diameter_scale
+                } else {
+                    diameter_scale * aspect
+                };
+                scale_y * height * 0.5
+            }
+        }
+    }
+
     fn pick_human_entity_in_screen_space(
         &self,
         geom: &crate::view::PreparedHumanGlobeGeometry,
         screen: [f64; 2],
         canvas_size: [f64; 2],
+        pixels_per_point: f64,
     ) -> Option<SelectedSurfaceEntity> {
         let project_dir = |dir: UnitVector3| -> Option<[f64; 2]> {
             match self.view_mode {
@@ -726,11 +752,15 @@ impl SphericalCanvasState {
             }
         }
 
-        // 3. Smoothed macro roads (screen-space polyline hit test against rendered geometry).
+        // 3. Smoothed macro roads (screen-space polyline hit test against rendered geometry,
+        // respecting the same zoom-LOD visibility gate as the GPU road shader).
         if self.show_roads {
+            let px_per_rad = self.current_view_px_per_rad(canvas_size, pixels_per_point);
             let mut best: Option<(crate::world::human::RouteSegmentId, f64)> = None;
             for poly in geom.routes() {
-                if poly.points.len() < 2 {
+                if poly.points.len() < 2
+                    || !crate::view::human_route_visible_at_px_per_rad(poly.tier, px_per_rad)
+                {
                     continue;
                 }
                 for seg in self.project_polyline_to_screen(&poly.points, canvas_size) {
@@ -3321,7 +3351,7 @@ pub fn paint_spherical_canvas_legend(
         .then_some("等值线：淡蓝 0 °C 冰冻线 · 褐细线 1500/3000 m");
     let human_legend_note = (presentation.document().settlement_routes().is_some()
         && (state.show_roads || state.show_settlements))
-        .then_some("人文：褐金主干 · 赭色区域 · 细褐支路｜双环大都市 · 圆点中心/城镇");
+        .then_some("人文：褐金主干 · 赭色区域 · 细褐支路(放大显)｜双环大都市 · 圆点中心/城镇");
     let min_notes_w = [
         composite_summary.as_deref(),
         isoline_note,

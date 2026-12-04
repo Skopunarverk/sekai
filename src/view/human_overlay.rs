@@ -35,11 +35,41 @@ const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
 /// Screen-space logical radius of a Town soft dot.
 const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
 
-/// Visual line widths (logical pixels) for M2 roads (spec §5.2).
-const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 4.2;
-const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 2.2;
-const ROAD_REGIONAL_WIDTH_PX: f32 = 1.7;
-const ROAD_LOCAL_WIDTH_PX: f32 = 1.15;
+/// Base visual line widths (pixels at 1x global scale) for M2 roads (spec §5.2).
+/// The GPU road shader smoothly widens tiers with zoom (`view_px_per_rad`).
+const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 3.6;
+const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 1.9;
+const ROAD_REGIONAL_WIDTH_PX: f32 = 1.3;
+const ROAD_LOCAL_WIDTH_PX: f32 = 0.95;
+
+/// Physical screen scale (pixels per radian) where `Local` feeder roads begin fading in.
+/// Shared between CPU screen-space picking and `assets/shaders/spherical_field.wgsl`.
+pub const ROAD_LOCAL_FADE_START_PX_PER_RAD: f64 = 340.0;
+
+/// Returns whether a road of `tier` is visible (and therefore pickable) at the active
+/// screen scale `px_per_rad`. Matches the WGSL road LOD thresholds so click picking and
+/// rendered display stay strictly same-source.
+pub fn human_route_visible_at_px_per_rad(tier: RouteTier, px_per_rad: f64) -> bool {
+    match tier {
+        RouteTier::Trunk | RouteTier::Regional => true,
+        RouteTier::Local => px_per_rad >= ROAD_LOCAL_FADE_START_PX_PER_RAD,
+    }
+}
+
+/// Road tier discriminator passed through GPU instance `kind` for shader-side LOD fade
+/// and zoom-responsive stroke widening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HumanRoadLodTier {
+    /// `Trunk` dark outer casing (always visible, widens smoothly on zoom).
+    TrunkCasing = 0,
+    /// `Trunk` bright amber-gold core (always visible, widens smoothly on zoom).
+    TrunkCore = 1,
+    /// `Regional` terracotta corridor (subordinate at global view, full opacity on zoom).
+    Regional = 2,
+    /// `Local` muted umber feeder road (hidden at global view, fades in above `ROAD_LOCAL_FADE_START_PX_PER_RAD`).
+    Local = 3,
+}
 
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
 /// beside river centerlines when sharing a canonical edge (spec §5.1 #2).
@@ -102,8 +132,10 @@ pub struct HumanMapRoadSegment {
     pub end: [f32; 2],
     /// Linear-space RGBA color.
     pub color: [f32; 4],
-    /// Stroke width in logical pixels.
+    /// Base stroke width in physical pixels at 1x global scale.
     pub width_px: f32,
+    /// Road tier discriminator driving shader-side zoom LOD and width scaling.
+    pub lod_tier: HumanRoadLodTier,
 }
 
 /// One 3D globe road segment ready for GPU upload.
@@ -115,8 +147,10 @@ pub struct HumanGlobeRoadSegment {
     pub end: [f32; 3],
     /// Linear-space RGBA color.
     pub color: [f32; 4],
-    /// Stroke width in logical pixels.
+    /// Base stroke width in physical pixels at 1x global scale.
     pub width_px: f32,
+    /// Road tier discriminator driving shader-side zoom LOD and width scaling.
+    pub lod_tier: HumanRoadLodTier,
 }
 
 /// One smoothed 3D spherical polyline for a published compressed route segment.
@@ -365,51 +399,58 @@ impl PreparedHumanGlobeGeometry {
         let mut out = PreparedHumanGpuPrimitives::default();
 
         // 1. Roads: layered draw order (Trunk casing -> Local core -> Regional core -> Trunk core).
-        let mut emit_route_layer = |tier_filter: RouteTier, color: [f32; 4], width_px: f32| {
-            for poly in &self.routes {
-                if poly.tier != tier_filter || poly.points.len() < 2 {
-                    continue;
-                }
-                for pair in poly.points.windows(2) {
-                    let a = pair[0];
-                    let b = pair[1];
-                    let ac = a.components();
-                    let bc = b.components();
-                    out.globe_roads.push(HumanGlobeRoadSegment {
-                        start: [ac[0] as f32, ac[1] as f32, ac[2] as f32],
-                        end: [bc[0] as f32, bc[1] as f32, bc[2] as f32],
-                        color,
-                        width_px,
-                    });
-                    for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
-                        out.map_roads.push(HumanMapRoadSegment {
-                            start: p0,
-                            end: p1,
+        let mut emit_route_layer =
+            |tier_filter: RouteTier, lod_tier: HumanRoadLodTier, color: [f32; 4], width_px: f32| {
+                for poly in &self.routes {
+                    if poly.tier != tier_filter || poly.points.len() < 2 {
+                        continue;
+                    }
+                    for pair in poly.points.windows(2) {
+                        let a = pair[0];
+                        let b = pair[1];
+                        let ac = a.components();
+                        let bc = b.components();
+                        out.globe_roads.push(HumanGlobeRoadSegment {
+                            start: [ac[0] as f32, ac[1] as f32, ac[2] as f32],
+                            end: [bc[0] as f32, bc[1] as f32, bc[2] as f32],
                             color,
                             width_px,
+                            lod_tier,
                         });
+                        for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
+                            out.map_roads.push(HumanMapRoadSegment {
+                                start: p0,
+                                end: p1,
+                                color,
+                                width_px,
+                                lod_tier,
+                            });
+                        }
                     }
                 }
-            }
-        };
+            };
 
         emit_route_layer(
             RouteTier::Trunk,
+            HumanRoadLodTier::TrunkCasing,
             ROAD_TRUNK_CASING_LINEAR,
             ROAD_TRUNK_CASING_WIDTH_PX,
         );
         emit_route_layer(
             RouteTier::Local,
+            HumanRoadLodTier::Local,
             ROAD_LOCAL_CORE_LINEAR,
             ROAD_LOCAL_WIDTH_PX,
         );
         emit_route_layer(
             RouteTier::Regional,
+            HumanRoadLodTier::Regional,
             ROAD_REGIONAL_CORE_LINEAR,
             ROAD_REGIONAL_WIDTH_PX,
         );
         emit_route_layer(
             RouteTier::Trunk,
+            HumanRoadLodTier::TrunkCore,
             ROAD_TRUNK_CORE_LINEAR,
             ROAD_TRUNK_CORE_WIDTH_PX,
         );
