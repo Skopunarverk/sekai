@@ -695,6 +695,8 @@ struct RoadOutput {
     @location(2) local_px: vec2<f32>,
     @location(3) segment_len_px: f32,
     @location(4) half_width_px: f32,
+    @location(5) dash_phase_px: f32,
+    @location(6) @interpolate(flat) dash_style: u32,
 }
 
 fn clipped_road(color: vec4<f32>) -> RoadOutput {
@@ -705,6 +707,8 @@ fn clipped_road(color: vec4<f32>) -> RoadOutput {
     output.local_px = vec2<f32>(0.0);
     output.segment_len_px = 0.0;
     output.half_width_px = 0.0;
+    output.dash_phase_px = 0.0;
+    output.dash_style = 0u;
     return output;
 }
 
@@ -714,24 +718,41 @@ fn expanded_road_vertex(
     base_width: f32,
     base_color: vec4<f32>,
     lod_tier: u32,
+    arc_start_rad: f32,
     vertex: u32,
 ) -> RoadOutput {
-    // Presentation-only zoom LOD (synced with ROAD_LOCAL_FADE_START_PX_PER_RAD = 340.0):
+    // Presentation-only zoom LOD (synced with CPU picking gates):
     //   0/1 (Trunk):    always visible, widens from 1.00x -> 1.42x on zoom
     //   2   (Regional): subordinate (0.46) at global scale -> full opacity by ~2x zoom
     //   3   (Local):    culled below 340 px/rad (~1.8x), fades in smoothly across 340..560
+    //   4   (SeaMajor): always visible, continuous nautical dashes
+    //   5   (SeaMinor): culled below 300 px/rad, fades in smoothly across 300..520, dashed
+    //   6   (River):    always visible when waterways enabled, fine dashed inland channel
     let px_per_rad = view_px_per_rad();
-    let zoom_t = smoothstep(200.0, 950.0, px_per_rad);
+    let zoom_t = smoothstep(260.0, 1050.0, px_per_rad);
     var lod_alpha = 1.0;
     var width_scale = 1.0;
+    var dash_style = 0u;
     if lod_tier <= 1u {
         width_scale = mix(1.0, 1.42, zoom_t);
     } else if lod_tier == 2u {
         lod_alpha = mix(0.46, 1.0, smoothstep(190.0, 380.0, px_per_rad));
         width_scale = mix(1.0, 1.45, zoom_t);
-    } else {
+    } else if lod_tier == 3u {
         lod_alpha = smoothstep(340.0, 560.0, px_per_rad);
         width_scale = mix(1.0, 1.32, zoom_t);
+    } else if lod_tier == 4u {
+        lod_alpha = 1.0;
+        width_scale = mix(1.0, 1.38, zoom_t);
+        dash_style = 1u;
+    } else if lod_tier == 5u {
+        lod_alpha = smoothstep(280.0, 500.0, px_per_rad);
+        width_scale = mix(1.0, 1.32, zoom_t);
+        dash_style = 2u;
+    } else {
+        lod_alpha = 1.0;
+        width_scale = mix(1.0, 1.35, zoom_t);
+        dash_style = 3u;
     }
     if lod_alpha <= 0.001 {
         return clipped_road(base_color);
@@ -768,6 +789,8 @@ fn expanded_road_vertex(
     output.local_px = vec2<f32>(along * pixel_length + end_sign * quad_half_w, side * quad_half_w);
     output.segment_len_px = pixel_length;
     output.half_width_px = half_w;
+    output.dash_phase_px = arc_start_rad * px_per_rad;
+    output.dash_style = dash_style;
     return output;
 }
 
@@ -778,11 +801,12 @@ fn vs_map_road(
     @location(2) color: vec4<f32>,
     @location(3) width: f32,
     @location(4) lod_tier: u32,
+    @location(5) arc_meta: vec2<f32>,
     @builtin(vertex_index) vertex: u32,
 ) -> RoadOutput {
     let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
-    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
+    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, arc_meta.x, vertex);
 }
 
 @vertex
@@ -790,7 +814,7 @@ fn vs_globe_road(
     @location(0) start: vec3<f32>,
     @location(1) width: f32,
     @location(2) end: vec3<f32>,
-    @location(3) _arrow_length: f32,
+    @location(3) arc_start_rad: f32,
     @location(4) color: vec4<f32>,
     @location(5) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
@@ -815,7 +839,15 @@ fn vs_globe_road(
             end_clip = clipped;
         }
     }
-    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
+    return expanded_road_vertex(
+        start_clip,
+        end_clip,
+        width,
+        color,
+        lod_tier,
+        arc_start_rad,
+        vertex,
+    );
 }
 
 @fragment
@@ -833,12 +865,29 @@ fn fs_road(input: RoadOutput) -> @location(0) vec4<f32> {
     // Analytical round-capsule SDF in render-target pixel space.
     let clamped_x = clamp(input.local_px.x, 0.0, input.segment_len_px);
     let dist_px = length(vec2<f32>(input.local_px.x - clamped_x, input.local_px.y));
-    let aa = 0.65;
-    let coverage = 1.0 - smoothstep(
+    let aa = 0.55;
+    var coverage = 1.0 - smoothstep(
         max(input.half_width_px - aa, 0.0),
         input.half_width_px + aa,
         dist_px,
     );
+    // Continuous screen-space dashed SDF for M3a maritime & navigable-river lanes.
+    if input.dash_style > 0u {
+        var period = 11.5;
+        var duty = 7.6;
+        if input.dash_style == 2u {
+            period = 8.5;
+            duty = 5.0;
+        } else if input.dash_style == 3u {
+            period = 7.5;
+            duty = 4.8;
+        }
+        let s = input.dash_phase_px + input.local_px.x;
+        let phase = s - period * floor(s / period);
+        // Distance to nearest dash interior in [0, duty] with anti-aliased ends.
+        let dash_in = smoothstep(0.0, aa, phase) * (1.0 - smoothstep(duty - aa, duty, phase));
+        coverage *= dash_in;
+    }
     if coverage <= 0.001 {
         discard;
     }

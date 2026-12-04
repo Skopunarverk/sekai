@@ -22,6 +22,7 @@ pub struct SphericalPaintCallback {
     rivers_visible: Option<bool>,
     isolines_visible: bool,
     roads_visible: bool,
+    waterways_visible: bool,
     settlements_visible: bool,
     passes_visible: bool,
     prepared_generation: AtomicU64,
@@ -50,6 +51,7 @@ impl SphericalPaintCallback {
             rivers_visible: None,
             isolines_visible: false,
             roads_visible: false,
+            waterways_visible: false,
             settlements_visible: false,
             passes_visible: false,
             prepared_generation: AtomicU64::new(0),
@@ -89,6 +91,12 @@ impl SphericalPaintCallback {
     /// Toggles M2 human-geography macro road network lines.
     pub fn with_roads_visible(mut self, visible: bool) -> Self {
         self.roads_visible = visible;
+        self
+    }
+
+    /// Toggles M3a human-geography maritime & navigable-river waterways.
+    pub fn with_waterways_visible(mut self, visible: bool) -> Self {
+        self.waterways_visible = visible;
         self
     }
 
@@ -156,6 +164,7 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
         );
         renderer.set_human_visibility(
             self.roads_visible,
+            self.waterways_visible,
             self.settlements_visible,
             self.passes_visible,
         );

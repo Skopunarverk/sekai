@@ -8,9 +8,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::constants::{HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES};
-use super::habitat::HabitatSnapshot;
-use crate::world::natural::AtlasTerrainSnapshot;
+use super::constants::{
+    HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, LAKE_UNFROZEN_MIN_MAT_C, MAJOR_LANDMASS_MIN_CITIES,
+    MAJOR_RIVER_DISCHARGE_M3_S, NAVIGABLE_RIVER_MAX_SLOPE_M_PER_KM,
+};
+use super::habitat::{ocean_cell_is_ice_free, HabitatSnapshot};
+use crate::world::natural::{climatological_monthly_mean, AtlasTerrainSnapshot, LandOceanKind};
 use crate::world::{CellId, EdgeId};
 
 /// Dense stable identifier of one published settlement within a [`SettlementRouteSnapshot`].
@@ -57,16 +60,138 @@ pub enum SettlementTier {
     Town = 2,
 }
 
-/// Hierarchical tier of a published overland macro road segment (spec §2.1 & §4.3).
+/// Active maritime or inland waterway port classification of a settlement (M3a spec §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PortKind {
+    /// Inland settlement without active sea or navigable-river/lake waterway access.
+    None = 0,
+    /// Coastal maritime port connected to ocean shipping lanes (or unfrozen coast).
+    Sea = 1,
+    /// Inland river or lake port connected to navigable freshwater waterways.
+    River = 2,
+    /// Multimodal estuary or river-sea gateway port serving both ocean and inland waterways.
+    SeaAndRiver = 3,
+}
+
+impl PortKind {
+    /// Returns `true` if this settlement has maritime sea-port capability.
+    pub const fn has_sea(self) -> bool {
+        matches!(self, Self::Sea | Self::SeaAndRiver)
+    }
+
+    /// Returns `true` if this settlement has navigable river or lake port capability.
+    pub const fn has_river(self) -> bool {
+        matches!(self, Self::River | Self::SeaAndRiver)
+    }
+
+    /// Returns `true` if this settlement is any kind of active port.
+    pub const fn is_port(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Hierarchical tier of a published overland road or waterway segment (M2 + M3a spec §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum RouteTier {
-    /// Primary continental trunk highway (closed connected backbone linking all major hubs).
+    /// Primary continental overland trunk highway (closed connected backbone linking all major hubs).
     Trunk = 0,
-    /// Secondary regional corridor carrying substantial gravity flow.
+    /// Secondary overland regional corridor carrying substantial gravity flow.
     Regional = 1,
-    /// Local feeder road connecting outlying towns.
+    /// Local overland feeder road connecting outlying towns.
     Local = 2,
+    /// Primary maritime sea shipping lane (high multimodal gravity flow or inter-continental trunk).
+    SeaMajor = 3,
+    /// Secondary coastal or island feeder sea lane (zoom-revealed).
+    SeaMinor = 4,
+    /// Navigable inland river or unfrozen lake shipping waterway.
+    River = 5,
+}
+
+impl RouteTier {
+    /// Returns `true` for overland road tiers (`Trunk`, `Regional`, `Local`).
+    pub const fn is_land(self) -> bool {
+        matches!(self, Self::Trunk | Self::Regional | Self::Local)
+    }
+
+    /// Returns `true` for waterborne tiers (`SeaMajor`, `SeaMinor`, `River`).
+    pub const fn is_water(self) -> bool {
+        !self.is_land()
+    }
+
+    /// Returns `true` for maritime ocean lanes (`SeaMajor`, `SeaMinor`).
+    pub const fn is_sea(self) -> bool {
+        matches!(self, Self::SeaMajor | Self::SeaMinor)
+    }
+}
+
+/// Physical mode of an unclassified water corridor produced by M3a water routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawWaterKind {
+    /// Maritime ocean shipping corridor (all interior cells strictly ice-free ocean).
+    Sea,
+    /// Inland navigable river or unfrozen lake corridor (strictly along river reaches or lakes).
+    River,
+}
+
+/// One compressed water corridor produced by M3a water routing before multimodal gravity tiering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawWaterSegment {
+    /// Physical waterway mode (`Sea` vs `River`).
+    pub kind: RawWaterKind,
+    /// Ordered truth-layer-T cell sequence (`len == edges.len() + 1`).
+    pub cells: Vec<CellId>,
+    /// Ordered canonical undirected edge sequence (`len >= 1`).
+    pub edges: Vec<EdgeId>,
+    /// Settlement at `cells[0]`, if any.
+    pub start_settlement: Option<SettlementId>,
+    /// Settlement at `*cells.last()`, if any.
+    pub end_settlement: Option<SettlementId>,
+    /// Physical geodesic centerline length in kilometres.
+    pub length_km: f64,
+    /// Static road-equivalent travel cost in km eq (scaled by ORBIS sea/river ratios).
+    pub travel_cost_km: f64,
+}
+
+/// Output of the M3a decoupled water-routing builder (`water_routing::build_water_network`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterRouteNetwork {
+    /// Compressed sea and navigable river/lake segments (edge-disjoint within water mode).
+    pub segments: Vec<RawWaterSegment>,
+    /// Per-settlement port classification derived from active water connections.
+    pub port_kinds: Vec<PortKind>,
+}
+
+/// Single-source-of-truth physical predicate for whether a published river reach is
+/// navigable by pre-modern inland vessels (M3a spec §3.1).
+///
+/// Shared across M3a waterway generation, snapshot cross-layer validation, and unit tests.
+pub fn is_navigable_river_reach(
+    discharge_m3_s: f64,
+    from_elev_m: f32,
+    to_elev_m: f32,
+    to_is_ocean: bool,
+    center_distance_km: f64,
+    from_mean_annual_temp_c: f32,
+) -> bool {
+    if !discharge_m3_s.is_finite()
+        || discharge_m3_s < MAJOR_RIVER_DISCHARGE_M3_S
+        || !center_distance_km.is_finite()
+        || center_distance_km <= 0.0
+        || !from_mean_annual_temp_c.is_finite()
+        || from_mean_annual_temp_c <= LAKE_UNFROZEN_MIN_MAT_C
+    {
+        return false;
+    }
+    let zu = f64::from(from_elev_m).max(0.0);
+    let zv = if to_is_ocean {
+        0.0
+    } else {
+        f64::from(to_elev_m).max(0.0)
+    };
+    let slope_m_per_km = (zu - zv).abs() / center_distance_km;
+    slope_m_per_km <= NAVIGABLE_RIVER_MAX_SLOPE_M_PER_KM
 }
 
 /// Single-source-of-truth predicate for whether a connected traversable landmass
@@ -145,10 +270,14 @@ pub struct Settlement {
     pub size_index: f32,
     /// Catchment habitability-area integral `W_i` (`km^2 * score`).
     pub catchment_weight: f32,
-    /// Number of incident compressed route segments touching this settlement.
+    /// Number of incident compressed route segments touching this settlement (land + water).
     pub connectivity: u16,
+    /// Number of incident compressed water route segments (sea + navigable river/lake).
+    pub water_connectivity: u16,
     /// Brandes gravity transit centrality strictly excluding origin/destination demand at this city.
     pub traffic_centrality: f32,
+    /// Active sea/river port classification of this settlement.
+    pub port_kind: PortKind,
     /// Whether this settlement was selected as a Round-1 continental hub.
     pub is_major_hub: bool,
     /// Whether this settlement sits on an unfrozen natural-harbor coastal cell (`sea_n == 1`).
@@ -477,6 +606,12 @@ impl SettlementRouteSnapshot {
                     reason: "major hub must be at least RegionalCenter",
                 });
             }
+            if s.water_connectivity > s.connectivity {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason: "water_connectivity cannot exceed total connectivity",
+                });
+            }
             if expected_cell_settlement[c].is_some() {
                 return Err(SettlementRouteValidationError::InvalidSettlement {
                     index: idx,
@@ -493,7 +628,8 @@ impl SettlementRouteSnapshot {
             }
         }
 
-        let mut seen_edges = std::collections::HashSet::new();
+        let mut seen_land_edges = std::collections::HashSet::new();
+        let mut seen_water_edges = std::collections::HashSet::new();
         for (idx, seg) in self.routes.iter().enumerate() {
             if seg.id.raw() as usize != idx {
                 return Err(SettlementRouteValidationError::InvalidRouteSegment {
@@ -547,8 +683,13 @@ impl SettlementRouteSnapshot {
                     reason: "end_settlement does not match last route cell",
                 });
             }
+            let seen_for_mode = if seg.tier.is_land() {
+                &mut seen_land_edges
+            } else {
+                &mut seen_water_edges
+            };
             for &edge in &seg.edges {
-                if !seen_edges.insert(edge) {
+                if !seen_for_mode.insert(edge) {
                     return Err(SettlementRouteValidationError::DuplicateRouteEdge { edge });
                 }
             }
@@ -611,8 +752,87 @@ impl SettlementRouteSnapshot {
             });
         }
         let edges = surface.edges();
+        let cells = surface.cells();
         let edge_cost = habitat.land_edge_cost();
+        let land_ocean = atlas.fields().land_ocean();
+        let exposed = atlas.fields().exposed_elevation_m();
+        let climate_fields = atlas.climate().fields();
+        let sst = climate_fields.monthly_sea_surface_temperature_c().values();
+        let air_temp = climate_fields.monthly_air_temperature_c().values();
+
+        // Lazily build navigable river-edge set only if any `RouteTier::River` segment exists.
+        let has_river_routes = self.routes.iter().any(|r| r.tier == RouteTier::River);
+        let navigable_river_edges: std::collections::HashSet<EdgeId> = if has_river_routes {
+            let mut set = std::collections::HashSet::new();
+            for reach in atlas.rivers() {
+                let u = reach.from_cell as usize;
+                let v = reach.to_cell as usize;
+                if u >= cells.len() || v >= cells.len() {
+                    continue;
+                }
+                let to_is_ocean = land_ocean.get(v) == Some(LandOceanKind::Ocean);
+                if to_is_ocean && !ocean_cell_is_ice_free(&sst[v]) {
+                    continue;
+                }
+                for &eid in &cells[u].boundary_edges {
+                    let e = &edges[eid.raw() as usize];
+                    let other = if e.cells[0].raw() as usize == u {
+                        e.cells[1].raw() as usize
+                    } else {
+                        e.cells[0].raw() as usize
+                    };
+                    if other == v {
+                        let dist_km = e.center_distance.get() / 1_000.0;
+                        let mat = climatological_monthly_mean(&air_temp[u]);
+                        if is_navigable_river_reach(
+                            reach.mean_discharge_m3_s,
+                            exposed[u],
+                            exposed[v],
+                            to_is_ocean,
+                            dist_km,
+                            mat,
+                        ) {
+                            set.insert(eid);
+                        }
+                        break;
+                    }
+                }
+            }
+            set
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let is_unfrozen_lake_edge = |u: usize, v: usize| -> bool {
+            let lu = atlas.cell_lake_id(u);
+            let lv = atlas.cell_lake_id(v);
+            let touches_same_lake = match (lu, lv) {
+                (Some(a), Some(b)) => a == b,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if !touches_same_lake {
+                return false;
+            }
+            climatological_monthly_mean(&air_temp[u]) > LAKE_UNFROZEN_MIN_MAT_C
+                && climatological_monthly_mean(&air_temp[v]) > LAKE_UNFROZEN_MIN_MAT_C
+        };
+
         for (idx, seg) in self.routes.iter().enumerate() {
+            // Strictly ban overland pass-through cells on maritime sea lanes (M3a spec §2.2).
+            if seg.tier.is_sea() && seg.cells.len() > 2 {
+                for &mid_cell in &seg.cells[1..(seg.cells.len() - 1)] {
+                    let mc = mid_cell.raw() as usize;
+                    if land_ocean.get(mc) != Some(LandOceanKind::Ocean)
+                        || !ocean_cell_is_ice_free(&sst[mc])
+                    {
+                        return Err(SettlementRouteValidationError::InvalidRouteSegment {
+                            index: idx,
+                            reason: "sea route interior cell must be ice-free ocean",
+                        });
+                    }
+                }
+            }
             for (step, &edge_id) in seg.edges.iter().enumerate() {
                 let ei = edge_id.raw() as usize;
                 let Some(edge) = edges.get(ei) else {
@@ -631,11 +851,41 @@ impl SettlementRouteSnapshot {
                         reason: "route edge endpoints do not match consecutive cells",
                     });
                 }
-                if !edge_cost[ei].is_finite() {
-                    return Err(SettlementRouteValidationError::InvalidRouteSegment {
-                        index: idx,
-                        reason: "route traverses an impassable edge",
-                    });
+                match seg.tier {
+                    RouteTier::Trunk | RouteTier::Regional | RouteTier::Local => {
+                        if !edge_cost[ei].is_finite() {
+                            return Err(SettlementRouteValidationError::InvalidRouteSegment {
+                                index: idx,
+                                reason: "land route traverses an impassable edge",
+                            });
+                        }
+                    }
+                    RouteTier::SeaMajor | RouteTier::SeaMinor => {
+                        let ui = u.raw() as usize;
+                        let vi = v.raw() as usize;
+                        let u_ocean = land_ocean.get(ui) == Some(LandOceanKind::Ocean)
+                            && ocean_cell_is_ice_free(&sst[ui]);
+                        let v_ocean = land_ocean.get(vi) == Some(LandOceanKind::Ocean)
+                            && ocean_cell_is_ice_free(&sst[vi]);
+                        if !u_ocean && !v_ocean {
+                            return Err(SettlementRouteValidationError::InvalidRouteSegment {
+                                index: idx,
+                                reason: "sea route edge must touch an ice-free ocean cell",
+                            });
+                        }
+                    }
+                    RouteTier::River => {
+                        let ui = u.raw() as usize;
+                        let vi = v.raw() as usize;
+                        if !navigable_river_edges.contains(&edge_id)
+                            && !is_unfrozen_lake_edge(ui, vi)
+                        {
+                            return Err(SettlementRouteValidationError::InvalidRouteSegment {
+                                index: idx,
+                                reason: "river route edge must follow a navigable river or unfrozen lake",
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -663,8 +913,10 @@ fn compute_settlement_route_fingerprint(
         hasher.update(&canonical_f32_bits(s.size_index).to_le_bytes());
         hasher.update(&canonical_f32_bits(s.catchment_weight).to_le_bytes());
         hasher.update(&s.connectivity.to_le_bytes());
+        hasher.update(&s.water_connectivity.to_le_bytes());
         hasher.update(&canonical_f32_bits(s.traffic_centrality).to_le_bytes());
         hasher.update(&[
+            s.port_kind as u8,
             u8::from(s.is_major_hub),
             u8::from(s.is_natural_harbor),
             u8::from(s.is_pass_town),
@@ -719,7 +971,9 @@ mod tests {
             size_index: 1.5,
             catchment_weight: 50_000.0,
             connectivity: 1,
+            water_connectivity: 0,
             traffic_centrality: 10.0,
+            port_kind: PortKind::None,
             is_major_hub: hub,
             is_natural_harbor: false,
             is_pass_town: false,
@@ -787,11 +1041,65 @@ mod tests {
         };
         let mut seg_b = seg_a.clone();
         seg_b.id = RouteSegmentId::new(1);
-        let dup_err =
-            SettlementRouteSnapshot::try_new([1; 32], [2; 32], 3, vec![s0, s1], vec![seg_a, seg_b])
-                .unwrap_err();
+        let dup_err = SettlementRouteSnapshot::try_new(
+            [1; 32],
+            [2; 32],
+            3,
+            vec![s0, s1],
+            vec![seg_a.clone(), seg_b],
+        )
+        .unwrap_err();
         assert_eq!(
             dup_err,
+            SettlementRouteValidationError::DuplicateRouteEdge {
+                edge: EdgeId::from_raw(7)
+            }
+        );
+
+        // Land + River sharing the same macro 136 km valley edge must be accepted,
+        // whereas two water segments sharing the same edge must be rejected.
+        let mut s0_port = sample_settlement(0, 0, SettlementTier::RegionalCenter, true);
+        s0_port.connectivity = 2;
+        s0_port.water_connectivity = 1;
+        s0_port.port_kind = PortKind::River;
+        let mut s1_port = sample_settlement(1, 1, SettlementTier::Town, false);
+        s1_port.connectivity = 2;
+        s1_port.water_connectivity = 1;
+        s1_port.port_kind = PortKind::River;
+        let river_seg = RouteSegment {
+            id: RouteSegmentId::new(1),
+            tier: RouteTier::River,
+            cells: vec![CellId::from_raw(0), CellId::from_raw(1)],
+            edges: vec![EdgeId::from_raw(7)],
+            start_settlement: Some(SettlementId::new(0)),
+            end_settlement: Some(SettlementId::new(1)),
+            length_km: 130.0,
+            travel_cost_km: 50.0,
+            gravity_flow: 5.0,
+        };
+        let shared_snap = SettlementRouteSnapshot::try_new(
+            [1; 32],
+            [2; 32],
+            3,
+            vec![s0_port, s1_port],
+            vec![seg_a.clone(), river_seg.clone()],
+        )
+        .expect("land road and river waterway may share a macro valley edge");
+        assert_eq!(shared_snap.routes().len(), 2);
+
+        let mut dup_water = river_seg.clone();
+        dup_water.id = RouteSegmentId::new(2);
+        dup_water.tier = RouteTier::SeaMajor;
+        let water_dup_err = SettlementRouteSnapshot::try_new(
+            [1; 32],
+            [2; 32],
+            3,
+            vec![s0_port, s1_port],
+            vec![seg_a, river_seg, dup_water],
+        )
+        .unwrap_err();
+        assert_eq!(
+            water_dup_err,
             SettlementRouteValidationError::DuplicateRouteEdge {
                 edge: EdgeId::from_raw(7)
             }

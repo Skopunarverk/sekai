@@ -170,11 +170,15 @@ pub const PASS_MIN_VALLEY_DROP_M: f32 = 120.0;
 // M2: Settlement Placement, Spherical Route Engine, and Gravity Tiering
 // ---------------------------------------------------------------------------
 
-/// Identity version for the M2 `SettlementRouteStage` artifact and fingerprint.
+/// Identity version for the M2/M3a `SettlementRouteStage` artifact and fingerprint.
 ///
-/// Bump whenever M2 settlement placement, route topology, gravity flow, or
-/// tiering changes published output (`AGENTS.md` artifact versioning rule).
-pub const HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION: u32 = 1;
+/// Bump whenever settlement placement, overland/waterway route topology, multimodal
+/// gravity flow, or tiering changes published output (`AGENTS.md` artifact versioning rule).
+///
+/// Version history:
+/// - `1`: M2 overland settlements, bank-aware roads, and Brandes gravity tiering.
+/// - `2`: M3a maritime lanes, navigable rivers/lakes, port kinds, and multimodal Brandes gravity.
+pub const HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION: u32 = 2;
 
 /// Minimum cell habitability required for standard settlement candidacy
 /// (spec §4.1; Civ Atlas `regions.ts`).
@@ -271,3 +275,50 @@ pub const SIZE_TRANSIT_WEIGHT: f64 = 0.6;
 pub const METROPOLIS_TARGET_SHARE: f64 = 0.05;
 /// Per-landmass target share of settlements classified as `RegionalCenter` (~25% including hubs; spec §4.3).
 pub const REGIONAL_CENTER_TARGET_SHARE: f64 = 0.25;
+
+// ---------------------------------------------------------------------------
+// M3a: Maritime Shipping Lanes, Navigable Inland Waterways, & Multimodal Flow
+// ---------------------------------------------------------------------------
+
+/// Maximum longitudinal river-reach slope (`m/km`) eligible for pre-modern river
+/// navigation; shares the physical lowland threshold [`ALLUVIAL_MAX_MEAN_SLOPE_M_PER_KM`]
+/// (`3.0 m/km`, pruning mountain gorges above `~p80`; M3a baseline §2).
+pub const NAVIGABLE_RIVER_MAX_SLOPE_M_PER_KM: f64 = ALLUVIAL_MAX_MEAN_SLOPE_M_PER_KM as f64;
+
+/// Maritime sea-freight cost ratio relative to flat overland road travel
+/// (ORBIS Roman transport model: Scheidel 2014, *JRA* 27, 7–32; sea ≈ 1/4–1/5 road).
+pub const ORBIS_SEA_COST_RATIO: f64 = 0.25;
+
+/// Bidirectional navigable river/lake freight cost ratio relative to flat overland
+/// road travel (ORBIS Roman transport model: Scheidel 2014; average of downstream
+/// ~1/6 and upstream ~1/3).
+pub const ORBIS_RIVER_COST_RATIO: f64 = 0.38;
+
+/// Fixed multimodal port transshipment cost (`km` flat-road equivalent, ~2 macro cells)
+/// charged when cargo shifts between land roads and water vessels (Scheidel 2014; M3a spec §3.3).
+pub const PORT_TRANSFER_COST_KM: f64 = 250.0;
+
+/// Offshore distance-ring navigation multipliers for ocean rings `1, 2, 3, 4, 5+`
+/// (`Civ Atlas` `routes.ts:SEA_DEPTH`; encourages coastal hugging over deep open sea).
+pub const SEA_RING_MULTIPLIERS: [f64; 5] = [1.0, 1.0, 1.4, 2.0, 3.0];
+
+/// Same-landmass sea-vs-land competition threshold (`Civ Atlas` `SEA_VS_LAND = 2.5`):
+/// a coastal pair on the same landmass opens a sea lane only when pure static overland
+/// cost exceeds `2.5 × raw_sea_cost` (M3a baseline §3).
+pub const SEA_VS_LAND_COST_RATIO: f64 = 2.5;
+
+/// Maximum single-leg ring-weighted maritime voyage cost (`km`) before pruning
+/// extreme empty-ocean crossings (prunes ~2 trans-ocean outliers while preserving
+/// `98.3%–100%` port-landmass connectivity; M3a baseline §3).
+pub const SEA_MAX_RAW_COST_KM: f64 = 9_000.0;
+
+/// Cumulative sea-lane length share (top 45% by multimodal gravity flow) promoted
+/// to `RouteTier::SeaMajor` (M3a spec §3.3 & §7).
+pub const SEA_MAJOR_FLOW_LENGTH_SHARE: f64 = 0.45;
+
+/// Connectivity weight per incident `SeaMajor` maritime corridor in settlement `size_index`.
+pub const SIZE_SEA_MAJOR_CONNECTIVITY_WEIGHT: f64 = 0.22;
+/// Connectivity weight per incident `SeaMinor` maritime feeder lane in settlement `size_index`.
+pub const SIZE_SEA_MINOR_CONNECTIVITY_WEIGHT: f64 = 0.08;
+/// Connectivity weight per incident `River` navigable inland waterway in settlement `size_index`.
+pub const SIZE_RIVER_CONNECTIVITY_WEIGHT: f64 = 0.14;

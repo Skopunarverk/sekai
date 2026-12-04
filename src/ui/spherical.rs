@@ -76,6 +76,8 @@ pub enum SphericalCanvasAction {
     SetIsolinesVisible(bool),
     /// Shows or hides M2 human-geography macro road network lines.
     SetRoadsVisible(bool),
+    /// Shows or hides M3a human-geography maritime & navigable-river waterways.
+    SetWaterwaysVisible(bool),
     /// Shows or hides M2 human-geography tiered settlement markers.
     SetSettlementsVisible(bool),
     /// Shows or hides M1 human-geography mountain-pass markers (Civ Atlas worlds).
@@ -201,6 +203,7 @@ pub struct SphericalCanvasState {
     show_rivers: bool,
     show_isolines: bool,
     show_roads: bool,
+    show_waterways: bool,
     show_settlements: bool,
     show_passes: bool,
     show_attribution_badge: bool,
@@ -230,8 +233,9 @@ impl Default for SphericalCanvasState {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_isolines: true,
+            show_isolines: false,
             show_roads: true,
+            show_waterways: true,
             show_settlements: true,
             show_passes: true,
             show_attribution_badge: true,
@@ -377,6 +381,10 @@ impl SphericalCanvasState {
             }
             SphericalCanvasAction::SetRoadsVisible(visible) => {
                 self.show_roads = visible;
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetWaterwaysVisible(visible) => {
+                self.show_waterways = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SetSettlementsVisible(visible) => {
@@ -752,13 +760,19 @@ impl SphericalCanvasState {
             }
         }
 
-        // 3. Smoothed macro roads (screen-space polyline hit test against rendered geometry,
-        // respecting the same zoom-LOD visibility gate as the GPU road shader).
-        if self.show_roads {
+        // 3. Smoothed macro roads & M3a waterways (screen-space polyline hit test against
+        // rendered geometry, respecting the exact same toggles and zoom-LOD gate as GPU).
+        if self.show_roads || self.show_waterways {
             let px_per_rad = self.current_view_px_per_rad(canvas_size, pixels_per_point);
             let mut best: Option<(crate::world::human::RouteSegmentId, f64)> = None;
             for poly in geom.routes() {
-                if poly.points.len() < 2
+                let layer_enabled = if poly.tier.is_land() {
+                    self.show_roads
+                } else {
+                    self.show_waterways
+                };
+                if !layer_enabled
+                    || poly.points.len() < 2
                     || !crate::view::human_route_visible_at_px_per_rad(poly.tier, px_per_rad)
                 {
                     continue;
@@ -1005,8 +1019,9 @@ impl SphericalCanvasStateWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_isolines: true,
+            show_isolines: false,
             show_roads: true,
+            show_waterways: true,
             show_settlements: true,
             show_passes: true,
             show_attribution_badge: self.show_attribution_badge,
@@ -1306,8 +1321,9 @@ impl SphericalCanvasPreferencesWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_isolines: true,
+            show_isolines: false,
             show_roads: true,
+            show_waterways: true,
             show_settlements: true,
             show_passes: true,
             show_attribution_badge: true,
@@ -1804,6 +1820,9 @@ pub fn queue_spherical_canvas_callback(
     .with_rivers_visible(state.show_rivers)
     .with_isolines_visible(state.show_isolines)
     .with_roads_visible(state.show_roads && presentation.document().settlement_routes().is_some())
+    .with_waterways_visible(
+        state.show_waterways && presentation.document().settlement_routes().is_some(),
+    )
     .with_settlements_visible(
         state.show_settlements && presentation.document().settlement_routes().is_some(),
     )
@@ -2202,6 +2221,7 @@ fn show_quick_overlay_bar(
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule)
         + usize::from(has_routes && state.show_roads)
+        + usize::from(has_routes && state.show_waterways)
         + usize::from(has_routes && state.show_settlements)
         + usize::from(has_human && state.show_passes)
         + usize::from(mineral_view.as_ref().is_some_and(|m| m.show_deposits));
@@ -2253,6 +2273,16 @@ fn show_quick_overlay_bar(
                 .changed()
             {
                 actions.push(SphericalCanvasAction::SetRoadsVisible(roads));
+            }
+            let mut waterways = state.show_waterways;
+            if ui
+                .checkbox(&mut waterways, "水运航道（海运·内河）")
+                .on_hover_text(
+                    "M3a 球面海运航线与通航内河／湖泊航道（明象牙白深描边海运虚线与碧青内河航道）",
+                )
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetWaterwaysVisible(waterways));
             }
             let mut settlements = state.show_settlements;
             if ui
@@ -3353,6 +3383,9 @@ pub fn paint_spherical_canvas_legend(
         RoadTrunk,
         RoadRegional,
         RoadLocal,
+        WaterwaySeaMajor,
+        WaterwaySeaMinor,
+        WaterwayRiver,
         SettlementMetro,
         SettlementRegional,
         SettlementTown,
@@ -3365,7 +3398,10 @@ pub fn paint_spherical_canvas_legend(
             | LegendGlyph::ElevationContour
             | LegendGlyph::RoadTrunk
             | LegendGlyph::RoadRegional
-            | LegendGlyph::RoadLocal => 16.0,
+            | LegendGlyph::RoadLocal
+            | LegendGlyph::WaterwaySeaMajor
+            | LegendGlyph::WaterwaySeaMinor
+            | LegendGlyph::WaterwayRiver => 16.0,
             LegendGlyph::SettlementMetro
             | LegendGlyph::SettlementRegional
             | LegendGlyph::SettlementTown
@@ -3393,6 +3429,13 @@ pub fn paint_spherical_canvas_legend(
             (LegendGlyph::RoadTrunk, "主干道"),
             (LegendGlyph::RoadRegional, "区域道"),
             (LegendGlyph::RoadLocal, "支路(放大)"),
+        ]);
+    }
+    if has_routes && state.show_waterways {
+        symbol_rows.push(vec![
+            (LegendGlyph::WaterwaySeaMajor, "主航线"),
+            (LegendGlyph::WaterwaySeaMinor, "支航线(放大)"),
+            (LegendGlyph::WaterwayRiver, "内河航道"),
         ]);
     }
     let mut marker_row = Vec::new();
@@ -3511,14 +3554,14 @@ pub fn paint_spherical_canvas_legend(
                         painter.line_segment(
                             [a, b],
                             egui::Stroke::new(
-                                4.2_f32,
+                                3.0_f32,
                                 linear_to_color32(crate::view::ROAD_TRUNK_CASING_LINEAR),
                             ),
                         );
                         painter.line_segment(
                             [a, b],
                             egui::Stroke::new(
-                                2.1_f32,
+                                1.5_f32,
                                 linear_to_color32(crate::view::ROAD_TRUNK_CORE_LINEAR),
                             ),
                         );
@@ -3529,7 +3572,7 @@ pub fn paint_spherical_canvas_legend(
                         painter.line_segment(
                             [a, b],
                             egui::Stroke::new(
-                                2.0_f32,
+                                1.4_f32,
                                 linear_to_color32(crate::view::ROAD_REGIONAL_CORE_LINEAR),
                             ),
                         );
@@ -3540,10 +3583,62 @@ pub fn paint_spherical_canvas_legend(
                         painter.line_segment(
                             [a, b],
                             egui::Stroke::new(
-                                1.25_f32,
+                                1.0_f32,
                                 linear_to_color32(crate::view::ROAD_LOCAL_CORE_LINEAR),
                             ),
                         );
+                    }
+                    LegendGlyph::WaterwaySeaMajor => {
+                        let casing = egui::Stroke::new(
+                            2.4_f32,
+                            linear_to_color32(crate::view::WATERWAY_SEA_CASING_LINEAR),
+                        );
+                        let core = egui::Stroke::new(
+                            1.25_f32,
+                            linear_to_color32(crate::view::WATERWAY_SEA_MAJOR_LINEAR),
+                        );
+                        for [p0, p1] in [
+                            [egui::pos2(x + 1.0, cy), egui::pos2(x + 6.5, cy)],
+                            [egui::pos2(x + 9.5, cy), egui::pos2(x + gw - 1.0, cy)],
+                        ] {
+                            painter.line_segment([p0, p1], casing);
+                            painter.line_segment([p0, p1], core);
+                        }
+                    }
+                    LegendGlyph::WaterwaySeaMinor => {
+                        let casing = egui::Stroke::new(
+                            1.9_f32,
+                            linear_to_color32(crate::view::WATERWAY_SEA_CASING_LINEAR),
+                        );
+                        let stroke = egui::Stroke::new(
+                            1.0_f32,
+                            linear_to_color32(crate::view::WATERWAY_SEA_MINOR_LINEAR),
+                        );
+                        for [p0, p1] in [
+                            [egui::pos2(x + 1.0, cy), egui::pos2(x + 5.5, cy)],
+                            [egui::pos2(x + 8.5, cy), egui::pos2(x + 13.0, cy)],
+                        ] {
+                            painter.line_segment([p0, p1], casing);
+                            painter.line_segment([p0, p1], stroke);
+                        }
+                    }
+                    LegendGlyph::WaterwayRiver => {
+                        let casing = egui::Stroke::new(
+                            2.1_f32,
+                            linear_to_color32(crate::view::WATERWAY_RIVER_CASING_LINEAR),
+                        );
+                        let core = egui::Stroke::new(
+                            1.1_f32,
+                            linear_to_color32(crate::view::WATERWAY_RIVER_LINEAR),
+                        );
+                        for [p0, p1] in [
+                            [egui::pos2(x + 1.0, cy), egui::pos2(x + 5.0, cy)],
+                            [egui::pos2(x + 7.2, cy), egui::pos2(x + 11.2, cy)],
+                            [egui::pos2(x + 13.0, cy), egui::pos2(x + gw - 0.5, cy)],
+                        ] {
+                            painter.line_segment([p0, p1], casing);
+                            painter.line_segment([p0, p1], core);
+                        }
                     }
                     LegendGlyph::SettlementMetro => {
                         let center = egui::pos2(x + gw * 0.5, cy);
@@ -5553,7 +5648,7 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
                 theme::status_pill(ui, &format!("聚落 #{}", sid.raw()), DomainAccent::Warn);
             }
             Some(SelectedSurfaceEntity::Route(rid)) => {
-                theme::status_pill(ui, &format!("道路 #{}", rid.raw()), DomainAccent::Biome);
+                theme::status_pill(ui, &format!("路线 #{}", rid.raw()), DomainAccent::Biome);
             }
             None => {
                 ui.label(
@@ -6106,7 +6201,11 @@ fn build_spherical_inspector_model_with_diagnostics(
             let route = sr.route(rid).ok_or(SphericalUiError::EntityValueMissing)?;
             human_expanded_by_default = true;
             rows.push(SphericalInspectorRow {
-                label: "道路等级",
+                label: if route.tier.is_water() {
+                    "航线类型"
+                } else {
+                    "道路等级"
+                },
                 value: route_tier_label(route.tier).to_owned(),
             });
             rows.push(SphericalInspectorRow {
@@ -6121,9 +6220,11 @@ fn build_spherical_inspector_model_with_diagnostics(
                 label: "Brandes 引力客流",
                 value: format!("{:.2}", route.gravity_flow),
             });
+            let is_water = route.tier.is_water();
             let endpoint_str =
                 |opt: Option<crate::world::human::SettlementId>, cell: CellId| match opt {
                     Some(sid) => format!("聚落 #{}（Cell {}）", sid.raw(), cell.raw()),
+                    None if is_water => format!("航道交汇点（Cell {}）", cell.raw()),
                     None => format!("道路岔口（Cell {}）", cell.raw()),
                 };
             human_rows.push(SphericalInspectorRow {
@@ -6356,12 +6457,16 @@ fn route_tier_label(tier: crate::world::human::RouteTier) -> &'static str {
         crate::world::human::RouteTier::Trunk => "主干大道（Trunk）",
         crate::world::human::RouteTier::Regional => "区域干道（Regional）",
         crate::world::human::RouteTier::Local => "地方支路（Local）",
+        crate::world::human::RouteTier::SeaMajor => "主干海运航线（Sea Major）",
+        crate::world::human::RouteTier::SeaMinor => "支线海运航线（Sea Minor）",
+        crate::world::human::RouteTier::River => "通航内河／湖泊航道（River）",
     }
 }
 
 fn format_settlement_detail_rows(
     s: &crate::world::human::Settlement,
 ) -> Vec<SphericalInspectorRow> {
+    let land_conn = s.connectivity.saturating_sub(s.water_connectivity);
     let mut rows = vec![
         SphericalInspectorRow {
             label: "聚落等级",
@@ -6374,12 +6479,18 @@ fn format_settlement_detail_rows(
         SphericalInspectorRow {
             label: "路网连通度",
             value: format!(
-                "{} 条路段｜过境中心性 {:.2}",
-                s.connectivity, s.traffic_centrality
+                "陆路 {} · 水运 {}｜过境中心性 {:.2}",
+                land_conn, s.water_connectivity, s.traffic_centrality
             ),
         },
     ];
     let mut tags = Vec::new();
+    match s.port_kind {
+        crate::world::human::PortKind::SeaAndRiver => tags.push("河海联运枢纽港"),
+        crate::world::human::PortKind::Sea => tags.push("活跃海港"),
+        crate::world::human::PortKind::River => tags.push("内河／湖港"),
+        crate::world::human::PortKind::None => {}
+    }
     if s.is_major_hub {
         tags.push("陆块枢纽");
     }
@@ -6408,25 +6519,35 @@ fn format_cell_settlement_route_rows(
     }
     let touching = sr.routes_touching_cell(cell);
     if !touching.is_empty() {
-        let mut best_tier = crate::world::human::RouteTier::Local;
+        let mut land_count = 0usize;
+        let mut water_count = 0usize;
+        let mut best_tier: Option<crate::world::human::RouteTier> = None;
         let mut max_flow = 0.0_f32;
         for &rid in touching {
             if let Some(seg) = sr.route(rid) {
-                if seg.tier < best_tier {
-                    best_tier = seg.tier;
+                if seg.tier.is_land() {
+                    land_count += 1;
+                } else {
+                    water_count += 1;
+                }
+                if best_tier.is_none_or(|bt| seg.tier < bt) {
+                    best_tier = Some(seg.tier);
                 }
                 max_flow = max_flow.max(seg.gravity_flow);
             }
         }
-        rows.push(SphericalInspectorRow {
-            label: "途经道路",
-            value: format!(
-                "{} 条（最高：{}｜峰值客流 {:.1}）",
-                touching.len(),
-                route_tier_label(best_tier),
-                max_flow
-            ),
-        });
+        if let Some(bt) = best_tier {
+            rows.push(SphericalInspectorRow {
+                label: "途经交通",
+                value: format!(
+                    "陆路 {} · 水运 {}（{}｜峰值客流 {:.1}）",
+                    land_count,
+                    water_count,
+                    route_tier_label(bt),
+                    max_flow
+                ),
+            });
+        }
     }
     rows
 }

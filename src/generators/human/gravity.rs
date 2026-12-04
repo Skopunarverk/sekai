@@ -4,18 +4,21 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::world::human::constants::{
     GRAVITY_ALPHA, GRAVITY_BETA, GRAVITY_CONSERVATION_REL_TOL, GRAVITY_SOFTENING_KM,
     METROPOLIS_TARGET_SHARE, MINOR_LANDMASS_REGIONAL_MIN_SEGMENTS, MINOR_LANDMASS_REGIONAL_SHARE,
-    REGIONAL_CENTER_TARGET_SHARE, REGIONAL_FLOW_LENGTH_SHARE, SIZE_BASE_CONNECTIVITY,
-    SIZE_LOCAL_CONNECTIVITY_WEIGHT, SIZE_REGIONAL_CONNECTIVITY_WEIGHT, SIZE_TRANSIT_WEIGHT,
+    PORT_TRANSFER_COST_KM, REGIONAL_CENTER_TARGET_SHARE, REGIONAL_FLOW_LENGTH_SHARE,
+    SEA_MAJOR_FLOW_LENGTH_SHARE, SIZE_BASE_CONNECTIVITY, SIZE_LOCAL_CONNECTIVITY_WEIGHT,
+    SIZE_REGIONAL_CONNECTIVITY_WEIGHT, SIZE_RIVER_CONNECTIVITY_WEIGHT,
+    SIZE_SEA_MAJOR_CONNECTIVITY_WEIGHT, SIZE_SEA_MINOR_CONNECTIVITY_WEIGHT, SIZE_TRANSIT_WEIGHT,
     SIZE_TRUNK_CONNECTIVITY_WEIGHT, TRUNK_FLOW_LENGTH_SHARE,
 };
 use crate::world::human::{
-    is_major_landmass, RouteCitySeed, RouteNetwork, RouteSegment, RouteTier, Settlement,
-    SettlementId, SettlementTier,
+    is_major_landmass, PortKind, RawWaterKind, RouteCitySeed, RouteNetwork, RouteSegment,
+    RouteSegmentId, RouteTier, Settlement, SettlementId, SettlementTier, WaterRouteNetwork,
 };
 
 /// Errors returned during M2-C gravity flow assignment and tier classification.
@@ -33,42 +36,49 @@ pub(crate) struct ClassifiedHumanNetwork {
     pub routes: Vec<RouteSegment>,
 }
 
-/// Runs the strictly acyclic, single-pass M2-C classifier (spec §4.3):
-/// 1. Brandes (2001) reverse-dependency gravity flow on compressed anchor topology
-///    using final static `travel_cost_km`, with reachable-pair energy conservation check;
-/// 2. Fixed-hub (`is_major`) shortest-path-tree + O(|E|) queue leaf-peeling closure
-///    into `Trunk` / `Regional` / `Local`;
-/// 3. One-way city `size_index` and `Metropolis` / `RegionalCenter` / `Town` classification
-///    (never loops back to mutate roads).
+/// Runs the strictly acyclic, single-pass M2-C + M3a multimodal classifier:
+/// 1. Unified multimodal Brandes (2001) reverse-dependency gravity flow over land roads,
+///    maritime lanes, navigable rivers/lakes, and port transshipment edges (`PORT_TRANSFER_COST_KM`),
+///    with exact reachable-pair energy conservation check (`<= 1e-6`);
+/// 2. Fixed-hub (`is_major`) shortest-path-tree + `O(|E|)` queue leaf-peeling closure
+///    for land roads (`Trunk` / `Regional` / `Local`) and length-weighted flow tiering
+///    for sea lanes (`SeaMajor` / `SeaMinor`) plus `River`;
+/// 3. One-way city `size_index` and `Metropolis` / `RegionalCenter` / `Town` classification.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_by_gravity(
     cities: &[RouteCitySeed],
     city_component: &[u32],
     is_natural_harbor: &[bool],
     is_pass_town: &[bool],
-    network: &RouteNetwork,
+    land_network: &RouteNetwork,
+    water_network: &WaterRouteNetwork,
 ) -> Result<ClassifiedHumanNetwork, GravityClassificationError> {
     let city_count = cities.len();
-    let seg_count = network.segments.len();
+    let land_seg_count = land_network.segments.len();
+    let water_seg_count = water_network.segments.len();
 
-    // Build compact anchor graph over cells appearing as endpoints of compressed segments.
-    let mut cell_to_anchor: HashMap<u32, usize> = HashMap::new();
-    let mut anchor_city: Vec<Option<usize>> = Vec::new();
-    let mut anchor_adj: Vec<Vec<(usize, usize, f64)>> = Vec::new();
-    let mut seg_anchors: Vec<(usize, usize)> = Vec::with_capacity(seg_count);
-    let mut city_anchor: Vec<Option<usize>> = vec![None; city_count];
+    // -----------------------------------------------------------------------
+    // Build Land-plane anchor graph (used both for multimodal Brandes and
+    // for land-only fixed-hub Trunk closure).
+    // -----------------------------------------------------------------------
+    let mut land_cell_to_anchor: HashMap<u32, usize> = HashMap::new();
+    let mut land_anchor_city: Vec<Option<usize>> = Vec::new();
+    let mut land_anchor_adj: Vec<Vec<(usize, usize, f64)>> = Vec::new();
+    let mut land_seg_anchors: Vec<(usize, usize)> = Vec::with_capacity(land_seg_count);
+    let mut city_land_anchor: Vec<Option<usize>> = vec![None; city_count];
 
-    let get_or_add_anchor = |cell_raw: u32,
-                             city_opt: Option<SettlementId>,
-                             cell_to_anchor: &mut HashMap<u32, usize>,
-                             anchor_city: &mut Vec<Option<usize>>,
-                             anchor_adj: &mut Vec<Vec<(usize, usize, f64)>>,
-                             city_anchor: &mut [Option<usize>]|
+    let get_or_add_land_anchor = |cell_raw: u32,
+                                  city_opt: Option<SettlementId>,
+                                  map: &mut HashMap<u32, usize>,
+                                  anchor_city: &mut Vec<Option<usize>>,
+                                  anchor_adj: &mut Vec<Vec<(usize, usize, f64)>>,
+                                  city_anchor: &mut [Option<usize>]|
      -> usize {
-        if let Some(&aid) = cell_to_anchor.get(&cell_raw) {
+        if let Some(&aid) = map.get(&cell_raw) {
             return aid;
         }
         let aid = anchor_city.len();
-        cell_to_anchor.insert(cell_raw, aid);
+        map.insert(cell_raw, aid);
         let c_idx = city_opt.map(|s| s.raw() as usize);
         anchor_city.push(c_idx);
         anchor_adj.push(Vec::new());
@@ -78,146 +88,311 @@ pub(crate) fn classify_by_gravity(
         aid
     };
 
-    for (si, seg) in network.segments.iter().enumerate() {
-        let u = get_or_add_anchor(
+    for (si, seg) in land_network.segments.iter().enumerate() {
+        let u = get_or_add_land_anchor(
             seg.cells[0].raw(),
             seg.start_settlement,
-            &mut cell_to_anchor,
-            &mut anchor_city,
-            &mut anchor_adj,
-            &mut city_anchor,
+            &mut land_cell_to_anchor,
+            &mut land_anchor_city,
+            &mut land_anchor_adj,
+            &mut city_land_anchor,
         );
-        let v = get_or_add_anchor(
+        let v = get_or_add_land_anchor(
             seg.cells[seg.cells.len() - 1].raw(),
             seg.end_settlement,
-            &mut cell_to_anchor,
-            &mut anchor_city,
-            &mut anchor_adj,
-            &mut city_anchor,
+            &mut land_cell_to_anchor,
+            &mut land_anchor_city,
+            &mut land_anchor_adj,
+            &mut city_land_anchor,
         );
-        seg_anchors.push((u, v));
-        anchor_adj[u].push((v, si, seg.travel_cost_km));
-        anchor_adj[v].push((u, si, seg.travel_cost_km));
+        land_seg_anchors.push((u, v));
+        land_anchor_adj[u].push((v, si, seg.travel_cost_km));
+        land_anchor_adj[v].push((u, si, seg.travel_cost_km));
     }
-    for list in &mut anchor_adj {
+    for list in &mut land_anchor_adj {
         list.sort_unstable_by_key(|&(_, si, _)| si);
     }
 
-    let anchor_count = anchor_city.len();
+    // Ensure every settlement (including 1-city islands with 0 land roads) has a canonical
+    // demand anchor on the multimodal graph so maritime shipping reaches isolated islands.
+    let mut multi_anchor_city = land_anchor_city.clone();
+    let mut multi_adj = land_anchor_adj.clone();
+    let mut city_demand_anchor: Vec<usize> = Vec::with_capacity(city_count);
+    for (ci, seed) in cities.iter().enumerate() {
+        if let Some(aid) = city_land_anchor[ci] {
+            city_demand_anchor.push(aid);
+        } else {
+            let aid = multi_anchor_city.len();
+            multi_anchor_city.push(Some(ci));
+            multi_adj.push(Vec::new());
+            land_cell_to_anchor.insert(seed.cell.raw(), aid);
+            city_demand_anchor.push(aid);
+        }
+    }
 
     // -----------------------------------------------------------------------
-    // Step 1: Brandes (2001) reverse-dependency gravity flow accumulation
+    // Append Water-plane anchors & edges + Port Transshipment edges
+    // -----------------------------------------------------------------------
+    let mut water_cell_to_anchor: HashMap<u32, usize> = HashMap::new();
+    let mut city_water_anchor: Vec<Option<usize>> = vec![None; city_count];
+
+    let get_or_add_water_anchor = |cell_raw: u32,
+                                   city_opt: Option<SettlementId>,
+                                   map: &mut HashMap<u32, usize>,
+                                   multi_anchor_city: &mut Vec<Option<usize>>,
+                                   multi_adj: &mut Vec<Vec<(usize, usize, f64)>>,
+                                   city_water: &mut [Option<usize>]|
+     -> usize {
+        if let Some(&aid) = map.get(&cell_raw) {
+            return aid;
+        }
+        let aid = multi_anchor_city.len();
+        map.insert(cell_raw, aid);
+        // Water-plane anchors do NOT hold demand ownership (demand lives on `city_demand_anchor`),
+        // preventing double-counting city pairs while port transshipment connects the two planes.
+        multi_anchor_city.push(None);
+        multi_adj.push(Vec::new());
+        if let Some(sid) = city_opt {
+            city_water[sid.raw() as usize] = Some(aid);
+        }
+        aid
+    };
+
+    let mut edge_weights: Vec<f64> =
+        Vec::with_capacity(land_seg_count + water_seg_count + city_count);
+    for seg in &land_network.segments {
+        edge_weights.push(seg.travel_cost_km);
+    }
+    for (wi, wseg) in water_network.segments.iter().enumerate() {
+        let ei = land_seg_count + wi;
+        let u = get_or_add_water_anchor(
+            wseg.cells[0].raw(),
+            wseg.start_settlement,
+            &mut water_cell_to_anchor,
+            &mut multi_anchor_city,
+            &mut multi_adj,
+            &mut city_water_anchor,
+        );
+        let v = get_or_add_water_anchor(
+            wseg.cells[wseg.cells.len() - 1].raw(),
+            wseg.end_settlement,
+            &mut water_cell_to_anchor,
+            &mut multi_anchor_city,
+            &mut multi_adj,
+            &mut city_water_anchor,
+        );
+        multi_adj[u].push((v, ei, wseg.travel_cost_km));
+        multi_adj[v].push((u, ei, wseg.travel_cost_km));
+        edge_weights.push(wseg.travel_cost_km);
+    }
+
+    // Add one port transshipment edge `(city_demand_anchor[ci] <-> city_water_anchor[ci])`
+    // for every settlement that participates in the water network.
+    let transfer_edge_start = land_seg_count + water_seg_count;
+    let mut city_transfer_edge: Vec<Option<usize>> = vec![None; city_count];
+    for ci in 0..city_count {
+        if let Some(w_anchor) = city_water_anchor[ci] {
+            let l_anchor = city_demand_anchor[ci];
+            let ei = edge_weights.len();
+            multi_adj[l_anchor].push((w_anchor, ei, PORT_TRANSFER_COST_KM));
+            multi_adj[w_anchor].push((l_anchor, ei, PORT_TRANSFER_COST_KM));
+            edge_weights.push(PORT_TRANSFER_COST_KM);
+            city_transfer_edge[ci] = Some(ei);
+        }
+    }
+    for list in &mut multi_adj {
+        list.sort_unstable_by_key(|&(_, ei, _)| ei);
+    }
+
+    let total_anchors = multi_anchor_city.len();
+    let total_edges = edge_weights.len();
+
+    // Pack unified multimodal adjacency into a flat cache-friendly CSR layout.
+    let mut adj_offsets: Vec<u32> = Vec::with_capacity(total_anchors + 1);
+    let mut adj_to: Vec<u32> = Vec::with_capacity(total_edges * 2);
+    let mut adj_edge: Vec<u32> = Vec::with_capacity(total_edges * 2);
+    let mut adj_weight: Vec<f64> = Vec::with_capacity(total_edges * 2);
+    adj_offsets.push(0);
+    for list in &multi_adj {
+        for &(v, ei, w) in list {
+            adj_to.push(v as u32);
+            adj_edge.push(ei as u32);
+            adj_weight.push(w);
+        }
+        adj_offsets.push(adj_to.len() as u32);
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 1: Unified Multimodal Brandes (2001) reverse-dependency gravity flow
+    //         (deterministic fixed-chunk Rayon parallelism over source cities)
     // -----------------------------------------------------------------------
     let mass: Vec<f64> = cities
         .iter()
         .map(|c| c.catchment_weight.max(0.0).powf(GRAVITY_ALPHA))
         .collect();
 
-    let mut seg_flow = vec![0.0_f64; seg_count];
-    let mut city_transit = vec![0.0_f64; city_count];
-    let mut rhs_energy = 0.0_f64;
+    let transfer_count = total_edges - transfer_edge_start;
+    // Fixed deterministic chunking guarantees identical floating-point reduction order
+    // across all thread counts while scaling Brandes across CPU cores.
+    let chunk_size = if city_count >= 64 {
+        city_count.div_ceil(16)
+    } else {
+        city_count.max(1)
+    };
+    let chunk_ranges: Vec<std::ops::Range<usize>> = (0..city_count)
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(city_count))
+        .collect();
 
-    let mut dist = vec![f64::INFINITY; anchor_count];
-    let mut sigma = vec![0.0_f64; anchor_count];
-    let mut preds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); anchor_count];
-    let mut order: Vec<usize> = Vec::with_capacity(anchor_count);
-    let mut demand = vec![0.0_f64; anchor_count];
-    let mut dep = vec![0.0_f64; anchor_count];
-    let mut heap: BinaryHeap<DijkstraItem> = BinaryHeap::new();
+    let chunk_results: Vec<(Vec<f64>, Vec<f64>, f64)> = chunk_ranges
+        .into_par_iter()
+        .map(|range| {
+            let mut local_edge_flow = vec![0.0_f64; total_edges];
+            let mut local_city_transit = vec![0.0_f64; city_count];
+            let mut local_rhs_energy = 0.0_f64;
 
-    for s_city in 0..city_count {
-        let Some(s_anchor) = city_anchor[s_city] else {
-            continue;
-        };
-        if mass[s_city] <= 0.0 {
-            continue;
-        }
+            let mut dist = vec![f64::INFINITY; total_anchors];
+            let mut sigma = vec![0.0_f64; total_anchors];
+            let mut preds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); total_anchors];
+            let mut order: Vec<usize> = Vec::with_capacity(total_anchors);
+            let mut demand = vec![0.0_f64; total_anchors];
+            let mut dep = vec![0.0_f64; total_anchors];
+            let mut transfer_flow_this_src = vec![0.0_f64; transfer_count];
+            let mut touched_transfers: Vec<usize> = Vec::with_capacity(64);
+            let mut heap: BinaryHeap<DijkstraItem> = BinaryHeap::with_capacity(total_anchors);
 
-        order.clear();
-        heap.clear();
-        dist[s_anchor] = 0.0;
-        sigma[s_anchor] = 1.0;
-        heap.push(DijkstraItem {
-            cost: 0.0,
-            node: s_anchor,
-        });
-
-        while let Some(DijkstraItem { cost: d, node: u }) = heap.pop() {
-            if d > dist[u] {
-                continue;
-            }
-            order.push(u);
-            for &(v, si, w) in &anchor_adj[u] {
-                let nd = d + w;
-                let eps = 1e-11 * nd.max(1.0);
-                if nd + eps < dist[v] {
-                    dist[v] = nd;
-                    sigma[v] = sigma[u];
-                    preds[v].clear();
-                    preds[v].push((u, si));
-                    heap.push(DijkstraItem { cost: nd, node: v });
-                } else if (nd - dist[v]).abs() <= eps && dist[v].is_finite() {
-                    sigma[v] += sigma[u];
-                    preds[v].push((u, si));
+            for s_city in range {
+                let s_anchor = city_demand_anchor[s_city];
+                if mass[s_city] <= 0.0 || adj_offsets[s_anchor] == adj_offsets[s_anchor + 1] {
+                    continue;
                 }
-            }
-        }
 
-        // Accumulate unordered reachable pairs (s_city < j_city) on same connected component.
-        for &a in &order {
-            if let Some(j_city) = anchor_city[a] {
-                if j_city > s_city && city_component[j_city] == city_component[s_city] {
-                    let c_sj = dist[a];
-                    if c_sj.is_finite() && mass[j_city] > 0.0 {
-                        let f_sj = (mass[s_city] * mass[j_city])
-                            / (c_sj + GRAVITY_SOFTENING_KM).powf(GRAVITY_BETA);
-                        demand[a] = f_sj;
-                        dep[a] = f_sj;
-                        rhs_energy += f_sj * c_sj;
+                order.clear();
+                heap.clear();
+                touched_transfers.clear();
+                dist[s_anchor] = 0.0;
+                sigma[s_anchor] = 1.0;
+                heap.push(DijkstraItem {
+                    cost: 0.0,
+                    node: s_anchor,
+                });
+
+                while let Some(DijkstraItem { cost: d, node: u }) = heap.pop() {
+                    if d > dist[u] {
+                        continue;
+                    }
+                    order.push(u);
+                    let start_pos = adj_offsets[u] as usize;
+                    let end_pos = adj_offsets[u + 1] as usize;
+                    for pos in start_pos..end_pos {
+                        let v = adj_to[pos] as usize;
+                        let ei = adj_edge[pos] as usize;
+                        let nd = d + adj_weight[pos];
+                        let eps = 1e-11 * nd.max(1.0);
+                        if nd + eps < dist[v] {
+                            dist[v] = nd;
+                            sigma[v] = sigma[u];
+                            preds[v].clear();
+                            preds[v].push((u, ei));
+                            heap.push(DijkstraItem { cost: nd, node: v });
+                        } else if (nd - dist[v]).abs() <= eps && dist[v].is_finite() {
+                            sigma[v] += sigma[u];
+                            preds[v].push((u, ei));
+                        }
                     }
                 }
-            }
-        }
 
-        // Brandes reverse topological sweep.
-        for &v in order.iter().rev() {
-            let dep_v = dep[v];
-            if dep_v <= 0.0 {
-                continue;
-            }
-            if v != s_anchor {
-                if let Some(v_city) = anchor_city[v] {
-                    // Strictly exclude demand originating/terminating at v itself.
-                    let transit = (dep_v - demand[v]).max(0.0);
-                    city_transit[v_city] += transit;
+                // Accumulate ALL multimodal reachable unordered pairs (s_city < j_city).
+                for &a in &order {
+                    if let Some(j_city) = multi_anchor_city[a] {
+                        if j_city > s_city {
+                            let c_sj = dist[a];
+                            if c_sj.is_finite() && mass[j_city] > 0.0 {
+                                let f_sj = (mass[s_city] * mass[j_city])
+                                    / (c_sj + GRAVITY_SOFTENING_KM).powf(GRAVITY_BETA);
+                                demand[a] = f_sj;
+                                dep[a] = f_sj;
+                                local_rhs_energy += f_sj * c_sj;
+                            }
+                        }
+                    }
+                }
+
+                // Brandes reverse topological sweep.
+                for &v in order.iter().rev() {
+                    let dep_v = dep[v];
+                    if dep_v <= 0.0 {
+                        continue;
+                    }
+                    let sig_v = sigma[v];
+                    if sig_v > 0.0 {
+                        for &(u, ei) in &preds[v] {
+                            let share = dep_v * (sigma[u] / sig_v);
+                            local_edge_flow[ei] += share;
+                            if ei >= transfer_edge_start {
+                                let slot = ei - transfer_edge_start;
+                                if transfer_flow_this_src[slot] == 0.0 {
+                                    touched_transfers.push(slot);
+                                }
+                                transfer_flow_this_src[slot] += share;
+                            }
+                            dep[u] += share;
+                        }
+                    }
+                }
+
+                // Exact inclusion-exclusion city transit centrality across `{v_land, v_water}`.
+                for v_city in 0..city_count {
+                    if v_city == s_city {
+                        continue;
+                    }
+                    let l_a = city_demand_anchor[v_city];
+                    let land_non_self = (dep[l_a] - demand[l_a]).max(0.0);
+                    let water_dep = city_water_anchor[v_city].map_or(0.0, |wa| dep[wa]);
+                    if land_non_self == 0.0 && water_dep == 0.0 {
+                        continue;
+                    }
+                    let t_flow = city_transfer_edge[v_city]
+                        .map_or(0.0, |ei| transfer_flow_this_src[ei - transfer_edge_start]);
+                    let transit = (land_non_self + water_dep - t_flow).max(0.0);
+                    local_city_transit[v_city] += transit;
+                }
+
+                // Clean only touched anchors and touched transfer slots.
+                for &a in &order {
+                    dist[a] = f64::INFINITY;
+                    sigma[a] = 0.0;
+                    preds[a].clear();
+                    demand[a] = 0.0;
+                    dep[a] = 0.0;
+                }
+                for &slot in &touched_transfers {
+                    transfer_flow_this_src[slot] = 0.0;
                 }
             }
-            let sig_v = sigma[v];
-            if sig_v > 0.0 {
-                for &(u, si) in &preds[v] {
-                    let share = dep_v * (sigma[u] / sig_v);
-                    seg_flow[si] += share;
-                    dep[u] += share;
-                }
-            }
-        }
 
-        // Clean only touched anchors.
-        for &a in &order {
-            dist[a] = f64::INFINITY;
-            sigma[a] = 0.0;
-            preds[a].clear();
-            demand[a] = 0.0;
-            dep[a] = 0.0;
+            (local_edge_flow, local_city_transit, local_rhs_energy)
+        })
+        .collect();
+
+    let mut edge_flow = vec![0.0_f64; total_edges];
+    let mut city_transit = vec![0.0_f64; city_count];
+    let mut rhs_energy = 0.0_f64;
+    for (local_ef, local_ct, local_rhs) in chunk_results {
+        for (dst, src) in edge_flow.iter_mut().zip(local_ef) {
+            *dst += src;
         }
+        for (dst, src) in city_transit.iter_mut().zip(local_ct) {
+            *dst += src;
+        }
+        rhs_energy += local_rhs;
     }
 
-    // Verify exact Brandes gravity energy conservation identity (spec §4.3 #1).
-    let lhs_energy: f64 = network
-        .segments
+    // Verify exact multimodal Brandes gravity energy conservation identity (M3a spec §3.3).
+    let lhs_energy: f64 = edge_flow
         .iter()
-        .enumerate()
-        .map(|(si, seg)| seg_flow[si] * seg.travel_cost_km)
+        .zip(&edge_weights)
+        .map(|(&f, &w)| f * w)
         .sum();
     let residual = (lhs_energy - rhs_energy).abs();
     let tolerance = GRAVITY_CONSERVATION_REL_TOL * rhs_energy.max(1.0);
@@ -228,41 +403,62 @@ pub(crate) fn classify_by_gravity(
         });
     }
 
+    let land_seg_flow = &edge_flow[0..land_seg_count];
+    let water_seg_flow = &edge_flow[land_seg_count..(land_seg_count + water_seg_count)];
+
     // -----------------------------------------------------------------------
-    // Step 2: Fixed-hub (`is_major`) 3-tier road classification & queue leaf-peeling
+    // Step 2: Land 3-tier closure + Water (`SeaMajor` / `SeaMinor` / `River`) tiering
     // -----------------------------------------------------------------------
-    let seg_tiers = classify_route_tiers(
+    let land_seg_tiers = classify_route_tiers(
         cities,
         city_component,
-        &city_anchor,
-        &anchor_city,
-        &anchor_adj,
-        &seg_anchors,
-        network,
-        &seg_flow,
+        &city_land_anchor,
+        &land_anchor_city,
+        &land_anchor_adj,
+        &land_seg_anchors,
+        land_network,
+        land_seg_flow,
     );
+    let water_seg_tiers = classify_water_tiers(water_network, water_seg_flow);
 
     // -----------------------------------------------------------------------
     // Step 3: One-way city relative size_index and 3-tier settlement classification
     // -----------------------------------------------------------------------
     let mut conn_total = vec![0u16; city_count];
-    let mut conn_trunk = vec![0usize; city_count];
-    let mut conn_regional = vec![0usize; city_count];
-    let mut conn_local = vec![0usize; city_count];
+    let mut conn_water = vec![0u16; city_count];
+    let mut conn_weight = vec![SIZE_BASE_CONNECTIVITY; city_count];
 
-    for (si, seg) in network.segments.iter().enumerate() {
-        let tier = seg_tiers[si];
+    for (si, seg) in land_network.segments.iter().enumerate() {
+        let w = match land_seg_tiers[si] {
+            RouteTier::Trunk => SIZE_TRUNK_CONNECTIVITY_WEIGHT,
+            RouteTier::Regional => SIZE_REGIONAL_CONNECTIVITY_WEIGHT,
+            RouteTier::Local => SIZE_LOCAL_CONNECTIVITY_WEIGHT,
+            _ => 0.0,
+        };
         for sid in [seg.start_settlement, seg.end_settlement]
             .into_iter()
             .flatten()
         {
             let ci = sid.raw() as usize;
             conn_total[ci] = conn_total[ci].saturating_add(1);
-            match tier {
-                RouteTier::Trunk => conn_trunk[ci] += 1,
-                RouteTier::Regional => conn_regional[ci] += 1,
-                RouteTier::Local => conn_local[ci] += 1,
-            }
+            conn_weight[ci] += w;
+        }
+    }
+    for (wi, wseg) in water_network.segments.iter().enumerate() {
+        let w = match water_seg_tiers[wi] {
+            RouteTier::SeaMajor => SIZE_SEA_MAJOR_CONNECTIVITY_WEIGHT,
+            RouteTier::SeaMinor => SIZE_SEA_MINOR_CONNECTIVITY_WEIGHT,
+            RouteTier::River => SIZE_RIVER_CONNECTIVITY_WEIGHT,
+            _ => 0.0,
+        };
+        for sid in [wseg.start_settlement, wseg.end_settlement]
+            .into_iter()
+            .flatten()
+        {
+            let ci = sid.raw() as usize;
+            conn_total[ci] = conn_total[ci].saturating_add(1);
+            conn_water[ci] = conn_water[ci].saturating_add(1);
+            conn_weight[ci] += w;
         }
     }
 
@@ -290,17 +486,13 @@ pub(crate) fn classify_by_gravity(
     let mut size_indices = vec![0.0_f64; city_count];
     for i in 0..city_count {
         let w_term = (cities[i].catchment_weight.max(0.0) / mean_w).sqrt();
-        let conn_term = SIZE_BASE_CONNECTIVITY
-            + SIZE_TRUNK_CONNECTIVITY_WEIGHT * conn_trunk[i] as f64
-            + SIZE_REGIONAL_CONNECTIVITY_WEIGHT * conn_regional[i] as f64
-            + SIZE_LOCAL_CONNECTIVITY_WEIGHT * conn_local[i] as f64;
         let transit_mult = match t95 {
             Some(t95_val) if t95_val > 0.0 => {
                 1.0 + SIZE_TRANSIT_WEIGHT * (1.0 + city_transit[i]).ln() / (1.0 + t95_val).ln()
             }
             _ => 1.0,
         };
-        size_indices[i] = w_term * conn_term * transit_mult;
+        size_indices[i] = w_term * conn_weight[i] * transit_mult;
     }
 
     let city_tiers = classify_settlement_tiers(cities, city_component, &size_indices);
@@ -313,34 +505,101 @@ pub(crate) fn classify_by_gravity(
             size_index: size_indices[i] as f32,
             catchment_weight: cities[i].catchment_weight as f32,
             connectivity: conn_total[i],
+            water_connectivity: conn_water[i],
             traffic_centrality: city_transit[i] as f32,
+            port_kind: water_network
+                .port_kinds
+                .get(i)
+                .copied()
+                .unwrap_or(PortKind::None),
             is_major_hub: cities[i].is_major,
             is_natural_harbor: is_natural_harbor[i],
             is_pass_town: is_pass_town[i],
         })
         .collect();
 
-    let routes = network
-        .segments
-        .iter()
-        .enumerate()
-        .map(|(si, seg)| RouteSegment {
-            id: seg.id,
-            tier: seg_tiers[si],
+    let mut routes = Vec::with_capacity(land_seg_count + water_seg_count);
+    for (si, seg) in land_network.segments.iter().enumerate() {
+        routes.push(RouteSegment {
+            id: RouteSegmentId::new(si as u32),
+            tier: land_seg_tiers[si],
             cells: seg.cells.clone(),
             edges: seg.edges.clone(),
             start_settlement: seg.start_settlement,
             end_settlement: seg.end_settlement,
             length_km: seg.length_km as f32,
             travel_cost_km: seg.travel_cost_km as f32,
-            gravity_flow: seg_flow[si] as f32,
-        })
-        .collect();
+            gravity_flow: land_seg_flow[si] as f32,
+        });
+    }
+    for (wi, wseg) in water_network.segments.iter().enumerate() {
+        routes.push(RouteSegment {
+            id: RouteSegmentId::new((land_seg_count + wi) as u32),
+            tier: water_seg_tiers[wi],
+            cells: wseg.cells.clone(),
+            edges: wseg.edges.clone(),
+            start_settlement: wseg.start_settlement,
+            end_settlement: wseg.end_settlement,
+            length_km: wseg.length_km as f32,
+            travel_cost_km: wseg.travel_cost_km as f32,
+            gravity_flow: water_seg_flow[wi] as f32,
+        });
+    }
 
     Ok(ClassifiedHumanNetwork {
         settlements,
         routes,
     })
+}
+
+/// Classifies M3a water segments into `SeaMajor`, `SeaMinor`, and `River` using
+/// length-weighted multimodal gravity flow share (`SEA_MAJOR_FLOW_LENGTH_SHARE`).
+fn classify_water_tiers(
+    water_network: &WaterRouteNetwork,
+    water_seg_flow: &[f64],
+) -> Vec<RouteTier> {
+    let mut tiers: Vec<RouteTier> = water_network
+        .segments
+        .iter()
+        .map(|seg| match seg.kind {
+            RawWaterKind::Sea => RouteTier::SeaMinor,
+            RawWaterKind::River => RouteTier::River,
+        })
+        .collect();
+
+    let mut sea_indices: Vec<usize> = water_network
+        .segments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s.kind == RawWaterKind::Sea).then_some(i))
+        .collect();
+    if sea_indices.is_empty() {
+        return tiers;
+    }
+    sea_indices.sort_by(|&a, &b| {
+        water_seg_flow[b]
+            .total_cmp(&water_seg_flow[a])
+            .then_with(|| a.cmp(&b))
+    });
+    let total_sea_len: f64 = sea_indices
+        .iter()
+        .map(|&i| water_network.segments[i].length_km)
+        .sum();
+    if total_sea_len <= 0.0 {
+        return tiers;
+    }
+    let mut acc = 0.0;
+    for &i in &sea_indices {
+        if water_seg_flow[i] <= 0.0 {
+            break;
+        }
+        tiers[i] = RouteTier::SeaMajor;
+        acc += water_network.segments[i].length_km;
+        if acc >= SEA_MAJOR_FLOW_LENGTH_SHARE * total_sea_len {
+            break;
+        }
+    }
+    tiers
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -709,6 +968,13 @@ mod tests {
     use crate::world::human::{RawRouteSegment, RouteSegmentId};
     use crate::world::{CellId, EdgeId};
 
+    fn empty_water(city_count: usize) -> WaterRouteNetwork {
+        WaterRouteNetwork {
+            segments: Vec::new(),
+            port_kinds: vec![PortKind::None; city_count],
+        }
+    }
+
     #[test]
     fn two_city_island_with_zero_transit_never_produces_nan() {
         let cities = vec![
@@ -737,9 +1003,16 @@ mod tests {
             segments: vec![seg],
             parallel_dropped: 0,
         };
-        let classified =
-            classify_by_gravity(&cities, &[0, 0], &[false, false], &[false, false], &net)
-                .expect("classification must succeed with zero transit");
+        let water = empty_water(cities.len());
+        let classified = classify_by_gravity(
+            &cities,
+            &[0, 0],
+            &[false, false],
+            &[false, false],
+            &net,
+            &water,
+        )
+        .expect("classification must succeed with zero transit");
         for s in &classified.settlements {
             assert!(s.size_index.is_finite() && s.size_index > 0.0);
             assert_eq!(s.traffic_centrality, 0.0);
@@ -797,9 +1070,16 @@ mod tests {
             ],
             parallel_dropped: 0,
         };
-        let classified =
-            classify_by_gravity(&cities, &[0, 0, 1, 1], &[false; 4], &[false; 4], &net)
-                .expect("disconnected islands satisfy conservation");
+        let water = empty_water(cities.len());
+        let classified = classify_by_gravity(
+            &cities,
+            &[0, 0, 1, 1],
+            &[false; 4],
+            &[false; 4],
+            &net,
+            &water,
+        )
+        .expect("disconnected islands satisfy conservation");
         assert!(classified.routes[0].gravity_flow.is_finite());
         assert!(classified.routes[1].gravity_flow.is_finite());
     }
@@ -845,8 +1125,10 @@ mod tests {
             segments,
             parallel_dropped: 0,
         };
-        let classified = classify_by_gravity(&cities, &[0; 10], &[false; 10], &[false; 10], &net)
-            .expect("closure succeeds");
+        let water = empty_water(cities.len());
+        let classified =
+            classify_by_gravity(&cities, &[0; 10], &[false; 10], &[false; 10], &net, &water)
+                .expect("closure succeeds");
 
         // All edges on the backbone 0-1-2-3-4-5 must be Trunk.
         for route in &classified.routes[..5] {
@@ -863,5 +1145,89 @@ mod tests {
             .any(|s| s.tier == SettlementTier::Metropolis));
         assert!(classified.settlements[0].tier != SettlementTier::Town);
         assert!(classified.settlements[5].tier != SettlementTier::Town);
+    }
+
+    #[test]
+    fn multimodal_land_sea_network_conserves_energy_and_credits_port_transshipment_once() {
+        use crate::world::human::RawWaterSegment;
+
+        // Island A: Inland city 0 --(land)--> Port 1.
+        // Sea lane: Port 1 --(sea)--> Island B Port 2.
+        // Only Port 1 is an intermediate transshipment hub; City 0 and Port 2 are endpoints (0 transit).
+        let cities = vec![
+            RouteCitySeed {
+                cell: CellId::from_raw(0),
+                catchment_weight: 2000.0,
+                is_major: false,
+            },
+            RouteCitySeed {
+                cell: CellId::from_raw(1),
+                catchment_weight: 1500.0,
+                is_major: false,
+            },
+            RouteCitySeed {
+                cell: CellId::from_raw(2),
+                catchment_weight: 2500.0,
+                is_major: false,
+            },
+        ];
+        let land_net = RouteNetwork {
+            built_edges: vec![true],
+            segments: vec![RawRouteSegment {
+                id: RouteSegmentId::new(0),
+                cells: vec![CellId::from_raw(0), CellId::from_raw(1)],
+                edges: vec![EdgeId::from_raw(0)],
+                start_settlement: Some(SettlementId::new(0)),
+                end_settlement: Some(SettlementId::new(1)),
+                length_km: 150.0,
+                travel_cost_km: 160.0,
+            }],
+            parallel_dropped: 0,
+        };
+        let water_net = WaterRouteNetwork {
+            segments: vec![RawWaterSegment {
+                kind: RawWaterKind::Sea,
+                cells: vec![
+                    CellId::from_raw(1),
+                    CellId::from_raw(10),
+                    CellId::from_raw(2),
+                ],
+                edges: vec![EdgeId::from_raw(10), EdgeId::from_raw(11)],
+                start_settlement: Some(SettlementId::new(1)),
+                end_settlement: Some(SettlementId::new(2)),
+                length_km: 600.0,
+                travel_cost_km: 150.0,
+            }],
+            port_kinds: vec![PortKind::None, PortKind::Sea, PortKind::Sea],
+        };
+        let classified = classify_by_gravity(
+            &cities,
+            &[0, 0, 1],
+            &[false, true, true],
+            &[false; 3],
+            &land_net,
+            &water_net,
+        )
+        .expect("multimodal gravity must strictly satisfy energy conservation");
+
+        // Exact expected gravity flow between City 0 and Port 2 across Port 1:
+        // C_02 = 160 (land) + 250 (load at 1) + 150 (sea) + 250 (unload at 2) = 810 km eq.
+        let m0 = 2000.0_f64.powf(GRAVITY_ALPHA);
+        let m2 = 2500.0_f64.powf(GRAVITY_ALPHA);
+        let expected_f02 = (m0 * m2) / (810.0 + GRAVITY_SOFTENING_KM).powf(GRAVITY_BETA);
+
+        assert_eq!(classified.settlements[0].traffic_centrality, 0.0);
+        assert_eq!(classified.settlements[2].traffic_centrality, 0.0);
+        // Port 1 must be credited EXACTLY `expected_f02` (never double-counted across land+water planes!).
+        let port1_transit = f64::from(classified.settlements[1].traffic_centrality);
+        assert!(
+            (port1_transit - expected_f02).abs() <= 1e-4 * expected_f02,
+            "port 1 transit {port1_transit} must equal exact cross-sea flow {expected_f02}"
+        );
+        assert_eq!(classified.settlements[1].port_kind, PortKind::Sea);
+        assert_eq!(classified.settlements[1].water_connectivity, 1);
+        assert_eq!(classified.settlements[1].connectivity, 2);
+        assert_eq!(classified.routes[1].tier, RouteTier::SeaMajor);
+        assert!(classified.routes[1].gravity_flow > 0.0);
     }
 }

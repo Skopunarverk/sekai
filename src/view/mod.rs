@@ -43,6 +43,7 @@ pub use human_overlay::{
     HumanGlobeRoadSegment, HumanMapMarker, HumanMapRoadSegment, HumanMarkerShape, HumanRoadLodTier,
     PreparedHumanGlobeGeometry, PreparedHumanGpuPrimitives, PreparedHumanRoutePolyline,
     PreparedPassAnchor, PreparedSettlementAnchor, ROAD_LOCAL_FADE_START_PX_PER_RAD,
+    WATERWAY_SEA_MINOR_FADE_START_PX_PER_RAD,
 };
 pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,
@@ -70,7 +71,8 @@ pub(crate) use palette::{
     ROAD_TRUNK_CORE_LINEAR, SETTLEMENT_METRO_FILL_LINEAR, SETTLEMENT_METRO_OUTLINE_LINEAR,
     SETTLEMENT_REGIONAL_FILL_LINEAR, SETTLEMENT_REGIONAL_OUTLINE_LINEAR,
     SETTLEMENT_TOWN_FILL_LINEAR, SETTLEMENT_TOWN_OUTLINE_LINEAR, SITE_FOOTPRINT_SRGB,
-    SITE_REQUESTED_FOOTPRINT_SRGB,
+    SITE_REQUESTED_FOOTPRINT_SRGB, WATERWAY_RIVER_CASING_LINEAR, WATERWAY_RIVER_LINEAR,
+    WATERWAY_SEA_CASING_LINEAR, WATERWAY_SEA_MAJOR_LINEAR, WATERWAY_SEA_MINOR_LINEAR,
 };
 pub(crate) use palette::{UiThemePalette, BRAND_MARK_DARK, UI_THEME_DARK, UI_THEME_LIGHT};
 pub(crate) use palette::{

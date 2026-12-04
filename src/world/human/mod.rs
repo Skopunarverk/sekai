@@ -19,7 +19,8 @@ pub use habitat::{
     HabitatSnapshot, HabitatValidationError, MountainPass,
 };
 pub use routes::{
-    is_major_landmass, RawRouteSegment, RouteCitySeed, RouteNetwork, RouteNetworkInput,
-    RouteSegment, RouteSegmentId, RouteTier, Settlement, SettlementId, SettlementRouteSnapshot,
-    SettlementRouteValidationError, SettlementTier,
+    is_major_landmass, is_navigable_river_reach, PortKind, RawRouteSegment, RawWaterKind,
+    RawWaterSegment, RouteCitySeed, RouteNetwork, RouteNetworkInput, RouteSegment, RouteSegmentId,
+    RouteTier, Settlement, SettlementId, SettlementRouteSnapshot, SettlementRouteValidationError,
+    SettlementTier, WaterRouteNetwork,
 };

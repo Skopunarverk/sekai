@@ -4,6 +4,7 @@ mod gravity;
 mod habitat;
 mod routing;
 mod settlements;
+mod water_routing;
 
 use std::sync::Arc;
 
@@ -203,21 +204,31 @@ impl SettlementRouteGenerator {
             }
         }
 
-        // M2-B: Pure decoupled spherical route-network engine.
+        // M2-B: Pure decoupled spherical land route-network engine.
         let input = RouteNetworkInput {
             cities: &placed.seeds,
             edge_cost: habitat.land_edge_cost(),
             major_river_edge_q: &major_river_edge_q,
         };
-        let network = build_route_network(surface, &input, cancellation)?;
+        let land_network = build_route_network(surface, &input, cancellation)?;
 
-        // M2-C: Brandes gravity flow + fixed-hub 3-tier closure + one-way city tiers.
+        // M3a: Maritime sea lanes + navigable river/lake waterways.
+        let water_network = water_routing::build_water_network(
+            atlas,
+            habitat,
+            &placed.seeds,
+            &placed.city_component,
+            cancellation,
+        )?;
+
+        // M2-C + M3a: Unified multimodal Brandes gravity flow + tiering.
         let classified = gravity::classify_by_gravity(
             &placed.seeds,
             &placed.city_component,
             &placed.is_natural_harbor,
             &placed.is_pass_town,
-            &network,
+            &land_network,
+            &water_network,
         )?;
 
         let snapshot = SettlementRouteSnapshot::try_new(
@@ -448,16 +459,49 @@ mod tests {
             let mut len_trunk = 0.0_f64;
             let mut len_reg = 0.0_f64;
             let mut len_loc = 0.0_f64;
+            let mut len_sea_maj = 0.0_f64;
+            let mut len_sea_min = 0.0_f64;
+            let mut len_river = 0.0_f64;
+            let mut n_sea_maj = 0usize;
+            let mut n_sea_min = 0usize;
+            let mut n_river = 0usize;
             for r in sr.routes() {
                 match r.tier {
                     RouteTier::Trunk => len_trunk += f64::from(r.length_km),
                     RouteTier::Regional => len_reg += f64::from(r.length_km),
                     RouteTier::Local => len_loc += f64::from(r.length_km),
+                    RouteTier::SeaMajor => {
+                        n_sea_maj += 1;
+                        len_sea_maj += f64::from(r.length_km);
+                    }
+                    RouteTier::SeaMinor => {
+                        n_sea_min += 1;
+                        len_sea_min += f64::from(r.length_km);
+                    }
+                    RouteTier::River => {
+                        n_river += 1;
+                        len_river += f64::from(r.length_km);
+                    }
                 }
             }
-            let total_len = (len_trunk + len_reg + len_loc).max(1.0);
+            let sea_ports = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.port_kind.has_sea())
+                .count();
+            let river_ports = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.port_kind.has_river())
+                .count();
+            let dual_ports = sr
+                .settlements()
+                .iter()
+                .filter(|s| s.port_kind == crate::world::human::PortKind::SeaAndRiver)
+                .count();
+            let total_land = (len_trunk + len_reg + len_loc).max(1.0);
             println!(
-                "M1+M2 seed={} m1_ms={:.2} m2_ms={:.2} total_ms={:.2} cities={} (M={}, RC={}, T={}, pass_towns={}) segs={} shares=({:.1}%/{:.1}%/{:.1}%)",
+                "M1+M2+M3a seed={} m1_ms={:.2} m2_m3a_ms={:.2} total_ms={:.2} cities={} (M={}, RC={}, T={}, pass={}, ports: sea={} riv={} dual={}) land_shares=({:.1}%/{:.1}%/{:.1}%) water_segs=(SeaMaj={} {:.0}km, SeaMin={} {:.0}km, Riv={} {:.0}km)",
                 seed,
                 m1_ms,
                 m2_ms,
@@ -467,15 +511,24 @@ mod tests {
                 regionals,
                 towns,
                 pass_towns,
-                sr.routes().len(),
-                100.0 * len_trunk / total_len,
-                100.0 * len_reg / total_len,
-                100.0 * len_loc / total_len,
+                sea_ports,
+                river_ports,
+                dual_ports,
+                100.0 * len_trunk / total_land,
+                100.0 * len_reg / total_land,
+                100.0 * len_loc / total_land,
+                n_sea_maj,
+                len_sea_maj,
+                n_sea_min,
+                len_sea_min,
+                n_river,
+                len_river,
             );
 
             assert!(sr.settlements().len() >= 300);
             assert!(metros >= 5);
             assert!(len_trunk > 0.0 && len_reg > 0.0 && len_loc > 0.0);
+            assert!(n_sea_maj > 0 && n_river > 0);
 
             // Verify identity-only artifact serialization stays compact.
             let artifact = SettlementRouteArtifact::new(sr);

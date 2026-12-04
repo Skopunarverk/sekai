@@ -345,12 +345,16 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 .size(11.5),
             );
             ui.end_row();
-            label_col(ui, "聚落 / 道路 / 关隘");
+            let sr = document.settlement_routes();
+            let land_route_count = sr.routes().iter().filter(|r| r.tier.is_land()).count();
+            let water_route_count = sr.routes().len().saturating_sub(land_route_count);
+            label_col(ui, "聚落 / 陆路 / 水运 / 关隘");
             ui.label(
                 egui::RichText::new(format!(
-                    "{} / {} / {}",
-                    document.settlement_routes().settlements().len(),
-                    document.settlement_routes().routes().len(),
+                    "{} / {} / {} / {}",
+                    sr.settlements().len(),
+                    land_route_count,
+                    water_route_count,
                     document.habitat().mountain_passes().len()
                 ))
                 .monospace()

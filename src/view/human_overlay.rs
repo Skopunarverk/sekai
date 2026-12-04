@@ -14,7 +14,8 @@ use super::palette::{
     ROAD_REGIONAL_CORE_LINEAR, ROAD_TRUNK_CASING_LINEAR, ROAD_TRUNK_CORE_LINEAR,
     SETTLEMENT_METRO_FILL_LINEAR, SETTLEMENT_METRO_OUTLINE_LINEAR, SETTLEMENT_REGIONAL_FILL_LINEAR,
     SETTLEMENT_REGIONAL_OUTLINE_LINEAR, SETTLEMENT_TOWN_FILL_LINEAR,
-    SETTLEMENT_TOWN_OUTLINE_LINEAR,
+    SETTLEMENT_TOWN_OUTLINE_LINEAR, WATERWAY_RIVER_CASING_LINEAR, WATERWAY_RIVER_LINEAR,
+    WATERWAY_SEA_CASING_LINEAR, WATERWAY_SEA_MAJOR_LINEAR, WATERWAY_SEA_MINOR_LINEAR,
 };
 use super::spherical_mesh::project_unit_direction;
 use super::spherical_projection::SphericalProjection;
@@ -22,8 +23,8 @@ use crate::world::human::{
     HabitatSnapshot, RouteSegmentId, RouteTier, SettlementId, SettlementRouteSnapshot,
     SettlementTier,
 };
-use crate::world::natural::{AtlasTerrainSnapshot, SurfaceWaterKind};
-use crate::world::spatial::UnitVector3;
+use crate::world::natural::{AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKind};
+use crate::world::spatial::{central_angle, UnitVector3};
 use crate::world::{CellId, EdgeId};
 
 /// Screen-space logical radius of a mountain-pass diamond marker.
@@ -35,29 +36,39 @@ const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
 /// Screen-space logical radius of a Town soft dot.
 const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
 
-/// Base visual line widths (pixels at 1x global scale) for M2 roads (spec §5.2).
+/// Base visual line widths (pixels at 1x global scale) for M2 roads & M3a waterways.
 /// The GPU road shader smoothly widens tiers with zoom (`view_px_per_rad`).
-const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 3.6;
-const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 1.9;
-const ROAD_REGIONAL_WIDTH_PX: f32 = 1.3;
-const ROAD_LOCAL_WIDTH_PX: f32 = 0.95;
+const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 2.3;
+const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 1.15;
+const ROAD_REGIONAL_WIDTH_PX: f32 = 0.9;
+const ROAD_LOCAL_WIDTH_PX: f32 = 0.65;
+const WATERWAY_SEA_MAJOR_CASING_WIDTH_PX: f32 = 2.4;
+const WATERWAY_SEA_MAJOR_WIDTH_PX: f32 = 1.25;
+const WATERWAY_SEA_MINOR_WIDTH_PX: f32 = 0.85;
+const WATERWAY_RIVER_CASING_WIDTH_PX: f32 = 2.0;
+const WATERWAY_RIVER_WIDTH_PX: f32 = 1.1;
 
 /// Physical screen scale (pixels per radian) where `Local` feeder roads begin fading in.
 /// Shared between CPU screen-space picking and `assets/shaders/spherical_field.wgsl`.
 pub const ROAD_LOCAL_FADE_START_PX_PER_RAD: f64 = 340.0;
 
-/// Returns whether a road of `tier` is visible (and therefore pickable) at the active
-/// screen scale `px_per_rad`. Matches the WGSL road LOD thresholds so click picking and
-/// rendered display stay strictly same-source.
+/// Physical screen scale (pixels per radian) where `SeaMinor` feeder sea lanes begin fading in.
+/// Shared between CPU screen-space picking and `assets/shaders/spherical_field.wgsl`.
+pub const WATERWAY_SEA_MINOR_FADE_START_PX_PER_RAD: f64 = 280.0;
+
+/// Returns whether a route of `tier` is visible (and therefore pickable) at the active
+/// screen scale `px_per_rad`. Matches the WGSL road/waterway LOD thresholds so click
+/// picking and rendered display stay strictly same-source.
 pub fn human_route_visible_at_px_per_rad(tier: RouteTier, px_per_rad: f64) -> bool {
     match tier {
-        RouteTier::Trunk | RouteTier::Regional => true,
+        RouteTier::Trunk | RouteTier::Regional | RouteTier::SeaMajor | RouteTier::River => true,
         RouteTier::Local => px_per_rad >= ROAD_LOCAL_FADE_START_PX_PER_RAD,
+        RouteTier::SeaMinor => px_per_rad >= WATERWAY_SEA_MINOR_FADE_START_PX_PER_RAD,
     }
 }
 
-/// Road tier discriminator passed through GPU instance `kind` for shader-side LOD fade
-/// and zoom-responsive stroke widening.
+/// Route tier discriminator passed through GPU instance `kind` for shader-side LOD fade,
+/// dashed waterway SDF styling, and zoom-responsive stroke widening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HumanRoadLodTier {
@@ -69,6 +80,12 @@ pub enum HumanRoadLodTier {
     Regional = 2,
     /// `Local` muted umber feeder road (hidden at global view, fades in above `ROAD_LOCAL_FADE_START_PX_PER_RAD`).
     Local = 3,
+    /// M3a `SeaMajor` trunk maritime lane (always visible, continuous nautical dashes).
+    SeaMajor = 4,
+    /// M3a `SeaMinor` coastal/island feeder sea lane (zoom-revealed dashed maritime line).
+    SeaMinor = 5,
+    /// M3a `River` navigable inland river/lake waterway (fine turquoise-teal dashes).
+    River = 6,
 }
 
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
@@ -123,7 +140,7 @@ pub struct HumanGlobeMarker {
     pub shape: HumanMarkerShape,
 }
 
-/// One projected 2D road segment ready for GPU upload.
+/// One projected 2D road or waterway segment ready for GPU upload.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HumanMapRoadSegment {
     /// Projected 2D start point.
@@ -134,11 +151,13 @@ pub struct HumanMapRoadSegment {
     pub color: [f32; 4],
     /// Base stroke width in physical pixels at 1x global scale.
     pub width_px: f32,
-    /// Road tier discriminator driving shader-side zoom LOD and width scaling.
+    /// Route tier discriminator driving shader-side zoom LOD, width scaling, and dashes.
     pub lod_tier: HumanRoadLodTier,
+    /// Cumulative spherical arc length (radians) at the start of this sub-segment for seamless dashes.
+    pub arc_start_rad: f32,
 }
 
-/// One 3D globe road segment ready for GPU upload.
+/// One 3D globe road or waterway segment ready for GPU upload.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HumanGlobeRoadSegment {
     /// Unit direction of the start point on the sphere.
@@ -149,8 +168,10 @@ pub struct HumanGlobeRoadSegment {
     pub color: [f32; 4],
     /// Base stroke width in physical pixels at 1x global scale.
     pub width_px: f32,
-    /// Road tier discriminator driving shader-side zoom LOD and width scaling.
+    /// Route tier discriminator driving shader-side zoom LOD, width scaling, and dashes.
     pub lod_tier: HumanRoadLodTier,
+    /// Cumulative spherical arc length (radians) at the start of this sub-segment for seamless dashes.
+    pub arc_start_rad: f32,
 }
 
 /// One smoothed 3D spherical polyline for a published compressed route segment.
@@ -195,13 +216,17 @@ pub struct PreparedHumanGlobeGeometry {
     routes: Vec<PreparedHumanRoutePolyline>,
 }
 
-/// Projection-ready GPU primitives for roads, settlements, and mountain passes.
+/// Projection-ready GPU primitives for roads, waterways, settlements, and mountain passes.
 #[derive(Debug, Clone, Default)]
 pub struct PreparedHumanGpuPrimitives {
-    /// Ordered 2D road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
+    /// Ordered 2D overland road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
     pub map_roads: Vec<HumanMapRoadSegment>,
-    /// Ordered 3D road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
+    /// Ordered 3D overland road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
     pub globe_roads: Vec<HumanGlobeRoadSegment>,
+    /// Ordered 2D M3a waterborne route segments (`SeaMinor` -> `River` -> `SeaMajor`).
+    pub map_waterways: Vec<HumanMapRoadSegment>,
+    /// Ordered 3D M3a waterborne route segments (`SeaMinor` -> `River` -> `SeaMajor`).
+    pub globe_waterways: Vec<HumanGlobeRoadSegment>,
     /// Ordered 2D settlement markers (`Town` -> `RegionalCenter` -> `Metropolis`).
     pub map_settlements: Vec<HumanMapMarker>,
     /// Ordered 3D settlement markers (`Town` -> `RegionalCenter` -> `Metropolis`).
@@ -223,16 +248,28 @@ impl PreparedHumanGlobeGeometry {
         let surface = atlas.surface();
         let cells = surface.cells();
         let edges = surface.edges();
+        let land_ocean = atlas.fields().land_ocean();
 
-        // 1. Collect all unique cells touched by passes, settlements, and route segments.
-        let mut unique_cells: Vec<CellId> = Vec::new();
-        let mut cell_to_slot: HashMap<u32, usize> = HashMap::new();
+        // 1. Partition unique cells into land cells (dry anchors) vs ocean cells (wet ocean anchors).
+        let mut unique_land_cells: Vec<CellId> = Vec::new();
+        let mut land_cell_to_slot: HashMap<u32, usize> = HashMap::new();
+        let mut unique_ocean_cells: Vec<CellId> = Vec::new();
+        let mut ocean_cell_to_slot: HashMap<u32, usize> = HashMap::new();
         let mut intern = |cell: CellId| {
             let raw = cell.raw();
-            if let std::collections::hash_map::Entry::Vacant(e) = cell_to_slot.entry(raw) {
-                let slot = unique_cells.len();
+            if land_ocean.get(raw as usize) == Some(LandOceanKind::Ocean) {
+                if let std::collections::hash_map::Entry::Vacant(e) = ocean_cell_to_slot.entry(raw)
+                {
+                    let slot = unique_ocean_cells.len();
+                    e.insert(slot);
+                    unique_ocean_cells.push(cell);
+                }
+            } else if let std::collections::hash_map::Entry::Vacant(e) =
+                land_cell_to_slot.entry(raw)
+            {
+                let slot = unique_land_cells.len();
                 e.insert(slot);
-                unique_cells.push(cell);
+                unique_land_cells.push(cell);
             }
         };
         for pass in habitat.mountain_passes() {
@@ -247,10 +284,17 @@ impl PreparedHumanGlobeGeometry {
             }
         }
 
-        let resolved = resolve_dry_anchors(atlas, &unique_cells);
+        let resolved_land = resolve_dry_anchors(atlas, &unique_land_cells);
+        let resolved_ocean = resolve_wet_ocean_anchors(atlas, &unique_ocean_cells);
         let anchor_of = |cell: CellId| -> [f64; 3] {
-            let slot = cell_to_slot[&cell.raw()];
-            resolved[slot]
+            let raw = cell.raw();
+            if let Some(&slot) = land_cell_to_slot.get(&raw) {
+                resolved_land[slot]
+            } else if let Some(&slot) = ocean_cell_to_slot.get(&raw) {
+                resolved_ocean[slot]
+            } else {
+                cells[raw as usize].site.components()
+            }
         };
 
         // 2. Build pass & settlement anchors.
@@ -305,18 +349,20 @@ impl PreparedHumanGlobeGeometry {
             }
         }
 
-        // 4. Construct raw dry-anchor polylines + anchored 3-pass spherical Chaikin smoothing.
+        // 4. Construct raw anchor polylines + anchored spherical Chaikin smoothing.
         let mut raw_polylines: Vec<Vec<[f64; 3]>> =
             Vec::with_capacity(settlement_routes.routes().len());
         let mut smoothed_polylines: Vec<Vec<[f64; 3]>> =
             Vec::with_capacity(settlement_routes.routes().len());
-        let mut check_dirs: Vec<[f64; 3]> = Vec::new();
-        let mut check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut land_check_dirs: Vec<[f64; 3]> = Vec::new();
+        let mut land_check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut sea_check_dirs: Vec<[f64; 3]> = Vec::new();
+        let mut sea_check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
 
         for (seg_idx, route) in settlement_routes.routes().iter().enumerate() {
             let mut base_pts: Vec<[f64; 3]> = route.cells.iter().map(|&c| anchor_of(c)).collect();
-            // Presentation-only normal offset on interior points incident to a river edge.
-            if base_pts.len() >= 3 {
+            // Presentation-only normal offset on overland roads sharing a river edge (not on river waterways!).
+            if route.tier.is_land() && base_pts.len() >= 3 {
                 let mut offset_pts = base_pts.clone();
                 for k in 1..(base_pts.len() - 1) {
                     let prev_river = river_edges.contains(&route.edges[k - 1]);
@@ -330,27 +376,52 @@ impl PreparedHumanGlobeGeometry {
                 }
                 base_pts = offset_pts;
             }
-            let smooth = anchored_spherical_chaikin(&base_pts, CHAIKIN_ITERATIONS);
-            // Collect interior smoothed points for batch fine-bed wet-midpoint check.
-            if smooth.len() > 2 {
-                let start = check_dirs.len();
+            let smooth_iters = if route.tier == RouteTier::River {
+                2
+            } else {
+                CHAIKIN_ITERATIONS
+            };
+            let smooth = anchored_spherical_chaikin(&base_pts, smooth_iters);
+            // Collect interior smoothed points for batch fine-bed land/ocean check.
+            if route.tier.is_land() && smooth.len() > 2 {
+                let start = land_check_dirs.len();
                 for pt in &smooth[1..(smooth.len() - 1)] {
-                    check_dirs.push(*pt);
+                    land_check_dirs.push(*pt);
                 }
-                check_ranges.push((seg_idx, start..check_dirs.len()));
+                land_check_ranges.push((seg_idx, start..land_check_dirs.len()));
+            } else if route.tier.is_sea() && smooth.len() > 4 {
+                // Skip the immediate coastal harbor approach sub-segments closest to land endpoints
+                // and verify open-water interior vertices do not dip onto DryLand headlands.
+                let start = sea_check_dirs.len();
+                for pt in &smooth[2..(smooth.len() - 2)] {
+                    sea_check_dirs.push(*pt);
+                }
+                sea_check_ranges.push((seg_idx, start..sea_check_dirs.len()));
             }
             raw_polylines.push(base_pts);
             smoothed_polylines.push(smooth);
         }
 
-        // 5. Batch-check smoothed interior points; fall back to unsmoothed dry-anchor chord if any dips wet.
-        if !check_dirs.is_empty() {
-            if let Ok(samples) = atlas.sample_surface_batch(&check_dirs, &|| false) {
-                for (seg_idx, range) in check_ranges {
+        // 5. Batch-check smoothed interior points; fall back to unsmoothed chord on land/water dip.
+        if !land_check_dirs.is_empty() {
+            if let Ok(samples) = atlas.sample_surface_batch(&land_check_dirs, &|| false) {
+                for (seg_idx, range) in land_check_ranges {
                     let any_wet = samples[range]
                         .iter()
                         .any(|s| s.water != SurfaceWaterKind::DryLand);
                     if any_wet {
+                        smoothed_polylines[seg_idx] = raw_polylines[seg_idx].clone();
+                    }
+                }
+            }
+        }
+        if !sea_check_dirs.is_empty() {
+            if let Ok(samples) = atlas.sample_surface_batch(&sea_check_dirs, &|| false) {
+                for (seg_idx, range) in sea_check_ranges {
+                    let any_dry = samples[range]
+                        .iter()
+                        .any(|s| s.water == SurfaceWaterKind::DryLand);
+                    if any_dry {
                         smoothed_polylines[seg_idx] = raw_polylines[seg_idx].clone();
                     }
                 }
@@ -398,34 +469,51 @@ impl PreparedHumanGlobeGeometry {
     pub fn project_for_view(&self, projection: SphericalProjection) -> PreparedHumanGpuPrimitives {
         let mut out = PreparedHumanGpuPrimitives::default();
 
-        // 1. Roads: layered draw order (Trunk casing -> Local core -> Regional core -> Trunk core).
-        let mut emit_route_layer =
-            |tier_filter: RouteTier, lod_tier: HumanRoadLodTier, color: [f32; 4], width_px: f32| {
+        // 1. Roads & Waterways: layered draw order with cumulative arc phase for seamless dashes.
+        let emit_route_layer =
+            |tier_filter: RouteTier,
+             lod_tier: HumanRoadLodTier,
+             color: [f32; 4],
+             width_px: f32,
+             map_dst: &mut Vec<HumanMapRoadSegment>,
+             globe_dst: &mut Vec<HumanGlobeRoadSegment>| {
                 for poly in &self.routes {
                     if poly.tier != tier_filter || poly.points.len() < 2 {
                         continue;
                     }
+                    let mut arc_rad = 0.0_f64;
                     for pair in poly.points.windows(2) {
                         let a = pair[0];
                         let b = pair[1];
+                        let step_rad = central_angle(a, b);
                         let ac = a.components();
                         let bc = b.components();
-                        out.globe_roads.push(HumanGlobeRoadSegment {
+                        globe_dst.push(HumanGlobeRoadSegment {
                             start: [ac[0] as f32, ac[1] as f32, ac[2] as f32],
                             end: [bc[0] as f32, bc[1] as f32, bc[2] as f32],
                             color,
                             width_px,
                             lod_tier,
+                            arc_start_rad: arc_rad as f32,
                         });
-                        for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
-                            out.map_roads.push(HumanMapRoadSegment {
+                        let split = project_spherical_arc_split_at_seam(projection, a, b);
+                        let split_count = split.len();
+                        for (idx, [p0, p1]) in split.into_iter().enumerate() {
+                            let phase = if split_count == 2 && idx == 1 {
+                                arc_rad + 0.5 * step_rad
+                            } else {
+                                arc_rad
+                            };
+                            map_dst.push(HumanMapRoadSegment {
                                 start: p0,
                                 end: p1,
                                 color,
                                 width_px,
                                 lod_tier,
+                                arc_start_rad: phase as f32,
                             });
                         }
+                        arc_rad += step_rad;
                     }
                 }
             };
@@ -435,24 +523,74 @@ impl PreparedHumanGlobeGeometry {
             HumanRoadLodTier::TrunkCasing,
             ROAD_TRUNK_CASING_LINEAR,
             ROAD_TRUNK_CASING_WIDTH_PX,
+            &mut out.map_roads,
+            &mut out.globe_roads,
         );
         emit_route_layer(
             RouteTier::Local,
             HumanRoadLodTier::Local,
             ROAD_LOCAL_CORE_LINEAR,
             ROAD_LOCAL_WIDTH_PX,
+            &mut out.map_roads,
+            &mut out.globe_roads,
         );
         emit_route_layer(
             RouteTier::Regional,
             HumanRoadLodTier::Regional,
             ROAD_REGIONAL_CORE_LINEAR,
             ROAD_REGIONAL_WIDTH_PX,
+            &mut out.map_roads,
+            &mut out.globe_roads,
         );
         emit_route_layer(
             RouteTier::Trunk,
             HumanRoadLodTier::TrunkCore,
             ROAD_TRUNK_CORE_LINEAR,
             ROAD_TRUNK_CORE_WIDTH_PX,
+            &mut out.map_roads,
+            &mut out.globe_roads,
+        );
+
+        // M3a waterways: draw order SeaMajor casing -> SeaMinor -> River casing -> River core -> SeaMajor core.
+        emit_route_layer(
+            RouteTier::SeaMajor,
+            HumanRoadLodTier::SeaMajor,
+            WATERWAY_SEA_CASING_LINEAR,
+            WATERWAY_SEA_MAJOR_CASING_WIDTH_PX,
+            &mut out.map_waterways,
+            &mut out.globe_waterways,
+        );
+        emit_route_layer(
+            RouteTier::SeaMinor,
+            HumanRoadLodTier::SeaMinor,
+            WATERWAY_SEA_MINOR_LINEAR,
+            WATERWAY_SEA_MINOR_WIDTH_PX,
+            &mut out.map_waterways,
+            &mut out.globe_waterways,
+        );
+        emit_route_layer(
+            RouteTier::River,
+            HumanRoadLodTier::River,
+            WATERWAY_RIVER_CASING_LINEAR,
+            WATERWAY_RIVER_CASING_WIDTH_PX,
+            &mut out.map_waterways,
+            &mut out.globe_waterways,
+        );
+        emit_route_layer(
+            RouteTier::River,
+            HumanRoadLodTier::River,
+            WATERWAY_RIVER_LINEAR,
+            WATERWAY_RIVER_WIDTH_PX,
+            &mut out.map_waterways,
+            &mut out.globe_waterways,
+        );
+        emit_route_layer(
+            RouteTier::SeaMajor,
+            HumanRoadLodTier::SeaMajor,
+            WATERWAY_SEA_MAJOR_LINEAR,
+            WATERWAY_SEA_MAJOR_WIDTH_PX,
+            &mut out.map_waterways,
+            &mut out.globe_waterways,
         );
 
         // 2. Settlements: draw order Town -> RegionalCenter -> Metropolis so hubs sit on top.
@@ -646,6 +784,86 @@ pub fn resolve_dry_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> Ve
                     cell.id.raw()
                 );
                 anchors[pos] = cell.centroid.components();
+            }
+        }
+    }
+
+    anchors
+}
+
+/// Resolves deterministic ocean-water unit directions for ocean cells traversed by
+/// M3a maritime lanes, symmetrically mirroring [`resolve_dry_anchors`] so nearshore
+/// shipping lanes never visually cut across dry peninsulas.
+fn resolve_wet_ocean_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> Vec<[f64; 3]> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let surface = atlas.surface();
+    let surface_cells = surface.cells();
+    let vertices = surface.vertices();
+    let site_dirs: Vec<[f64; 3]> = cells
+        .iter()
+        .map(|&id| surface_cells[id.raw() as usize].site.components())
+        .collect();
+    let mut anchors = site_dirs.clone();
+
+    let Ok(site_samples) = atlas.sample_surface_batch(&site_dirs, &|| false) else {
+        return anchors;
+    };
+
+    let mut dry_indices = Vec::new();
+    let mut candidate_dirs = Vec::new();
+    let mut candidate_ranges = Vec::new();
+    for (pos, sample) in site_samples.iter().enumerate() {
+        if sample.water == SurfaceWaterKind::Ocean {
+            continue;
+        }
+        let cell = &surface_cells[cells[pos].raw() as usize];
+        let start = candidate_dirs.len();
+        let center = cell.centroid.components();
+        let ring = &cell.boundary_vertices;
+        for k in 0..ring.len() {
+            let va = vertices[ring[k].raw() as usize].position.components();
+            let vb = vertices[ring[(k + 1) % ring.len()].raw() as usize]
+                .position
+                .components();
+            let mab = normalize3(add3(va, vb));
+            let mca = normalize3(add3(center, va));
+            let mcb = normalize3(add3(center, vb));
+            for (p0, p1, p2) in [
+                (center, mca, mcb),
+                (mca, va, mab),
+                (mcb, mab, vb),
+                (mca, mab, mcb),
+            ] {
+                candidate_dirs.push(normalize3(add3(add3(p0, p1), p2)));
+            }
+        }
+        dry_indices.push(pos);
+        candidate_ranges.push(start..candidate_dirs.len());
+    }
+
+    if candidate_dirs.is_empty() {
+        return anchors;
+    }
+
+    if let Ok(leaf_samples) = atlas.sample_surface_batch(&candidate_dirs, &|| false) {
+        for (pos, range) in dry_indices.into_iter().zip(candidate_ranges) {
+            let site = site_dirs[pos];
+            let mut best_dot = f64::NEG_INFINITY;
+            let mut best_dir = None;
+            for idx in range {
+                if leaf_samples[idx].water == SurfaceWaterKind::Ocean {
+                    let dir = candidate_dirs[idx];
+                    let d = dir[0] * site[0] + dir[1] * site[1] + dir[2] * site[2];
+                    if d > best_dot {
+                        best_dot = d;
+                        best_dir = Some(dir);
+                    }
+                }
+            }
+            if let Some(dir) = best_dir {
+                anchors[pos] = dir;
             }
         }
     }

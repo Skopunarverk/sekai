@@ -95,6 +95,19 @@ pub const ROAD_REGIONAL_CORE_LINEAR: [f32; 4] = [0.64, 0.29, 0.12, 0.96];
 /// Linear-space stroke color for M2 `Local` feeder roads (muted dusty umber, zoom-revealed).
 pub const ROAD_LOCAL_CORE_LINEAR: [f32; 4] = [0.32, 0.24, 0.18, 0.84];
 
+/// Linear-space casing color for M3a `SeaMajor` trunk maritime lanes (deep abyssal-ink halo,
+/// cutting a crisp contrast channel across both dark deep oceans and pale-blue continental shelves).
+pub const WATERWAY_SEA_CASING_LINEAR: [f32; 4] = [0.01, 0.03, 0.06, 0.94];
+/// Linear-space stroke color for M3a `SeaMajor` trunk maritime lanes (luminous pearl-ivory,
+/// classic editorial atlas shipping-lane style with high luminance against all ocean depths).
+pub const WATERWAY_SEA_MAJOR_LINEAR: [f32; 4] = [1.00, 0.92, 0.76, 1.00];
+/// Linear-space stroke color for M3a `SeaMinor` coastal/island feeder sea lanes (soft warm pearl).
+pub const WATERWAY_SEA_MINOR_LINEAR: [f32; 4] = [0.84, 0.78, 0.66, 0.90];
+/// Linear-space casing color for M3a `River` navigable inland waterways (deep river-ink halo).
+pub const WATERWAY_RIVER_CASING_LINEAR: [f32; 4] = [0.01, 0.09, 0.13, 0.88];
+/// Linear-space stroke color for M3a `River` navigable inland river/lake waterways (luminous aqua-teal).
+pub const WATERWAY_RIVER_LINEAR: [f32; 4] = [0.24, 0.96, 0.88, 1.00];
+
 /// Linear-space fill color for M2 `Metropolis` double-ring markers (luminous ivory-gold).
 pub const SETTLEMENT_METRO_FILL_LINEAR: [f32; 4] = [0.98, 0.84, 0.36, 0.98];
 /// Linear-space outline color for M2 `Metropolis` markers (deep cartographic ink).

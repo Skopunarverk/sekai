@@ -1884,6 +1884,7 @@ impl TemplateApp {
     ) {
         let Some(atlas_doc) = presentation.document().atlas() else {
             renderer.clear_human_roads();
+            renderer.clear_human_waterways();
             renderer.clear_human_settlements();
             renderer.clear_human_markers();
             return;
@@ -1896,6 +1897,12 @@ impl TemplateApp {
             &render_state.queue,
             &primitives.map_roads,
             &primitives.globe_roads,
+        );
+        renderer.set_human_waterways(
+            &render_state.device,
+            &render_state.queue,
+            &primitives.map_waterways,
+            &primitives.globe_waterways,
         );
         renderer.set_human_settlements(
             &render_state.device,
