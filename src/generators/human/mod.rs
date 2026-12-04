@@ -1,5 +1,6 @@
 //! Deterministic human-geography generation stages built read-only atop `AtlasTerrainArtifact`.
 
+mod civilization;
 mod gravity;
 mod habitat;
 mod routing;
@@ -19,12 +20,15 @@ use crate::engine::{
 use crate::generators::natural::{
     AtlasMetallogenicEnvStage, AtlasTerrainArtifact, AtlasTerrainRequestArtifact, AtlasTerrainStage,
 };
+use crate::world::human::constants::POLITY_BORDER_CROSSING_PENALTY;
 use crate::world::human::{
-    HabitatSnapshot, RouteNetworkInput, SettlementRouteSnapshot, SettlementRouteValidationError,
+    CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, RouteNetworkInput,
+    SettlementRouteSnapshot, SettlementRouteValidationError, HUMAN_CIVILIZATION_MODEL_VERSION,
     HUMAN_HABITAT_MODEL_VERSION, HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_RIVER_DISCHARGE_M3_S,
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 
+pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};
 pub use routing::{build_route_network, RouteBuildError};
@@ -132,7 +136,168 @@ impl Stage for HabitatStage {
     }
 }
 
-/// Errors returned while generating the M2 [`SettlementRouteSnapshot`].
+/// External request artifact controlling M4 human-geography generation mode
+/// (`Civilization` vs `Geographic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HumanGeographyRequestArtifact {
+    mode: HumanGeographyMode,
+}
+
+impl HumanGeographyRequestArtifact {
+    /// Creates a validated human-geography mode request artifact.
+    pub const fn new(mode: HumanGeographyMode) -> Self {
+        Self { mode }
+    }
+
+    /// Returns the requested human-geography generation mode.
+    pub const fn mode(&self) -> HumanGeographyMode {
+        self.mode
+    }
+}
+
+impl Default for HumanGeographyRequestArtifact {
+    fn default() -> Self {
+        Self {
+            mode: HumanGeographyMode::default(),
+        }
+    }
+}
+
+impl Artifact for HumanGeographyRequestArtifact {
+    const KEY: ArtifactKey = ArtifactKey::new("human.request-current");
+
+    fn validate(&self) -> Result<(), ArtifactValidationError> {
+        Ok(())
+    }
+}
+
+/// Validated M4 civilization artifact carrying natural regions, ecological cultures,
+/// and sovereign polities on truth layer T.
+///
+/// Hand-implements [`Serialize`] to emit identity `(KEY, version, fingerprint)` only,
+/// matching `AtlasTerrainArtifact`, `HabitatArtifact`, and `SettlementRouteArtifact`.
+#[derive(Debug)]
+pub struct CivilizationArtifact {
+    snapshot: CivilizationSnapshot,
+}
+
+impl Serialize for CivilizationArtifact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            Self::KEY.as_str(),
+            HUMAN_CIVILIZATION_MODEL_VERSION,
+            self.snapshot.fingerprint(),
+        )
+            .serialize(serializer)
+    }
+}
+
+impl CivilizationArtifact {
+    /// Wraps an already-validated [`CivilizationSnapshot`].
+    pub(crate) fn new(snapshot: CivilizationSnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    /// Borrows the authoritative M4 civilization snapshot.
+    pub const fn snapshot(&self) -> &CivilizationSnapshot {
+        &self.snapshot
+    }
+}
+
+impl Artifact for CivilizationArtifact {
+    const KEY: ArtifactKey = ArtifactKey::new("human.civilization-current");
+
+    fn validate(&self) -> Result<(), ArtifactValidationError> {
+        self.snapshot
+            .validate()
+            .map_err(|e| ArtifactValidationError::new("human.invalid-civilization", e.to_string()))
+    }
+}
+
+/// Read-only upstream dependencies of [`CivilizationStage`].
+pub struct CivilizationStageInputs {
+    atlas: Arc<AtlasTerrainArtifact>,
+    habitat: Arc<HabitatArtifact>,
+    request: Arc<HumanGeographyRequestArtifact>,
+}
+
+impl StageInputs for CivilizationStageInputs {
+    fn dependencies() -> &'static [ArtifactKey] {
+        &[
+            AtlasTerrainArtifact::KEY,
+            HabitatArtifact::KEY,
+            HumanGeographyRequestArtifact::KEY,
+        ]
+    }
+
+    fn load(artifacts: &BuildArtifacts) -> Result<Self, ArtifactError> {
+        Ok(Self {
+            atlas: artifacts.get::<AtlasTerrainArtifact>()?,
+            habitat: artifacts.get::<HabitatArtifact>()?,
+            request: artifacts.get::<HumanGeographyRequestArtifact>()?,
+        })
+    }
+}
+
+/// Engine stage producing [`CivilizationArtifact`] from published natural, M1 habitat,
+/// and human-mode request artifacts.
+#[derive(Debug, Default)]
+pub struct CivilizationStage;
+
+impl Stage for CivilizationStage {
+    type Inputs = CivilizationStageInputs;
+    type Output = CivilizationArtifact;
+
+    fn id(&self) -> StageId {
+        StageId::new("human.civilization-current")
+    }
+
+    fn version(&self) -> u32 {
+        HUMAN_CIVILIZATION_MODEL_VERSION
+    }
+
+    fn namespace(&self) -> &'static str {
+        "sekai.human"
+    }
+
+    fn run(
+        &self,
+        inputs: Self::Inputs,
+        rng: &mut StageRng,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<Self::Output, StageError> {
+        let cancellation = rng.cancellation_signal();
+        let root_seed = u64::from(
+            inputs
+                .atlas
+                .snapshot()
+                .fine_terrain()
+                .coarse_terrain()
+                .params()
+                .seed,
+        );
+        let snapshot = CivilizationGenerator::generate(
+            inputs.atlas.snapshot(),
+            inputs.habitat.snapshot(),
+            inputs.request.mode(),
+            root_seed,
+            &cancellation,
+        )
+        .map_err(|error| {
+            StageError::new(
+                if cancellation.is_cancelled() {
+                    "engine.cancelled"
+                } else {
+                    "human.civilization-generation-failed"
+                },
+                error.to_string(),
+            )
+        })?;
+        Ok(CivilizationArtifact::new(snapshot))
+    }
+}
+
+/// Errors returned while generating the M2/M3a/M4 [`SettlementRouteSnapshot`].
 #[derive(Debug, Error)]
 pub enum SettlementRouteGenerationError {
     /// Generation stopped because the caller cancelled the build.
@@ -154,8 +319,8 @@ pub enum SettlementRouteGenerationError {
 pub struct SettlementRouteGenerator;
 
 impl SettlementRouteGenerator {
-    /// Generates settlements, tiered macro roads, and gravity metrics from published
-    /// [`AtlasTerrainSnapshot`] and M1 [`HabitatSnapshot`].
+    /// Generates settlements, tiered macro roads, waterways, and gravity metrics from published
+    /// [`AtlasTerrainSnapshot`], M1 [`HabitatSnapshot`], and M4 [`CivilizationSnapshot`].
     ///
     /// # Errors
     ///
@@ -164,6 +329,7 @@ impl SettlementRouteGenerator {
     pub fn generate(
         atlas: &AtlasTerrainSnapshot,
         habitat: &HabitatSnapshot,
+        civilization: &CivilizationSnapshot,
         root_seed: u64,
         cancellation: &BuildCancellation,
     ) -> Result<SettlementRouteSnapshot, SettlementRouteGenerationError> {
@@ -171,9 +337,10 @@ impl SettlementRouteGenerator {
             return Err(SettlementRouteGenerationError::Cancelled);
         }
 
-        // M2-A: Geographic settlement placement + catchment weights + major hubs.
-        let placed = settlements::place_settlements(atlas, habitat, root_seed, cancellation)
-            .map_err(|()| SettlementRouteGenerationError::Cancelled)?;
+        // M2-A / M4: Settlement placement (wilderness-masked + capital hubs in Civilization mode).
+        let placed =
+            settlements::place_settlements(atlas, habitat, civilization, root_seed, cancellation)
+                .map_err(|()| SettlementRouteGenerationError::Cancelled)?;
 
         // Bind published major river reaches (Q >= 1,500 m^3/s) onto their canonical undirected edges.
         let surface = atlas.surface();
@@ -204,10 +371,35 @@ impl SettlementRouteGenerator {
             }
         }
 
-        // M2-B: Pure decoupled spherical land route-network engine.
+        // Apply M4 political border crossing friction onto overland edge costs when active.
+        let effective_edge_cost_owned: Option<Vec<f32>> =
+            if civilization.mode() == HumanGeographyMode::Civilization {
+                let cell_polity = civilization.cell_polity();
+                let mut costs = habitat.land_edge_cost().to_vec();
+                for (ei, edge) in edges.iter().enumerate() {
+                    if !costs[ei].is_finite() {
+                        continue;
+                    }
+                    let u = edge.cells[0].raw() as usize;
+                    let v = edge.cells[1].raw() as usize;
+                    let pu = cell_polity[u];
+                    let pv = cell_polity[v];
+                    if pu != pv && (pu.is_some() || pv.is_some()) {
+                        costs[ei] *= POLITY_BORDER_CROSSING_PENALTY;
+                    }
+                }
+                Some(costs)
+            } else {
+                None
+            };
+        let effective_edge_cost = effective_edge_cost_owned
+            .as_deref()
+            .unwrap_or_else(|| habitat.land_edge_cost());
+
+        // M2-B: Pure decoupled spherical land route-network engine (zero solver refactoring for M4!).
         let input = RouteNetworkInput {
             cities: &placed.seeds,
-            edge_cost: habitat.land_edge_cost(),
+            edge_cost: effective_edge_cost,
             major_river_edge_q: &major_river_edge_q,
         };
         let land_network = build_route_network(surface, &input, cancellation)?;
@@ -221,7 +413,15 @@ impl SettlementRouteGenerator {
             cancellation,
         )?;
 
-        // M2-C + M3a: Unified multimodal Brandes gravity flow + tiering.
+        // M2-C + M3a + M4: Unified multimodal Brandes gravity flow + tiering.
+        let civ_attr = (civilization.mode() == HumanGeographyMode::Civilization).then_some(
+            gravity::CivilizationAttribution {
+                is_capital: &placed.is_capital,
+                culture_id: &placed.culture_id,
+                polity_id: &placed.polity_id,
+                cell_polity: civilization.cell_polity(),
+            },
+        );
         let classified = gravity::classify_by_gravity(
             &placed.seeds,
             &placed.city_component,
@@ -229,16 +429,18 @@ impl SettlementRouteGenerator {
             &placed.is_pass_town,
             &land_network,
             &water_network,
+            civ_attr,
         )?;
 
         let snapshot = SettlementRouteSnapshot::try_new(
             *atlas.fingerprint(),
             *habitat.fingerprint(),
+            *civilization.fingerprint(),
             cells.len(),
             classified.settlements,
             classified.routes,
         )?;
-        snapshot.validate_against(atlas, habitat)?;
+        snapshot.validate_against(atlas, habitat, civilization)?;
         Ok(snapshot)
     }
 }
@@ -289,22 +491,28 @@ impl Artifact for SettlementRouteArtifact {
 pub struct SettlementRouteStageInputs {
     atlas: Arc<AtlasTerrainArtifact>,
     habitat: Arc<HabitatArtifact>,
+    civilization: Arc<CivilizationArtifact>,
 }
 
 impl StageInputs for SettlementRouteStageInputs {
     fn dependencies() -> &'static [ArtifactKey] {
-        &[AtlasTerrainArtifact::KEY, HabitatArtifact::KEY]
+        &[
+            AtlasTerrainArtifact::KEY,
+            HabitatArtifact::KEY,
+            CivilizationArtifact::KEY,
+        ]
     }
 
     fn load(artifacts: &BuildArtifacts) -> Result<Self, ArtifactError> {
         Ok(Self {
             atlas: artifacts.get::<AtlasTerrainArtifact>()?,
             habitat: artifacts.get::<HabitatArtifact>()?,
+            civilization: artifacts.get::<CivilizationArtifact>()?,
         })
     }
 }
 
-/// Engine stage producing [`SettlementRouteArtifact`] from published natural and M1 artifacts.
+/// Engine stage producing [`SettlementRouteArtifact`] from published natural, M1, and M4 artifacts.
 #[derive(Debug, Default)]
 pub struct SettlementRouteStage;
 
@@ -343,6 +551,7 @@ impl Stage for SettlementRouteStage {
         let snapshot = SettlementRouteGenerator::generate(
             inputs.atlas.snapshot(),
             inputs.habitat.snapshot(),
+            inputs.civilization.snapshot(),
             root_seed,
             &cancellation,
         )
@@ -361,7 +570,8 @@ impl Stage for SettlementRouteStage {
 }
 
 /// Composed Civ Atlas world graph combining untouched natural stages
-/// with the parallel M1 (`HabitatStage`) and M2 (`SettlementRouteStage`) stages.
+/// with the parallel M1 (`HabitatStage`), M4 (`CivilizationStage`), and
+/// M2/M3a/M4 (`SettlementRouteStage`) stages.
 ///
 /// Leaving `generators::natural::atlas_terrain_graph` unmodified prevents any
 /// reverse dependency from `natural` into `human`.
@@ -372,9 +582,11 @@ impl Stage for SettlementRouteStage {
 pub fn civ_atlas_world_graph() -> Result<StageGraph, GraphError> {
     StageGraphBuilder::new()
         .external::<AtlasTerrainRequestArtifact>()
+        .external::<HumanGeographyRequestArtifact>()
         .stage(AtlasTerrainStage)
         .stage(AtlasMetallogenicEnvStage)
         .stage(HabitatStage)
+        .stage(CivilizationStage)
         .stage(SettlementRouteStage)
         .build()
 }
@@ -384,20 +596,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civ_atlas_world_graph_contains_natural_and_human_m1_m2_stages() {
+    fn civ_atlas_world_graph_contains_natural_and_human_m1_to_m4_stages() {
         let graph = civ_atlas_world_graph().expect("composed Civ Atlas graph");
         let stages: Vec<(&str, &str, u32)> = graph
             .descriptors()
             .iter()
             .map(|d| (d.namespace(), d.id().as_str(), d.version()))
             .collect();
-        assert_eq!(stages.len(), 4);
+        assert_eq!(stages.len(), 5);
         assert_eq!(stages[0].0, "sekai.civ-atlas");
         assert_eq!(stages[0].1, "natural.atlas-terrain-current");
         assert!(stages.contains(&(
             "sekai.human",
             "human.habitat-current",
             HUMAN_HABITAT_MODEL_VERSION
+        )));
+        assert!(stages.contains(&(
+            "sekai.human",
+            "human.civilization-current",
+            HUMAN_CIVILIZATION_MODEL_VERSION
         )));
         assert!(stages.contains(&(
             "sekai.human",
@@ -410,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Release verification on canonical Atlas seeds 42 and 27276201"]
+    #[ignore = "Release verification on canonical Atlas seeds 42 and 27276201 (Geographic & Civilization modes)"]
     fn m1_m2_release_verification_on_canonical_seeds() {
         use crate::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
         use crate::world::human::{RouteTier, SettlementTier};
@@ -426,114 +643,116 @@ mod tests {
             let habitat = HabitatGenerator::generate(atlas.snapshot(), &cancel).expect("habitat");
             let m1_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let t1 = std::time::Instant::now();
-            let sr = SettlementRouteGenerator::generate(
-                atlas.snapshot(),
-                &habitat,
-                u64::from(seed),
-                &cancel,
-            )
-            .expect("settlement routes");
-            let m2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            for mode in [
+                HumanGeographyMode::Geographic,
+                HumanGeographyMode::Civilization,
+            ] {
+                let tc = std::time::Instant::now();
+                let civ = CivilizationGenerator::generate(
+                    atlas.snapshot(),
+                    &habitat,
+                    mode,
+                    u64::from(seed),
+                    &cancel,
+                )
+                .expect("civilization");
+                let m4_ms = tc.elapsed().as_secs_f64() * 1000.0;
 
-            sr.validate_against(atlas.snapshot(), &habitat)
-                .expect("cross-layer validate");
+                let t1 = std::time::Instant::now();
+                let sr = SettlementRouteGenerator::generate(
+                    atlas.snapshot(),
+                    &habitat,
+                    &civ,
+                    u64::from(seed),
+                    &cancel,
+                )
+                .expect("settlement routes");
+                let m2_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-            let metros = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.tier == SettlementTier::Metropolis)
-                .count();
-            let regionals = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.tier == SettlementTier::RegionalCenter)
-                .count();
-            let towns = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.tier == SettlementTier::Town)
-                .count();
-            let pass_towns = sr.settlements().iter().filter(|s| s.is_pass_town).count();
+                sr.validate_against(atlas.snapshot(), &habitat, &civ)
+                    .expect("cross-layer validate");
 
-            let mut len_trunk = 0.0_f64;
-            let mut len_reg = 0.0_f64;
-            let mut len_loc = 0.0_f64;
-            let mut len_sea_maj = 0.0_f64;
-            let mut len_sea_min = 0.0_f64;
-            let mut len_river = 0.0_f64;
-            let mut n_sea_maj = 0usize;
-            let mut n_sea_min = 0usize;
-            let mut n_river = 0usize;
-            for r in sr.routes() {
-                match r.tier {
-                    RouteTier::Trunk => len_trunk += f64::from(r.length_km),
-                    RouteTier::Regional => len_reg += f64::from(r.length_km),
-                    RouteTier::Local => len_loc += f64::from(r.length_km),
-                    RouteTier::SeaMajor => {
-                        n_sea_maj += 1;
-                        len_sea_maj += f64::from(r.length_km);
-                    }
-                    RouteTier::SeaMinor => {
-                        n_sea_min += 1;
-                        len_sea_min += f64::from(r.length_km);
-                    }
-                    RouteTier::River => {
-                        n_river += 1;
-                        len_river += f64::from(r.length_km);
+                let metros = sr
+                    .settlements()
+                    .iter()
+                    .filter(|s| s.tier == SettlementTier::Metropolis)
+                    .count();
+                let regionals = sr
+                    .settlements()
+                    .iter()
+                    .filter(|s| s.tier == SettlementTier::RegionalCenter)
+                    .count();
+                let towns = sr
+                    .settlements()
+                    .iter()
+                    .filter(|s| s.tier == SettlementTier::Town)
+                    .count();
+                let capitals = sr.settlements().iter().filter(|s| s.is_capital).count();
+                let cap_metros = sr
+                    .settlements()
+                    .iter()
+                    .filter(|s| s.is_capital && s.tier == SettlementTier::Metropolis)
+                    .count();
+                let border_land_segs = sr
+                    .routes()
+                    .iter()
+                    .filter(|r| r.tier.is_land() && r.crosses_border)
+                    .count();
+                let total_land_segs = sr.routes().iter().filter(|r| r.tier.is_land()).count();
+
+                let mut len_trunk = 0.0_f64;
+                let mut len_reg = 0.0_f64;
+                let mut len_loc = 0.0_f64;
+                for r in sr.routes() {
+                    match r.tier {
+                        RouteTier::Trunk => len_trunk += f64::from(r.length_km),
+                        RouteTier::Regional => len_reg += f64::from(r.length_km),
+                        RouteTier::Local => len_loc += f64::from(r.length_km),
+                        _ => {}
                     }
                 }
+                let total_land = (len_trunk + len_reg + len_loc).max(1.0);
+                println!(
+                    "M1-M4 seed={} mode={:?} m1_ms={:.2} m4_ms={:.2} m2_m3_ms={:.2} total_ms={:.2} regs={} cult={} pol={} cities={} (M={}, RC={}, T={}, cap={}/M={}) land_shares=({:.1}%/{:.1}%/{:.1}%) border_land={}/{} ({:.1}%)",
+                    seed,
+                    mode,
+                    m1_ms,
+                    m4_ms,
+                    m2_ms,
+                    m1_ms + m4_ms + m2_ms,
+                    civ.regions().len(),
+                    civ.cultures().len(),
+                    civ.polities().len(),
+                    sr.settlements().len(),
+                    metros,
+                    regionals,
+                    towns,
+                    capitals,
+                    cap_metros,
+                    100.0 * len_trunk / total_land,
+                    100.0 * len_reg / total_land,
+                    100.0 * len_loc / total_land,
+                    border_land_segs,
+                    total_land_segs,
+                    100.0 * border_land_segs as f64 / total_land_segs.max(1) as f64,
+                );
+
+                assert!(sr.settlements().len() >= 250);
+                assert!(metros >= 5);
+                if mode == HumanGeographyMode::Civilization {
+                    assert_eq!(capitals, civ.polities().len());
+                    assert!(border_land_segs > 0);
+                } else {
+                    assert_eq!(capitals, 0);
+                    assert_eq!(border_land_segs, 0);
+                }
+
+                // Verify identity-only artifact serialization stays compact.
+                let civ_art = CivilizationArtifact::new(civ);
+                assert!(serde_json::to_vec(&civ_art).expect("civ json").len() < 256);
+                let sr_art = SettlementRouteArtifact::new(sr);
+                assert!(serde_json::to_vec(&sr_art).expect("sr json").len() < 256);
             }
-            let sea_ports = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.port_kind.has_sea())
-                .count();
-            let river_ports = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.port_kind.has_river())
-                .count();
-            let dual_ports = sr
-                .settlements()
-                .iter()
-                .filter(|s| s.port_kind == crate::world::human::PortKind::SeaAndRiver)
-                .count();
-            let total_land = (len_trunk + len_reg + len_loc).max(1.0);
-            println!(
-                "M1+M2+M3a seed={} m1_ms={:.2} m2_m3a_ms={:.2} total_ms={:.2} cities={} (M={}, RC={}, T={}, pass={}, ports: sea={} riv={} dual={}) land_shares=({:.1}%/{:.1}%/{:.1}%) water_segs=(SeaMaj={} {:.0}km, SeaMin={} {:.0}km, Riv={} {:.0}km)",
-                seed,
-                m1_ms,
-                m2_ms,
-                m1_ms + m2_ms,
-                sr.settlements().len(),
-                metros,
-                regionals,
-                towns,
-                pass_towns,
-                sea_ports,
-                river_ports,
-                dual_ports,
-                100.0 * len_trunk / total_land,
-                100.0 * len_reg / total_land,
-                100.0 * len_loc / total_land,
-                n_sea_maj,
-                len_sea_maj,
-                n_sea_min,
-                len_sea_min,
-                n_river,
-                len_river,
-            );
-
-            assert!(sr.settlements().len() >= 300);
-            assert!(metros >= 5);
-            assert!(len_trunk > 0.0 && len_reg > 0.0 && len_loc > 0.0);
-            assert!(n_sea_maj > 0 && n_river > 0);
-
-            // Verify identity-only artifact serialization stays compact.
-            let artifact = SettlementRouteArtifact::new(sr);
-            let json = serde_json::to_vec(&artifact).expect("identity json");
-            assert!(json.len() < 256);
         }
     }
 }

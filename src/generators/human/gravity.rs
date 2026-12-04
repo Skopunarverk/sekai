@@ -17,8 +17,9 @@ use crate::world::human::constants::{
     SIZE_TRUNK_CONNECTIVITY_WEIGHT, TRUNK_FLOW_LENGTH_SHARE,
 };
 use crate::world::human::{
-    is_major_landmass, PortKind, RawWaterKind, RouteCitySeed, RouteNetwork, RouteSegment,
-    RouteSegmentId, RouteTier, Settlement, SettlementId, SettlementTier, WaterRouteNetwork,
+    is_major_landmass, CultureId, PolityId, PortKind, RawWaterKind, RouteCitySeed, RouteNetwork,
+    RouteSegment, RouteSegmentId, RouteTier, Settlement, SettlementId, SettlementTier,
+    WaterRouteNetwork,
 };
 
 /// Errors returned during M2-C gravity flow assignment and tier classification.
@@ -27,6 +28,16 @@ pub enum GravityClassificationError {
     /// Brandes gravity energy conservation `sum(flow * travel) == sum(F * C)` violated tolerance.
     #[error("Brandes gravity flow conservation residual {residual:.3e} exceeded tolerance {tolerance:.3e}")]
     ConservationViolation { residual: f64, tolerance: f64 },
+}
+
+/// Optional M4 civilization attribution slices carried through `classify_by_gravity`
+/// into published `Settlement` and `RouteSegment` records without coupling the gravity solver.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CivilizationAttribution<'a> {
+    pub is_capital: &'a [bool],
+    pub culture_id: &'a [Option<CultureId>],
+    pub polity_id: &'a [Option<PolityId>],
+    pub cell_polity: &'a [Option<PolityId>],
 }
 
 /// Output of M2-C geographic classification ready for `SettlementRouteSnapshot::try_new`.
@@ -52,6 +63,7 @@ pub(crate) fn classify_by_gravity(
     is_pass_town: &[bool],
     land_network: &RouteNetwork,
     water_network: &WaterRouteNetwork,
+    civ_attr: Option<CivilizationAttribution<'_>>,
 ) -> Result<ClassifiedHumanNetwork, GravityClassificationError> {
     let city_count = cities.len();
     let land_seg_count = land_network.segments.len();
@@ -513,13 +525,40 @@ pub(crate) fn classify_by_gravity(
                 .copied()
                 .unwrap_or(PortKind::None),
             is_major_hub: cities[i].is_major,
+            is_capital: civ_attr.is_some_and(|a| a.is_capital.get(i).copied().unwrap_or(false)),
+            culture_id: civ_attr.and_then(|a| a.culture_id.get(i).copied().flatten()),
+            polity_id: civ_attr.and_then(|a| a.polity_id.get(i).copied().flatten()),
             is_natural_harbor: is_natural_harbor[i],
             is_pass_town: is_pass_town[i],
         })
         .collect();
 
+    let segment_crosses_border = |seg_cells: &[crate::world::CellId], is_sea: bool| -> bool {
+        let Some(attr) = civ_attr else {
+            return false;
+        };
+        let cp = attr.cell_polity;
+        if cp.is_empty() || seg_cells.len() < 2 {
+            return false;
+        }
+        if is_sea {
+            let p_start = cp.get(seg_cells[0].raw() as usize).copied().flatten();
+            let p_end = cp
+                .get(seg_cells[seg_cells.len() - 1].raw() as usize)
+                .copied()
+                .flatten();
+            return p_start != p_end && (p_start.is_some() || p_end.is_some());
+        }
+        seg_cells.windows(2).any(|pair| {
+            let pu = cp.get(pair[0].raw() as usize).copied().flatten();
+            let pv = cp.get(pair[1].raw() as usize).copied().flatten();
+            pu != pv && (pu.is_some() || pv.is_some())
+        })
+    };
+
     let mut routes = Vec::with_capacity(land_seg_count + water_seg_count);
     for (si, seg) in land_network.segments.iter().enumerate() {
+        let crosses_border = segment_crosses_border(&seg.cells, false);
         routes.push(RouteSegment {
             id: RouteSegmentId::new(si as u32),
             tier: land_seg_tiers[si],
@@ -530,9 +569,12 @@ pub(crate) fn classify_by_gravity(
             length_km: seg.length_km as f32,
             travel_cost_km: seg.travel_cost_km as f32,
             gravity_flow: land_seg_flow[si] as f32,
+            crosses_border,
         });
     }
     for (wi, wseg) in water_network.segments.iter().enumerate() {
+        let crosses_border =
+            segment_crosses_border(&wseg.cells, matches!(wseg.kind, RawWaterKind::Sea));
         routes.push(RouteSegment {
             id: RouteSegmentId::new((land_seg_count + wi) as u32),
             tier: water_seg_tiers[wi],
@@ -543,6 +585,7 @@ pub(crate) fn classify_by_gravity(
             length_km: wseg.length_km as f32,
             travel_cost_km: wseg.travel_cost_km as f32,
             gravity_flow: water_seg_flow[wi] as f32,
+            crosses_border,
         });
     }
 
@@ -1011,6 +1054,7 @@ mod tests {
             &[false, false],
             &net,
             &water,
+            None,
         )
         .expect("classification must succeed with zero transit");
         for s in &classified.settlements {
@@ -1078,6 +1122,7 @@ mod tests {
             &[false; 4],
             &net,
             &water,
+            None,
         )
         .expect("disconnected islands satisfy conservation");
         assert!(classified.routes[0].gravity_flow.is_finite());
@@ -1126,9 +1171,16 @@ mod tests {
             parallel_dropped: 0,
         };
         let water = empty_water(cities.len());
-        let classified =
-            classify_by_gravity(&cities, &[0; 10], &[false; 10], &[false; 10], &net, &water)
-                .expect("closure succeeds");
+        let classified = classify_by_gravity(
+            &cities,
+            &[0; 10],
+            &[false; 10],
+            &[false; 10],
+            &net,
+            &water,
+            None,
+        )
+        .expect("closure succeeds");
 
         // All edges on the backbone 0-1-2-3-4-5 must be Trunk.
         for route in &classified.routes[..5] {
@@ -1207,6 +1259,7 @@ mod tests {
             &[false; 3],
             &land_net,
             &water_net,
+            None,
         )
         .expect("multimodal gravity must strictly satisfy energy conservation");
 

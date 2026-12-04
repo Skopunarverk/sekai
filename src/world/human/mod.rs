@@ -1,12 +1,18 @@
 //! Parallel human-geography contracts built read-only atop the published natural truth layer T.
 
+mod civilization;
 pub mod constants;
 mod fields;
 mod habitat;
 mod routes;
 
+pub use civilization::{
+    classify_culture_archetype, CivilizationSnapshot, CivilizationValidationError, Culture,
+    CultureArchetype, CultureId, HumanGeographyMode, NaturalRegion, Polity, PolityId, RegionId,
+};
 pub use constants::{
-    HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX, HUMAN_HABITAT_MODEL_VERSION,
+    CIVILIZATION_PALETTE_SLOTS, HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX,
+    HUMAN_CIVILIZATION_MODEL_VERSION, HUMAN_HABITAT_MODEL_VERSION,
     HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES, MAJOR_RIVER_DISCHARGE_M3_S,
     PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M, PASS_MIN_VALLEY_DROP_M,
     RIVER_DISCHARGE_REF_M3_S,

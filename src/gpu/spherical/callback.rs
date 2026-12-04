@@ -21,6 +21,7 @@ pub struct SphericalPaintCallback {
     coastlines_visible: bool,
     rivers_visible: Option<bool>,
     isolines_visible: bool,
+    borders_visible: bool,
     roads_visible: bool,
     waterways_visible: bool,
     settlements_visible: bool,
@@ -50,6 +51,7 @@ impl SphericalPaintCallback {
             coastlines_visible: true,
             rivers_visible: None,
             isolines_visible: false,
+            borders_visible: false,
             roads_visible: false,
             waterways_visible: false,
             settlements_visible: false,
@@ -85,6 +87,12 @@ impl SphericalPaintCallback {
     /// Toggles cartographic isolines (0 °C frost isotherm and elevation contours).
     pub fn with_isolines_visible(mut self, visible: bool) -> Self {
         self.isolines_visible = visible;
+        self
+    }
+
+    /// Toggles M4 human-geography political & frontier border lines.
+    pub fn with_borders_visible(mut self, visible: bool) -> Self {
+        self.borders_visible = visible;
         self
     }
 
@@ -163,6 +171,7 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
             self.passes_visible,
         );
         renderer.set_human_visibility(
+            self.borders_visible,
             self.roads_visible,
             self.waterways_visible,
             self.settlements_visible,

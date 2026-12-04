@@ -15,9 +15,10 @@ use crate::view::{
     built_in_palette, category_color, sample_palette, CompositeOverlayLayer, PaletteId,
     ARIDITY_INDEX_DISPLAY_MAX, BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR, EADY_STORM_DISPLAY_MAX_PER_DAY,
     ELEVATION_CONTOUR_LINEAR, FROST_ISOLINE_LINEAR, MONSOON_REVERSAL_DISPLAY_MAX_M_S,
-    PRECIPITATION_DISPLAY_MAX_MM_YR, PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
-    SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C, TEMPERATURE_DISPLAY_MAX_C,
-    TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG, WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
+    POLITY_ATLAS_PALETTE, POLITY_TRIBAL_FRONTIER_TINT_LINEAR, PRECIPITATION_DISPLAY_MAX_MM_YR,
+    PRESSURE_HEIGHT_DISPLAY_RADIUS_M, SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C,
+    TEMPERATURE_DISPLAY_MAX_C, TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG,
+    WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
 };
 use crate::world::natural::{
     circulation_annual_orographic_precipitation_mm_field_id,
@@ -552,6 +553,80 @@ pub(crate) fn build_composite_overlay_rgba(
                             [c[0], c[1], c[2]],
                             opacity,
                         );
+                    }
+                }
+            }
+            CompositeOverlayLayer::Polities => {
+                // Land slot ONLY (slot 0): fine-LOD coastlines stay razor-sharp with zero ocean bleed.
+                if let Some(civ) = presentation.document().civilization() {
+                    if civ.mode().is_civilization() {
+                        let cell_polity = civ.cell_polity();
+                        let cell_culture = civ.cell_culture();
+                        let polity_alpha = (opacity * 1.42).clamp(0.24, 0.86);
+                        let tribal_alpha = (opacity * 0.46).clamp(0.10, 0.44);
+                        for i in 0..n {
+                            if let Some(pid) = cell_polity[i] {
+                                if let Some(pol) = civ.polity(pid) {
+                                    let rgb = POLITY_ATLAS_PALETTE
+                                        [usize::from(pol.color_index) % POLITY_ATLAS_PALETTE.len()];
+                                    composite_over(
+                                        &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                                        rgb,
+                                        polity_alpha,
+                                    );
+                                }
+                            } else if cell_culture[i].is_some() {
+                                // Settled stateless tribal frontier: subtle neutral tint distinct from wilderness.
+                                composite_over(
+                                    &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                                    POLITY_TRIBAL_FRONTIER_TINT_LINEAR,
+                                    tribal_alpha,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CompositeOverlayLayer::Cultures => {
+                // Land slot ONLY (slot 0): graph-colored climate-constrained ecological cultures.
+                if let Some(civ) = presentation.document().civilization() {
+                    if civ.mode().is_civilization() {
+                        let cell_culture = civ.cell_culture();
+                        let culture_alpha = (opacity * 1.42).clamp(0.24, 0.86);
+                        for i in 0..n {
+                            if let Some(cid) = cell_culture[i] {
+                                if let Some(cult) = civ.culture(cid) {
+                                    let rgb = POLITY_ATLAS_PALETTE[usize::from(cult.color_index)
+                                        % POLITY_ATLAS_PALETTE.len()];
+                                    composite_over(
+                                        &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                                        rgb,
+                                        culture_alpha,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CompositeOverlayLayer::NaturalRegions => {
+                // Land slot ONLY (slot 0): ~900 terrain- and river-bounded geographic regions.
+                if let Some(civ) = presentation.document().civilization() {
+                    if civ.mode().is_civilization() {
+                        let cell_region = civ.cell_region();
+                        let reg_alpha = (opacity * 1.18).clamp(0.18, 0.80);
+                        for i in 0..n {
+                            if let Some(rid) = cell_region[i] {
+                                // Deterministic hash scatter across atlas palette slots.
+                                let slot = ((rid.raw().wrapping_mul(2_654_435_761)) >> 28) as usize
+                                    % POLITY_ATLAS_PALETTE.len();
+                                composite_over(
+                                    &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                                    POLITY_ATLAS_PALETTE[slot],
+                                    reg_alpha,
+                                );
+                            }
+                        }
                     }
                 }
             }

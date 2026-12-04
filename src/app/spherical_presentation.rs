@@ -84,7 +84,13 @@ impl SphericalWorldFieldDocument {
             .map(super::atlas_display::AtlasFieldDocument::habitat)
     }
 
-    /// Returns the published M2 settlements and macro road-network snapshot when active.
+    /// Returns the published M4 civilization snapshot when active (Civ Atlas worlds).
+    pub fn civilization(&self) -> Option<&crate::world::human::CivilizationSnapshot> {
+        self.atlas()
+            .map(super::atlas_display::AtlasFieldDocument::civilization)
+    }
+
+    /// Returns the published M2/M3a/M4 settlements and macro road-network snapshot when active.
     pub fn settlement_routes(&self) -> Option<&crate::world::human::SettlementRouteSnapshot> {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::settlement_routes)
@@ -1832,8 +1838,13 @@ pub struct SphericalWorldBuildRequest {
 
 /// Chain selection for one world-build request.
 pub enum SphericalWorldBuildTarget {
-    /// Fully authored Atlas request, including the checked root seed.
-    CivAtlas(crate::generators::natural::AtlasTerrainRequest),
+    /// Fully authored Atlas request, including the checked root seed and M4 human mode.
+    CivAtlas {
+        /// Authored terrain, water, and climate request.
+        terrain: crate::generators::natural::AtlasTerrainRequest,
+        /// M4 human-geography driver mode (`Civilization` vs `Geographic`).
+        human_mode: crate::world::human::HumanGeographyMode,
+    },
     /// Formation-product chain on an already-built profile surface.
     Formation {
         /// The fixed quality profile driving the build.
@@ -1888,19 +1899,23 @@ pub(super) fn run_spherical_world_build_observed(
         ),
     };
     match request.target {
-        SphericalWorldBuildTarget::CivAtlas(atlas) => {
-            use crate::generators::human::civ_atlas_world_graph;
+        SphericalWorldBuildTarget::CivAtlas {
+            terrain: atlas,
+            human_mode,
+        } => {
+            use crate::generators::human::{civ_atlas_world_graph, HumanGeographyRequestArtifact};
             use crate::generators::natural::AtlasTerrainRequestArtifact;
             let mut external = ExternalArtifacts::new();
             external.insert(
                 AtlasTerrainRequestArtifact::new(atlas)
                     .map_err(|e| SphericalPresentationError::Atlas(e.to_string()))?,
             )?;
+            external.insert(HumanGeographyRequestArtifact::new(human_mode))?;
             WorldBuildPhase::Graph.enter(phase);
             let graph_timing = observation.map(|o| o.span(BuildPhase::Graph, Some(1)));
-            // Keep enough entries for multi-stage Civ Atlas graphs (AtlasTerrain + MetallogenicEnv + Habitat + M2).
+            // Keep enough entries for 5-stage Civ Atlas graphs (AtlasTerrain + MetallogenicEnv + Habitat + Civilization + M2/M3/M4).
             let mut private_cache =
-                MemoryStageCache::with_max_entries(5).expect("five cache entries are valid");
+                MemoryStageCache::with_max_entries(6).expect("six cache entries are valid");
             let outcome = BuildEngine::new(civ_atlas_world_graph()?).build_with_cancellation(
                 request.root_seed,
                 external,

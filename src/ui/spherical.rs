@@ -74,6 +74,8 @@ pub enum SphericalCanvasAction {
     SetRiversVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
+    /// Shows or hides M4 political & frontier border lines.
+    SetBordersVisible(bool),
     /// Shows or hides M2 human-geography macro road network lines.
     SetRoadsVisible(bool),
     /// Shows or hides M3a human-geography maritime & navigable-river waterways.
@@ -202,6 +204,7 @@ pub struct SphericalCanvasState {
     show_coastlines: bool,
     show_rivers: bool,
     show_isolines: bool,
+    show_borders: bool,
     show_roads: bool,
     show_waterways: bool,
     show_settlements: bool,
@@ -234,6 +237,7 @@ impl Default for SphericalCanvasState {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_borders: true,
             show_roads: true,
             show_waterways: true,
             show_settlements: true,
@@ -377,6 +381,10 @@ impl SphericalCanvasState {
                     self.show_isolines = visible;
                     self.composite_dirty = true;
                 }
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetBordersVisible(visible) => {
+                self.show_borders = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SetRoadsVisible(visible) => {
@@ -1020,6 +1028,7 @@ impl SphericalCanvasStateWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_borders: true,
             show_roads: true,
             show_waterways: true,
             show_settlements: true,
@@ -1322,6 +1331,7 @@ impl SphericalCanvasPreferencesWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_borders: true,
             show_roads: true,
             show_waterways: true,
             show_settlements: true,
@@ -1806,6 +1816,10 @@ pub fn queue_spherical_canvas_callback(
         SphericalViewMode::Map => SphericalRenderMode::Map,
         SphericalViewMode::Globe => SphericalRenderMode::Globe,
     };
+    let has_civ = presentation
+        .document()
+        .civilization()
+        .is_some_and(|c| c.mode().is_civilization());
     let callback = SphericalPaintCallback::new(
         std::sync::Arc::clone(presentation.gpu_packet_arc()),
         mode,
@@ -1819,6 +1833,7 @@ pub fn queue_spherical_canvas_callback(
     .with_coastlines_visible(state.show_coastlines)
     .with_rivers_visible(state.show_rivers)
     .with_isolines_visible(state.show_isolines)
+    .with_borders_visible(state.show_borders && has_civ)
     .with_roads_visible(state.show_roads && presentation.document().settlement_routes().is_some())
     .with_waterways_visible(
         state.show_waterways && presentation.document().settlement_routes().is_some(),
@@ -1863,12 +1878,16 @@ fn composite_layer_accent(layer: CompositeOverlayLayer) -> DomainAccent {
             DomainAccent::Ocean
         }
         CompositeOverlayLayer::TerrainSlope => DomainAccent::Terrain,
+        CompositeOverlayLayer::Polities => DomainAccent::Warn,
+        CompositeOverlayLayer::Cultures => DomainAccent::Climate,
+        CompositeOverlayLayer::NaturalRegions => DomainAccent::Biome,
     }
 }
 
 fn composite_layer_available(
     layer: CompositeOverlayLayer,
     has_climate: bool,
+    has_civ: bool,
     catalog: &crate::view::FieldCatalog<'_>,
 ) -> bool {
     use crate::world::natural::*;
@@ -1902,6 +1921,9 @@ fn composite_layer_available(
             has(&circulation_sea_surface_height_anomaly_m_field_id())
         }
         CompositeOverlayLayer::TerrainSlope => has(&surface_terrain_slope_deg_field_id()),
+        CompositeOverlayLayer::Polities
+        | CompositeOverlayLayer::Cultures
+        | CompositeOverlayLayer::NaturalRegions => has_civ,
     }
 }
 
@@ -2050,7 +2072,7 @@ fn show_quick_overlay_bar(
                     m_view.show_deposits = true;
                     m_view.show_heatmap = true;
                     if has(&elev_id) && cur_fill != Some(&elev_id) {
-                        push_quick_view(actions, elev_id, None);
+                        push_quick_view(actions, elev_id.clone(), None);
                     }
                     state.mark_overlay_dirty();
                 }
@@ -2093,6 +2115,61 @@ fn show_quick_overlay_bar(
         .clicked()
     {
         push_quick_view(actions, habitability_id, None);
+    }
+    let has_civ_mode = presentation
+        .document()
+        .civilization()
+        .is_some_and(|c| c.mode().is_civilization());
+    if has_civ_mode {
+        let polities_on = state
+            .composite_layers
+            .contains(&CompositeOverlayLayer::Polities);
+        if theme::domain_chip(ui, polities_on, "政权", DomainAccent::Warn)
+            .on_hover_text("M4 国家与政权疆界（保留地形浮雕与精细海岸线）")
+            .clicked()
+        {
+            next_view = Some(QuickView::Terrain);
+            if has(&elev_id) && cur_fill != Some(&elev_id) {
+                push_quick_view(actions, elev_id.clone(), None);
+            }
+            if state
+                .composite_layers
+                .contains(&CompositeOverlayLayer::Cultures)
+            {
+                actions.push(SphericalCanvasAction::ToggleCompositeLayer(
+                    CompositeOverlayLayer::Cultures,
+                ));
+            }
+            actions.push(SphericalCanvasAction::ToggleCompositeLayer(
+                CompositeOverlayLayer::Polities,
+            ));
+            if !polities_on && !state.show_borders {
+                actions.push(SphericalCanvasAction::SetBordersVisible(true));
+            }
+        }
+        let cultures_on = state
+            .composite_layers
+            .contains(&CompositeOverlayLayer::Cultures);
+        if theme::domain_chip(ui, cultures_on, "文化", DomainAccent::Climate)
+            .on_hover_text("M4 气候约束生态文化圈（展示 7 类原型分布与无人荒野留白）")
+            .clicked()
+        {
+            next_view = Some(QuickView::Terrain);
+            if has(&elev_id) && cur_fill != Some(&elev_id) {
+                push_quick_view(actions, elev_id.clone(), None);
+            }
+            if state
+                .composite_layers
+                .contains(&CompositeOverlayLayer::Polities)
+            {
+                actions.push(SphericalCanvasAction::ToggleCompositeLayer(
+                    CompositeOverlayLayer::Polities,
+                ));
+            }
+            actions.push(SphericalCanvasAction::ToggleCompositeLayer(
+                CompositeOverlayLayer::Cultures,
+            ));
+        }
     }
     if has(&temp_mean)
         && theme::domain_chip(
@@ -2210,16 +2287,24 @@ fn show_quick_overlay_bar(
         show_composite_overlay_picker(ui, presentation, state, actions);
     });
 
-    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule, optional roads, settlements, passes & minerals).
+    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule, borders, roads, waterways, settlements, passes & minerals).
     let has_human = presentation.document().habitat().is_some();
     let has_routes = presentation.document().settlement_routes().is_some();
+    let has_civ = presentation
+        .document()
+        .civilization()
+        .is_some_and(|c| c.mode().is_civilization());
     let has_minerals = mineral_view.is_some();
-    let total_elements =
-        4 + usize::from(has_human) + 2 * usize::from(has_routes) + usize::from(has_minerals);
+    let total_elements = 4
+        + usize::from(has_human)
+        + usize::from(has_civ)
+        + 3 * usize::from(has_routes)
+        + usize::from(has_minerals);
     let active_elements = usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule)
+        + usize::from(has_civ && state.show_borders)
         + usize::from(has_routes && state.show_roads)
         + usize::from(has_routes && state.show_waterways)
         + usize::from(has_routes && state.show_settlements)
@@ -2264,6 +2349,16 @@ fn show_quick_overlay_bar(
             .changed()
         {
             actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
+        }
+        if has_civ {
+            let mut borders = state.show_borders;
+            if ui
+                .checkbox(&mut borders, "国界线（国际·边疆）")
+                .on_hover_text("M4 政权国际实线国界与政权-部落地带虚线边疆界")
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetBordersVisible(borders));
+            }
         }
         if has_routes {
             let mut roads = state.show_roads;
@@ -2464,7 +2559,16 @@ fn show_composite_overlay_picker(
         }
     }
 
-    const GROUPS: [(&str, DomainAccent, &[CompositeOverlayLayer]); 4] = [
+    const GROUPS: [(&str, DomainAccent, &[CompositeOverlayLayer]); 5] = [
+        (
+            "人文与文明（M4）",
+            DomainAccent::Warn,
+            &[
+                CompositeOverlayLayer::Polities,
+                CompositeOverlayLayer::Cultures,
+                CompositeOverlayLayer::NaturalRegions,
+            ],
+        ),
         (
             "气温与冰雪",
             DomainAccent::Temp,
@@ -2507,11 +2611,16 @@ fn show_composite_overlay_picker(
         ),
     ];
 
+    let has_civ = presentation
+        .document()
+        .civilization()
+        .is_some_and(|c| c.mode().is_civilization());
+
     for (group_title, group_accent, layers) in GROUPS {
         let available_layers: Vec<_> = layers
             .iter()
             .copied()
-            .filter(|&layer| composite_layer_available(layer, has_climate, &catalog))
+            .filter(|&layer| composite_layer_available(layer, has_climate, has_civ, &catalog))
             .collect();
         if available_layers.is_empty() {
             continue;
@@ -3380,12 +3489,15 @@ pub fn paint_spherical_canvas_legend(
     enum LegendGlyph {
         FrostIsoline,
         ElevationContour,
+        PolityBorder,
+        FrontierBorder,
         RoadTrunk,
         RoadRegional,
         RoadLocal,
         WaterwaySeaMajor,
         WaterwaySeaMinor,
         WaterwayRiver,
+        CapitalStar,
         SettlementMetro,
         SettlementRegional,
         SettlementTown,
@@ -3396,12 +3508,15 @@ pub fn paint_spherical_canvas_legend(
         match glyph {
             LegendGlyph::FrostIsoline
             | LegendGlyph::ElevationContour
+            | LegendGlyph::PolityBorder
+            | LegendGlyph::FrontierBorder
             | LegendGlyph::RoadTrunk
             | LegendGlyph::RoadRegional
             | LegendGlyph::RoadLocal
             | LegendGlyph::WaterwaySeaMajor
             | LegendGlyph::WaterwaySeaMinor
             | LegendGlyph::WaterwayRiver => 16.0,
+            LegendGlyph::CapitalStar => 12.0,
             LegendGlyph::SettlementMetro
             | LegendGlyph::SettlementRegional
             | LegendGlyph::SettlementTown
@@ -3417,11 +3532,21 @@ pub fn paint_spherical_canvas_legend(
 
     let has_human = presentation.document().habitat().is_some();
     let has_routes = presentation.document().settlement_routes().is_some();
+    let has_civ = presentation
+        .document()
+        .civilization()
+        .is_some_and(|c| c.mode().is_civilization());
     let mut symbol_rows: Vec<Vec<(LegendGlyph, &'static str)>> = Vec::new();
     if state.show_isolines {
         symbol_rows.push(vec![
             (LegendGlyph::FrostIsoline, "0 °C 冰冻线"),
             (LegendGlyph::ElevationContour, "1500/3000 m"),
+        ]);
+    }
+    if has_civ && state.show_borders {
+        symbol_rows.push(vec![
+            (LegendGlyph::PolityBorder, "国界线"),
+            (LegendGlyph::FrontierBorder, "边疆界"),
         ]);
     }
     if has_routes && state.show_roads {
@@ -3440,6 +3565,9 @@ pub fn paint_spherical_canvas_legend(
     }
     let mut marker_row = Vec::new();
     if has_routes && state.show_settlements {
+        if has_civ {
+            marker_row.push((LegendGlyph::CapitalStar, "国都"));
+        }
         marker_row.push((LegendGlyph::SettlementMetro, "大都市"));
         marker_row.push((LegendGlyph::SettlementRegional, "中心"));
         marker_row.push((LegendGlyph::SettlementTown, "城镇"));
@@ -3548,6 +3676,36 @@ pub fn paint_spherical_canvas_legend(
                         painter
                             .line_segment([a, b], egui::Stroke::new(1.3_f32, linear_to_color32(c)));
                     }
+                    LegendGlyph::PolityBorder => {
+                        let a = egui::pos2(x + 1.0, cy);
+                        let b = egui::pos2(x + gw - 1.0, cy);
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                3.0_f32,
+                                linear_to_color32(crate::view::POLITY_BORDER_CASING_LINEAR),
+                            ),
+                        );
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                1.5_f32,
+                                linear_to_color32(crate::view::POLITY_BORDER_CORE_LINEAR),
+                            ),
+                        );
+                    }
+                    LegendGlyph::FrontierBorder => {
+                        let stroke = egui::Stroke::new(
+                            1.3_f32,
+                            linear_to_color32(crate::view::FRONTIER_BORDER_LINEAR),
+                        );
+                        for [p0, p1] in [
+                            [egui::pos2(x + 1.0, cy), egui::pos2(x + 6.5, cy)],
+                            [egui::pos2(x + 9.5, cy), egui::pos2(x + gw - 1.0, cy)],
+                        ] {
+                            painter.line_segment([p0, p1], stroke);
+                        }
+                    }
                     LegendGlyph::RoadTrunk => {
                         let a = egui::pos2(x + 1.5, cy);
                         let b = egui::pos2(x + gw - 1.5, cy);
@@ -3638,6 +3796,39 @@ pub fn paint_spherical_canvas_legend(
                         ] {
                             painter.line_segment([p0, p1], casing);
                             painter.line_segment([p0, p1], core);
+                        }
+                    }
+                    LegendGlyph::CapitalStar => {
+                        let center = egui::pos2(x + gw * 0.5, cy);
+                        let fill_c = linear_to_color32(crate::view::SETTLEMENT_CAPITAL_FILL_LINEAR);
+                        let out_c =
+                            linear_to_color32(crate::view::SETTLEMENT_CAPITAL_OUTLINE_LINEAR);
+                        painter.circle_filled(center, 5.5, out_c);
+                        painter.circle_filled(center, 4.4, fill_c);
+                        let r_outer = 3.2_f32;
+                        let r_inner = 1.35_f32;
+                        for k in 0..5 {
+                            let a_tip = -std::f32::consts::FRAC_PI_2
+                                + k as f32 * (std::f32::consts::TAU / 5.0);
+                            let a_left = a_tip - std::f32::consts::PI / 5.0;
+                            let a_right = a_tip + std::f32::consts::PI / 5.0;
+                            let tip = egui::pos2(
+                                center.x + r_outer * a_tip.cos(),
+                                center.y + r_outer * a_tip.sin(),
+                            );
+                            let left = egui::pos2(
+                                center.x + r_inner * a_left.cos(),
+                                center.y + r_inner * a_left.sin(),
+                            );
+                            let right = egui::pos2(
+                                center.x + r_inner * a_right.cos(),
+                                center.y + r_inner * a_right.sin(),
+                            );
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![center, left, tip, right],
+                                out_c,
+                                egui::Stroke::NONE,
+                            ));
                         }
                     }
                     LegendGlyph::SettlementMetro => {
@@ -4605,24 +4796,27 @@ pub fn show_spherical_hover_panel(
                 },
             );
 
-            // 1a. M1/M2 Human Geography live attribution (shown directly under Location when
-            // human layer is available, so hover inspection gives immediate feedback).
+            // 1a. M1–M4 Human Geography & Civilization live attribution.
             if let Some(atlas_doc) = presentation.document().atlas() {
-                let mut human_rows = format_human_cell_rows(
+                let hover_cell = CellId::from_raw(idx as u32);
+                let civ = atlas_doc.civilization();
+                let mut human_rows = format_civilization_cell_rows(civ, hover_cell);
+                human_rows.extend(format_human_cell_rows(
                     atlas_doc.snapshot(),
                     atlas_doc.habitat(),
-                    CellId::from_raw(idx as u32),
-                );
+                    hover_cell,
+                ));
                 human_rows.extend(format_cell_settlement_route_rows(
                     atlas_doc.settlement_routes(),
-                    CellId::from_raw(idx as u32),
+                    civ,
+                    hover_cell,
                 ));
                 if !human_rows.is_empty() {
                     ui.add_space(2.0);
                     theme::section_card(
                         ui,
                         Some(DomainAccent::Biome),
-                        Some("人文地理（M1/M2）"),
+                        Some("人文地理（M1–M4）"),
                         |ui| {
                             egui::Grid::new("hover_human_m1_grid")
                                 .num_columns(2)
@@ -4791,6 +4985,7 @@ pub fn show_spherical_hover_panel(
                                     water_kinds,
                                     &catalog,
                                     climate,
+                                    presentation.document().civilization(),
                                 );
                                 ui.monospace(value);
                                 ui.end_row();
@@ -5188,6 +5383,7 @@ fn format_composite_layer_probe(
     water_kinds: Option<&[u32]>,
     catalog: &crate::view::FieldCatalog<'_>,
     climate: Option<&crate::world::natural::GlobalCirculationSnapshot>,
+    civilization: Option<&crate::world::human::CivilizationSnapshot>,
 ) -> String {
     use crate::world::natural::*;
     if layer.is_land_only() && effective_water != SurfaceWaterKind::DryLand {
@@ -5377,6 +5573,40 @@ fn format_composite_layer_probe(
         CompositeOverlayLayer::TerrainSlope => {
             scalar_at(surface_terrain_slope_deg_field_id(), dry_idx)
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}°"))
+        }
+        CompositeOverlayLayer::Polities => {
+            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+                return "纯地理模式".to_owned();
+            };
+            let cell = CellId::from_raw(dry_idx as u32);
+            if let Some(polity) = civ.polity_at(cell) {
+                let tag = if polity.is_maritime { "·海权" } else { "" };
+                format!("政权 #{}{tag}", polity.id.raw())
+            } else if civ.culture_at(cell).is_some() {
+                "部落／无主边疆".to_owned()
+            } else {
+                "无人荒野".to_owned()
+            }
+        }
+        CompositeOverlayLayer::Cultures => {
+            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+                return "纯地理模式".to_owned();
+            };
+            let cell = CellId::from_raw(dry_idx as u32);
+            if let Some(culture) = civ.culture_at(cell) {
+                let arch = culture_archetype_label(culture.archetype);
+                format!("文化 #{}（{arch}）", culture.id.raw())
+            } else {
+                "无人荒野".to_owned()
+            }
+        }
+        CompositeOverlayLayer::NaturalRegions => {
+            let Some(civ) = civilization.filter(|c| c.mode().is_civilization()) else {
+                return "纯地理模式".to_owned();
+            };
+            let cell = CellId::from_raw(dry_idx as u32);
+            civ.region_at(cell)
+                .map_or_else(|| "—".to_owned(), |r| format!("自然州 #{}", r.id.raw()))
         }
     }
 }
@@ -5666,7 +5896,7 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
         }
         if !model.human_rows().is_empty() {
             ui.add_space(4.0);
-            egui::CollapsingHeader::new("人文地理（M1/M2）")
+            egui::CollapsingHeader::new("人文地理（M1–M4）")
                 .default_open(model.human_expanded_by_default())
                 .show(ui, |ui| {
                     for row in model.human_rows() {
@@ -6160,15 +6390,18 @@ fn build_spherical_inspector_model_with_diagnostics(
             if let Some(atlas_doc) = presentation.document().atlas() {
                 let atlas = atlas_doc.snapshot();
                 let habitat = atlas_doc.habitat();
+                let civ = atlas_doc.civilization();
                 let sr = atlas_doc.settlement_routes();
                 let pass = habitat.pass_at(cell);
                 human_expanded_by_default = state.fill_field()
                     == Some(&crate::world::human::habitability_field_id())
                     || pass.is_some()
                     || sr.settlement_at(cell).is_some()
-                    || !sr.routes_touching_cell(cell).is_empty();
+                    || !sr.routes_touching_cell(cell).is_empty()
+                    || civ.polity_at(cell).is_some();
+                human_rows.extend(format_civilization_cell_rows(civ, cell));
                 human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
-                human_rows.extend(format_cell_settlement_route_rows(sr, cell));
+                human_rows.extend(format_cell_settlement_route_rows(sr, civ, cell));
             }
         }
         Some(SelectedSurfaceEntity::Settlement(sid)) => {
@@ -6177,6 +6410,7 @@ fn build_spherical_inspector_model_with_diagnostics(
                 .atlas()
                 .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
             let sr = atlas_doc.settlement_routes();
+            let civ = atlas_doc.civilization();
             let settlement = sr
                 .settlement(sid)
                 .ok_or(SphericalUiError::EntityValueMissing)?;
@@ -6185,7 +6419,15 @@ fn build_spherical_inspector_model_with_diagnostics(
                 label: "所在格元",
                 value: format!("Cell {}", settlement.cell.raw()),
             });
-            human_rows.extend(format_settlement_detail_rows(settlement));
+            human_rows.extend(format_settlement_detail_rows(settlement, civ, true));
+            if civ.mode().is_civilization() {
+                if let Some(region) = civ.region_at(settlement.cell) {
+                    human_rows.push(SphericalInspectorRow {
+                        label: "所属自然州",
+                        value: format!("自然州 #{}", region.id.raw()),
+                    });
+                }
+            }
             human_rows.extend(format_human_cell_rows(
                 atlas_doc.snapshot(),
                 atlas_doc.habitat(),
@@ -6198,6 +6440,7 @@ fn build_spherical_inspector_model_with_diagnostics(
                 .atlas()
                 .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
             let sr = atlas_doc.settlement_routes();
+            let civ = atlas_doc.civilization();
             let route = sr.route(rid).ok_or(SphericalUiError::EntityValueMissing)?;
             human_expanded_by_default = true;
             rows.push(SphericalInspectorRow {
@@ -6212,6 +6455,21 @@ fn build_spherical_inspector_model_with_diagnostics(
                 label: "物理里程",
                 value: format!("{:.1} km（{} 边）", route.length_km, route.edges.len()),
             });
+            if civ.mode().is_civilization() {
+                let politics_text = if route.crosses_border {
+                    "跨国界／边疆通道".to_owned()
+                } else if let Some(polity) = route.cells.iter().find_map(|&c| civ.polity_at(c)) {
+                    format!("政权 #{} 境内", polity.id.raw())
+                } else if route.tier.is_water() {
+                    "公海／跨区航道".to_owned()
+                } else {
+                    "部落边疆通道".to_owned()
+                };
+                human_rows.push(SphericalInspectorRow {
+                    label: "政治属性",
+                    value: politics_text,
+                });
+            }
             human_rows.push(SphericalInspectorRow {
                 label: "静态旅行代价",
                 value: format!("{:.1} km eq", route.travel_cost_km),
@@ -6463,14 +6721,93 @@ fn route_tier_label(tier: crate::world::human::RouteTier) -> &'static str {
     }
 }
 
+fn culture_archetype_label(archetype: crate::world::human::CultureArchetype) -> &'static str {
+    match archetype {
+        crate::world::human::CultureArchetype::Agrarian => "农耕定居",
+        crate::world::human::CultureArchetype::Nomadic => "游牧草原",
+        crate::world::human::CultureArchetype::Highland => "山地高原",
+        crate::world::human::CultureArchetype::Riverine => "河谷冲积",
+        crate::world::human::CultureArchetype::Lacustrine => "湖滨水乡",
+        crate::world::human::CultureArchetype::Maritime => "海洋航商",
+        crate::world::human::CultureArchetype::Woodland => "林地寒带",
+    }
+}
+
+fn format_civilization_cell_rows(
+    civ: &crate::world::human::CivilizationSnapshot,
+    cell: CellId,
+) -> Vec<SphericalInspectorRow> {
+    if !civ.mode().is_civilization() {
+        return Vec::new();
+    }
+    let Some(region) = civ.region_at(cell) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::with_capacity(3);
+    if let Some(polity) = civ.polity_at(cell) {
+        let kind = if polity.is_maritime {
+            "海权"
+        } else {
+            "陆权"
+        };
+        rows.push(SphericalInspectorRow {
+            label: "所属政权",
+            value: format!(
+                "政权 #{}（{kind}｜首都 Cell {}｜{} 州）",
+                polity.id.raw(),
+                polity.capital_cell.raw(),
+                polity.region_count
+            ),
+        });
+    } else if civ.culture_at(cell).is_some() {
+        rows.push(SphericalInspectorRow {
+            label: "所属政权",
+            value: "部落／无主边疆".to_owned(),
+        });
+    } else {
+        rows.push(SphericalInspectorRow {
+            label: "所属政权",
+            value: "无人荒野（未开垦）".to_owned(),
+        });
+    }
+    if let Some(culture) = civ.culture_at(cell) {
+        rows.push(SphericalInspectorRow {
+            label: "所属文化",
+            value: format!(
+                "文化 #{}（{}｜发源均值 {:+.1} °C）",
+                culture.id.raw(),
+                culture_archetype_label(culture.archetype),
+                culture.hearth_mean_temp_c
+            ),
+        });
+    }
+    rows.push(SphericalInspectorRow {
+        label: "自然州",
+        value: format!(
+            "自然州 #{}（{} 格｜均宜居 {:.1}）",
+            region.id.raw(),
+            region.cell_count,
+            region.mean_habitability
+        ),
+    });
+    rows
+}
+
 fn format_settlement_detail_rows(
     s: &crate::world::human::Settlement,
+    civ: &crate::world::human::CivilizationSnapshot,
+    include_civ_membership: bool,
 ) -> Vec<SphericalInspectorRow> {
     let land_conn = s.connectivity.saturating_sub(s.water_connectivity);
+    let tier_value = if s.is_capital {
+        format!("国都 · {}", settlement_tier_label(s.tier))
+    } else {
+        settlement_tier_label(s.tier).to_owned()
+    };
     let mut rows = vec![
         SphericalInspectorRow {
             label: "聚落等级",
-            value: settlement_tier_label(s.tier).to_owned(),
+            value: tier_value,
         },
         SphericalInspectorRow {
             label: "相对规模指数",
@@ -6484,7 +6821,39 @@ fn format_settlement_detail_rows(
             ),
         },
     ];
+    if include_civ_membership && civ.mode().is_civilization() {
+        let polity_value = match s.polity_id {
+            Some(pid) => {
+                let kind = civ.polity(pid).map_or("", |p| {
+                    if p.is_maritime {
+                        "·海权"
+                    } else {
+                        "·陆权"
+                    }
+                });
+                let cap_tag = if s.is_capital { "（首都）" } else { "" };
+                format!("政权 #{}{kind}{cap_tag}", pid.raw())
+            }
+            None => "部落／无主边疆".to_owned(),
+        };
+        rows.push(SphericalInspectorRow {
+            label: "所属政权",
+            value: polity_value,
+        });
+        if let Some(cid) = s.culture_id {
+            let arch = civ
+                .culture(cid)
+                .map_or("未知", |c| culture_archetype_label(c.archetype));
+            rows.push(SphericalInspectorRow {
+                label: "所属文化",
+                value: format!("文化 #{}（{arch}）", cid.raw()),
+            });
+        }
+    }
     let mut tags = Vec::new();
+    if s.is_capital {
+        tags.push("国家首都");
+    }
     match s.port_kind {
         crate::world::human::PortKind::SeaAndRiver => tags.push("河海联运枢纽港"),
         crate::world::human::PortKind::Sea => tags.push("活跃海港"),
@@ -6511,11 +6880,12 @@ fn format_settlement_detail_rows(
 
 fn format_cell_settlement_route_rows(
     sr: &crate::world::human::SettlementRouteSnapshot,
+    civ: &crate::world::human::CivilizationSnapshot,
     cell: CellId,
 ) -> Vec<SphericalInspectorRow> {
     let mut rows = Vec::new();
     if let Some(s) = sr.settlement_at(cell) {
-        rows.extend(format_settlement_detail_rows(s));
+        rows.extend(format_settlement_detail_rows(s, civ, false));
     }
     let touching = sr.routes_touching_cell(cell);
     if !touching.is_empty() {

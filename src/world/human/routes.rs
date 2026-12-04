@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::civilization::{CivilizationSnapshot, CultureId, HumanGeographyMode, PolityId};
 use super::constants::{
     HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, LAKE_UNFROZEN_MIN_MAT_C, MAJOR_LANDMASS_MIN_CITIES,
     MAJOR_RIVER_DISCHARGE_M3_S, NAVIGABLE_RIVER_MAX_SLOPE_M_PER_KM,
@@ -278,20 +279,26 @@ pub struct Settlement {
     pub traffic_centrality: f32,
     /// Active sea/river port classification of this settlement.
     pub port_kind: PortKind,
-    /// Whether this settlement was selected as a Round-1 continental hub.
+    /// Whether this settlement was selected as a Round-1 continental hub (or polity capital).
     pub is_major_hub: bool,
+    /// Whether this settlement serves as the sovereign capital of its M4 polity.
+    pub is_capital: bool,
+    /// Ecological culture owning this settlement's cell in M4 civilization mode (`None` in Geographic mode).
+    pub culture_id: Option<CultureId>,
+    /// Sovereign polity governing this settlement's cell in M4 civilization mode (`None` for tribal/Geographic).
+    pub polity_id: Option<PolityId>,
     /// Whether this settlement sits on an unfrozen natural-harbor coastal cell (`sea_n == 1`).
     pub is_natural_harbor: bool,
     /// Whether this settlement coincides with an M1 mountain pass.
     pub is_pass_town: bool,
 }
 
-/// One published tiered macro road segment on truth layer T (spec §2.1 & §4.3).
+/// One published tiered macro road or waterway segment on truth layer T (spec §2.1 & §4.3).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RouteSegment {
     /// Dense stable segment identifier (`0..routes.len()`).
     pub id: RouteSegmentId,
-    /// Final road tier (`Trunk`, `Regional`, or `Local`).
+    /// Final road or waterway tier.
     pub tier: RouteTier,
     /// Ordered sequence of cells along the segment (`len == edges.len() + 1`).
     pub cells: Vec<CellId>,
@@ -307,6 +314,8 @@ pub struct RouteSegment {
     pub travel_cost_km: f32,
     /// Brandes gravity passenger/trade flow carried by this segment.
     pub gravity_flow: f32,
+    /// True if this segment traverses an M4 political border or state-tribal frontier.
+    pub crosses_border: bool,
 }
 
 /// Validation failures for [`SettlementRouteSnapshot`].
@@ -321,6 +330,9 @@ pub enum SettlementRouteValidationError {
     /// Upstream M1 habitat fingerprint mismatch.
     #[error("M2 snapshot habitat fingerprint does not match the paired HabitatSnapshot")]
     HabitatFingerprintMismatch,
+    /// Upstream M4 civilization fingerprint mismatch.
+    #[error("settlement-route snapshot civilization fingerprint does not match the paired CivilizationSnapshot")]
+    CivilizationFingerprintMismatch,
     /// Cell-index array length mismatch.
     #[error("cell_settlement length {actual} does not match surface cell count {expected}")]
     CellCountMismatch { expected: usize, actual: usize },
@@ -359,6 +371,7 @@ pub struct SettlementRouteSnapshot {
     model_version: u32,
     atlas_fingerprint: [u8; 32],
     habitat_fingerprint: [u8; 32],
+    civilization_fingerprint: [u8; 32],
     fingerprint: [u8; 32],
     settlements: Vec<Settlement>,
     routes: Vec<RouteSegment>,
@@ -374,10 +387,11 @@ impl SettlementRouteSnapshot {
     /// # Errors
     ///
     /// Returns [`SettlementRouteValidationError`] if any settlement, route segment,
-    /// or cross-reference violates M2 invariants.
+    /// or cross-reference violates M2/M3a/M4 invariants.
     pub fn try_new(
         atlas_fingerprint: [u8; 32],
         habitat_fingerprint: [u8; 32],
+        civilization_fingerprint: [u8; 32],
         cell_count: usize,
         settlements: Vec<Settlement>,
         routes: Vec<RouteSegment>,
@@ -461,6 +475,7 @@ impl SettlementRouteSnapshot {
             model_version,
             &atlas_fingerprint,
             &habitat_fingerprint,
+            &civilization_fingerprint,
             &settlements,
             &routes,
         );
@@ -468,6 +483,7 @@ impl SettlementRouteSnapshot {
             model_version,
             atlas_fingerprint,
             habitat_fingerprint,
+            civilization_fingerprint,
             fingerprint,
             settlements,
             routes,
@@ -479,7 +495,7 @@ impl SettlementRouteSnapshot {
         Ok(snapshot)
     }
 
-    /// Returns the M2 model version recorded in this snapshot.
+    /// Returns the M2/M3a/M4 model version recorded in this snapshot.
     pub const fn model_version(&self) -> u32 {
         self.model_version
     }
@@ -492,6 +508,11 @@ impl SettlementRouteSnapshot {
     /// Returns the paired upstream M1 `HabitatSnapshot` fingerprint.
     pub const fn habitat_fingerprint(&self) -> &[u8; 32] {
         &self.habitat_fingerprint
+    }
+
+    /// Returns the paired upstream M4 `CivilizationSnapshot` fingerprint.
+    pub const fn civilization_fingerprint(&self) -> &[u8; 32] {
+        &self.civilization_fingerprint
     }
 
     /// Returns the deterministic binary BLAKE3 fingerprint of this M2 snapshot.
@@ -606,6 +627,18 @@ impl SettlementRouteSnapshot {
                     reason: "major hub must be at least RegionalCenter",
                 });
             }
+            if s.is_capital && (!s.is_major_hub || s.polity_id.is_none()) {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason: "polity capital must be a major hub with a valid polity_id",
+                });
+            }
+            if s.polity_id.is_some() && s.culture_id.is_none() {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason: "settlement with polity_id must also have a culture_id",
+                });
+            }
             if s.water_connectivity > s.connectivity {
                 return Err(SettlementRouteValidationError::InvalidSettlement {
                     index: idx,
@@ -716,6 +749,7 @@ impl SettlementRouteSnapshot {
             self.model_version,
             &self.atlas_fingerprint,
             &self.habitat_fingerprint,
+            &self.civilization_fingerprint,
             &self.settlements,
             &self.routes,
         );
@@ -725,8 +759,9 @@ impl SettlementRouteSnapshot {
         Ok(())
     }
 
-    /// Validates this snapshot against the paired upstream [`AtlasTerrainSnapshot`] and
-    /// [`HabitatSnapshot`], verifying fingerprints, edge connectivity, and finite land traversability.
+    /// Validates this snapshot against the paired upstream [`AtlasTerrainSnapshot`],
+    /// [`HabitatSnapshot`], and [`CivilizationSnapshot`], verifying fingerprints,
+    /// wilderness/capital invariants, edge connectivity, and finite land traversability.
     ///
     /// # Errors
     ///
@@ -735,6 +770,7 @@ impl SettlementRouteSnapshot {
         &self,
         atlas: &AtlasTerrainSnapshot,
         habitat: &HabitatSnapshot,
+        civilization: &CivilizationSnapshot,
     ) -> Result<(), SettlementRouteValidationError> {
         self.validate()?;
         if self.atlas_fingerprint != *atlas.fingerprint() {
@@ -743,6 +779,9 @@ impl SettlementRouteSnapshot {
         if self.habitat_fingerprint != *habitat.fingerprint() {
             return Err(SettlementRouteValidationError::HabitatFingerprintMismatch);
         }
+        if self.civilization_fingerprint != *civilization.fingerprint() {
+            return Err(SettlementRouteValidationError::CivilizationFingerprintMismatch);
+        }
         let surface = atlas.surface();
         let expected_cells = surface.cells().len();
         if self.cell_settlement.len() != expected_cells {
@@ -750,6 +789,46 @@ impl SettlementRouteSnapshot {
                 expected: expected_cells,
                 actual: self.cell_settlement.len(),
             });
+        }
+        for (idx, s) in self.settlements.iter().enumerate() {
+            let ci = s.cell.raw() as usize;
+            if s.culture_id != civilization.cell_culture()[ci]
+                || s.polity_id != civilization.cell_polity()[ci]
+            {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason:
+                        "settlement culture/polity attribution disagrees with CivilizationSnapshot",
+                });
+            }
+            if civilization.mode() == HumanGeographyMode::Civilization && s.culture_id.is_none() {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason: "civilization mode forbids settlements on uninhabited wilderness",
+                });
+            }
+            if civilization.mode() == HumanGeographyMode::Geographic && s.is_capital {
+                return Err(SettlementRouteValidationError::InvalidSettlement {
+                    index: idx,
+                    reason: "geographic mode cannot mark polity capitals",
+                });
+            }
+        }
+        if civilization.mode() == HumanGeographyMode::Civilization {
+            for pol in civilization.polities() {
+                let Some(cap_settlement) = self.settlement_at(pol.capital_cell) else {
+                    return Err(SettlementRouteValidationError::InvalidSettlement {
+                        index: pol.id.raw() as usize,
+                        reason: "polity capital_cell must host a published settlement",
+                    });
+                };
+                if !cap_settlement.is_capital || cap_settlement.polity_id != Some(pol.id) {
+                    return Err(SettlementRouteValidationError::InvalidSettlement {
+                        index: cap_settlement.id.raw() as usize,
+                        reason: "polity capital settlement must be marked is_capital with matching polity_id",
+                    });
+                }
+            }
         }
         let edges = surface.edges();
         let cells = surface.cells();
@@ -897,6 +976,7 @@ fn compute_settlement_route_fingerprint(
     model_version: u32,
     atlas_fingerprint: &[u8; 32],
     habitat_fingerprint: &[u8; 32],
+    civilization_fingerprint: &[u8; 32],
     settlements: &[Settlement],
     routes: &[RouteSegment],
 ) -> [u8; 32] {
@@ -905,6 +985,7 @@ fn compute_settlement_route_fingerprint(
     hasher.update(&model_version.to_le_bytes());
     hasher.update(atlas_fingerprint);
     hasher.update(habitat_fingerprint);
+    hasher.update(civilization_fingerprint);
     hasher.update(&(settlements.len() as u64).to_le_bytes());
     for s in settlements {
         hasher.update(&s.id.raw().to_le_bytes());
@@ -918,14 +999,17 @@ fn compute_settlement_route_fingerprint(
         hasher.update(&[
             s.port_kind as u8,
             u8::from(s.is_major_hub),
+            u8::from(s.is_capital),
             u8::from(s.is_natural_harbor),
             u8::from(s.is_pass_town),
         ]);
+        hasher.update(&s.culture_id.map_or(u32::MAX, CultureId::raw).to_le_bytes());
+        hasher.update(&s.polity_id.map_or(u32::MAX, PolityId::raw).to_le_bytes());
     }
     hasher.update(&(routes.len() as u64).to_le_bytes());
     for r in routes {
         hasher.update(&r.id.raw().to_le_bytes());
-        hasher.update(&[r.tier as u8]);
+        hasher.update(&[r.tier as u8, u8::from(r.crosses_border)]);
         hasher.update(&(r.cells.len() as u64).to_le_bytes());
         for &c in &r.cells {
             hasher.update(&c.raw().to_le_bytes());
@@ -975,6 +1059,9 @@ mod tests {
             traffic_centrality: 10.0,
             port_kind: PortKind::None,
             is_major_hub: hub,
+            is_capital: false,
+            culture_id: None,
+            polity_id: None,
             is_natural_harbor: false,
             is_pass_town: false,
         }
@@ -998,9 +1085,11 @@ mod tests {
             length_km: 270.0,
             travel_cost_km: 310.0,
             gravity_flow: 42.0,
+            crosses_border: false,
         };
-        let snap = SettlementRouteSnapshot::try_new([1; 32], [2; 32], 5, vec![s0, s1], vec![seg])
-            .expect("valid M2 snapshot");
+        let snap =
+            SettlementRouteSnapshot::try_new([1; 32], [2; 32], [3; 32], 5, vec![s0, s1], vec![seg])
+                .expect("valid M2 snapshot");
 
         assert_eq!(
             snap.settlement_at(CellId::from_raw(1)).unwrap().id,
@@ -1019,8 +1108,9 @@ mod tests {
     #[test]
     fn snapshot_rejects_duplicate_edges_and_town_major_hubs() {
         let bad_hub = sample_settlement(0, 0, SettlementTier::Town, true);
-        let err = SettlementRouteSnapshot::try_new([1; 32], [2; 32], 3, vec![bad_hub], vec![])
-            .unwrap_err();
+        let err =
+            SettlementRouteSnapshot::try_new([1; 32], [2; 32], [3; 32], 3, vec![bad_hub], vec![])
+                .unwrap_err();
         assert!(matches!(
             err,
             SettlementRouteValidationError::InvalidSettlement { .. }
@@ -1038,12 +1128,14 @@ mod tests {
             length_km: 130.0,
             travel_cost_km: 140.0,
             gravity_flow: 1.0,
+            crosses_border: false,
         };
         let mut seg_b = seg_a.clone();
         seg_b.id = RouteSegmentId::new(1);
         let dup_err = SettlementRouteSnapshot::try_new(
             [1; 32],
             [2; 32],
+            [3; 32],
             3,
             vec![s0, s1],
             vec![seg_a.clone(), seg_b],
@@ -1076,10 +1168,12 @@ mod tests {
             length_km: 130.0,
             travel_cost_km: 50.0,
             gravity_flow: 5.0,
+            crosses_border: false,
         };
         let shared_snap = SettlementRouteSnapshot::try_new(
             [1; 32],
             [2; 32],
+            [3; 32],
             3,
             vec![s0_port, s1_port],
             vec![seg_a.clone(), river_seg.clone()],
@@ -1093,6 +1187,7 @@ mod tests {
         let water_dup_err = SettlementRouteSnapshot::try_new(
             [1; 32],
             [2; 32],
+            [3; 32],
             3,
             vec![s0_port, s1_port],
             vec![seg_a, river_seg, dup_water],

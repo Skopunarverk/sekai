@@ -1,6 +1,7 @@
 //! Validated input transactions; session history contains recipes, never world products.
 
 use crate::world::{
+    human::HumanGeographyMode,
     natural::{
         GeologicSpec, GeologicSpecError, MantleActivity, MineralCatalogSpec, MineralSpecError,
         NaturalQualityProfile, NaturalSpecError, ReliefSpec, ReliefSpecError, SeaLevelPolicy,
@@ -34,6 +35,8 @@ pub(super) struct AuthorInputs {
     pub geologic_spec: GeologicSpec,
     #[serde(default)]
     pub mineral_catalog: MineralCatalogSpec,
+    #[serde(default)]
+    pub human_mode: HumanGeographyMode,
 }
 
 impl Default for AuthorInputs {
@@ -49,6 +52,7 @@ impl Default for AuthorInputs {
             relief_spec: ReliefSpec::default(),
             geologic_spec: GeologicSpec::default(),
             mineral_catalog: MineralCatalogSpec::default(),
+            human_mode: HumanGeographyMode::default(),
         }
     }
 }
@@ -126,16 +130,19 @@ impl AuthorInputs {
         Ok(())
     }
 
-    /// Returns current V3 versioned recipe bytes for full identity and V3 project files.
+    /// Returns current V4 versioned recipe bytes for full identity and V4 project files.
     ///
-    /// V3 unconditionally appends the hand-written canonical encoding of `mineral_catalog`
-    /// (without any `!= default()` conditional or algorithm version) after V2 terrain bytes.
+    /// V4 unconditionally appends `human_mode.wire_tag()` after V3 bytes.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(4)
+    }
+
+    /// Returns historical V3 recipe bytes (with `mineral_catalog`, pre-M4 `human_mode`).
+    pub(super) fn canonical_bytes_v3(&self) -> Result<Vec<u8>, AuthorInputError> {
         self.encode_canonical(3)
     }
 
-    /// Returns mineral-free V2 recipe bytes for historical V2 project verification and
-    /// terrain-only build authority (`terrain_recipe_id`).
+    /// Returns mineral-free V2 recipe bytes for historical V2 project verification.
     pub(super) fn canonical_bytes_v2(&self) -> Result<Vec<u8>, AuthorInputError> {
         self.encode_canonical(2)
     }
@@ -225,20 +232,24 @@ impl AuthorInputs {
         if version >= 3 {
             self.mineral_catalog.encode_canonical_full(&mut wire);
         }
+        if version >= 4 {
+            wire.push(self.human_mode.wire_tag());
+        }
         Ok(wire)
     }
 
-    /// Hashes the validated full V3 canonical recipe encoding (including world-data configs).
+    /// Hashes the validated full V4 canonical recipe encoding (including world-data configs).
     pub fn recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
         Ok(RecipeId(*blake3::hash(&self.canonical_bytes()?).as_bytes()))
     }
 
-    /// Hashes only the terrain/climate recipe inputs (excluding editable world-data configs
-    /// such as `mineral_catalog`), so world-data edits never invalidate terrain builds.
+    /// Hashes the world-graph build inputs (terrain/climate + `human_mode`, excluding live-editable
+    /// world-data configs such as `mineral_catalog`), so mineral edits never invalidate world builds
+    /// while switching `human_mode` immediately rebuilds the M4 civilization & route stages.
     pub fn terrain_recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
-        Ok(RecipeId(
-            *blake3::hash(&self.canonical_bytes_v2()?).as_bytes(),
-        ))
+        let mut wire = self.canonical_bytes_v2()?;
+        wire.push(self.human_mode.wire_tag());
+        Ok(RecipeId(*blake3::hash(&wire).as_bytes()))
     }
 }
 
@@ -768,5 +779,26 @@ mod tests {
         let token2 = session.begin_build();
         assert!(session.undo());
         assert!(!session.accepts(token2));
+    }
+
+    #[test]
+    fn human_mode_toggle_changes_terrain_recipe_id_and_invalidates_build() {
+        let mut session = AuthoringSession::new(AuthorInputs {
+            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            session.draft().human_mode,
+            crate::world::human::HumanGeographyMode::Civilization
+        );
+        let civ_terrain_id = session.terrain_recipe_id();
+        let token = session.begin_build();
+
+        let mut geo_inputs = session.draft().clone();
+        geo_inputs.human_mode = crate::world::human::HumanGeographyMode::Geographic;
+        assert!(session.commit("切换纯地理".into(), geo_inputs).unwrap());
+        assert_ne!(session.terrain_recipe_id(), civ_terrain_id);
+        assert!(!session.accepts(token));
     }
 }

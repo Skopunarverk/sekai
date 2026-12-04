@@ -178,7 +178,9 @@ pub const PASS_MIN_VALLEY_DROP_M: f32 = 120.0;
 /// Version history:
 /// - `1`: M2 overland settlements, bank-aware roads, and Brandes gravity tiering.
 /// - `2`: M3a maritime lanes, navigable rivers/lakes, port kinds, and multimodal Brandes gravity.
-pub const HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION: u32 = 2;
+/// - `3`: M4 civilization/polity mode with wilderness masking, capital hubs, border friction,
+///   and settlement culture/polity attribution.
+pub const HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION: u32 = 3;
 
 /// Minimum cell habitability required for standard settlement candidacy
 /// (spec §4.1; Civ Atlas `regions.ts`).
@@ -322,3 +324,82 @@ pub const SIZE_SEA_MAJOR_CONNECTIVITY_WEIGHT: f64 = 0.22;
 pub const SIZE_SEA_MINOR_CONNECTIVITY_WEIGHT: f64 = 0.08;
 /// Connectivity weight per incident `River` navigable inland waterway in settlement `size_index`.
 pub const SIZE_RIVER_CONNECTIVITY_WEIGHT: f64 = 0.14;
+
+// ---------------------------------------------------------------------------
+// M4: Natural Geographic Regions, Climate-Constrained Cultures, & Polities
+// ---------------------------------------------------------------------------
+
+/// Identity version for the M4 `CivilizationStage` artifact and fingerprint.
+///
+/// Bump whenever natural region partitioning, culture expansion, polity founding,
+/// territorial claims, or graph coloring changes published output (`AGENTS.md`
+/// artifact versioning rule).
+pub const HUMAN_CIVILIZATION_MODEL_VERSION: u32 = 1;
+
+/// Base geodesic spacing radius (km) for M4 natural geographic region seeding
+/// (`~850–1,000` regions across ~34k cells, matching Civ Atlas `regions.ts` granularity).
+pub const REGION_BASE_RADIUS_KM: f64 = 300.0;
+/// Maximum region-spacing multiplier in low-habitability deserts and tundra.
+pub const REGION_RADIUS_SCALE_MAX: f64 = 2.0;
+/// Minimum region-spacing multiplier in fertile lowlands (`H >= 120`).
+pub const REGION_RADIUS_SCALE_MIN: f64 = 0.75;
+/// Extra region-growth impedance when crossing a major river (`Q >= MAJOR_RIVER_DISCHARGE_M3_S`),
+/// aligning natural region borders with major river courses (Civ Atlas `regions.ts`).
+pub const REGION_MAJOR_RIVER_PENALTY: f64 = 2.2;
+/// Extra region-growth impedance when crossing a Whittaker potential-biome boundary,
+/// aligning natural region borders with ecological transitions (Civ Atlas `regions.ts`).
+pub const REGION_BIOME_CHANGE_PENALTY: f64 = 1.35;
+/// Number of Azgaar-style cellular border smoothing passes applied after region growth
+/// (Azgaar `states-generator.ts:normalize` / Civ Atlas `regions.ts`).
+pub const REGION_NORMALIZE_PASSES: usize = 2;
+/// Maximum ice-free ocean BFS steps connecting two coastal regions across straits or bays.
+pub const REGION_SEA_HOP_MAX_STEPS: u8 = 6;
+/// Maximum ocean steps considered a narrow strait crossable by non-maritime cultures/states.
+pub const REGION_NARROW_STRAIT_MAX_STEPS: u8 = 2;
+
+/// Minimum region mean elevation (m) for classifying a highland ecological culture archetype.
+pub const CULTURE_HIGHLAND_MIN_ELEVATION_M: f32 = 1_000.0;
+/// Minimum region mean habitability required to host a culture hearth (cradle of civilization).
+pub const CULTURE_HEARTH_MIN_HABITABILITY: f32 = 22.0;
+/// Minimum region mean habitability required for a reached region to be settled rather
+/// than uninhabited wilderness (`culture_id = None`; Civ Atlas `cultures.ts`).
+pub const CULTURE_SETTLED_MIN_HABITABILITY: f32 = 8.0;
+/// Target habitable area (`km^2`) per culture hearth globally (~18–24 cultures per Earth-sized world).
+pub const CULTURE_HEARTH_AREA_PER_CULTURE_KM2: f64 = 6_500_000.0;
+/// Minimum spherical great-circle separation (km) between culture hearths before fallback relaxation.
+pub const CULTURE_HEARTH_MIN_SPACING_KM: f64 = 2_200.0;
+/// Temperature-difference deadband (`°C`) within which a culture expands without climate penalty
+/// (Turchin, Adams & Hall 2006; Civ Atlas `cultures.ts` `|T - T_hearth| > 6 °C`).
+pub const CULTURE_CLIMATE_TOLERANCE_C: f64 = 6.0;
+/// Temperature-difference doubling step (`°C`): beyond [`CULTURE_CLIMATE_TOLERANCE_C`],
+/// each additional `5 °C` halves cultural expansion speed (`×2` cost; Civ Atlas `cultures.ts`).
+pub const CULTURE_CLIMATE_DOUBLING_STEP_C: f64 = 5.0;
+/// Maximum cumulative weighted expansion cost (`km eq`) from a culture hearth before stopping,
+/// leaving remote polar/desert/mountain fringes as uninhabited wilderness.
+pub const CULTURE_MAX_EXPANSION_COST_KM: f64 = 7_500.0;
+
+/// Minimum region mean habitability required to found a state capital.
+pub const POLITY_CAPITAL_MIN_HABITABILITY: f32 = 28.0;
+/// Target settled habitable area (`km^2`) per state capital globally (~20–28 polities).
+pub const POLITY_AREA_PER_CAPITAL_KM2: f64 = 5_000_000.0;
+/// Minimum spherical great-circle separation (km) between state capitals.
+pub const POLITY_CAPITAL_MIN_SPACING_KM: f64 = 1_650.0;
+/// Boulding (1962) Loss-of-Strength Gradient e-folding reach (`km`) from a state capital:
+/// marginal governance cost scales with `exp(d_cap / POLITY_REACH_KM)`.
+pub const POLITY_REACH_KM: f64 = 2_400.0;
+/// Cross-culture governance friction multiplier when a polity expands into a region of
+/// a different culture (Civ Atlas `polities.ts` `OTHER_CULTURE = 2.5`).
+pub const POLITY_FOREIGN_CULTURE_PENALTY: f64 = 2.5;
+/// Maximum cumulative governance cost (`km eq`) beyond which a polity stops projecting authority.
+pub const POLITY_MAX_GOVERNANCE_COST_KM: f64 = 9_500.0;
+/// Minimum territorial value-to-cost threshold for `wants(polity, region)` gating:
+/// settled regions whose economic/strategic value falls below this governance hurdle stay
+/// stateless tribal frontier lands (`polity_id = None`; Civ Atlas `polities.ts`).
+pub const POLITY_MIN_CLAIM_VALUE_PER_REACH: f64 = 16.0;
+/// Static overland road-cost multiplier on edges crossing between distinct polities
+/// (or state <-> stateless frontier) in `HumanGeographyMode::Civilization`, concentrating
+/// international traffic onto strategic passes and border gateways.
+pub const POLITY_BORDER_CROSSING_PENALTY: f32 = 1.45;
+/// Number of distinct curated cartographic atlas hues available for Welsh-Powell graph coloring
+/// of adjacent cultures and polities (matched by `view::palette::POLITY_ATLAS_PALETTE`).
+pub const CIVILIZATION_PALETTE_SLOTS: u8 = 16;

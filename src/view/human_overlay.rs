@@ -10,8 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use super::palette::{
-    PASS_MARKER_FILL_LINEAR, PASS_MARKER_OUTLINE_LINEAR, ROAD_LOCAL_CORE_LINEAR,
+    FRONTIER_BORDER_LINEAR, PASS_MARKER_FILL_LINEAR, PASS_MARKER_OUTLINE_LINEAR,
+    POLITY_BORDER_CASING_LINEAR, POLITY_BORDER_CORE_LINEAR, ROAD_LOCAL_CORE_LINEAR,
     ROAD_REGIONAL_CORE_LINEAR, ROAD_TRUNK_CASING_LINEAR, ROAD_TRUNK_CORE_LINEAR,
+    SETTLEMENT_CAPITAL_FILL_LINEAR, SETTLEMENT_CAPITAL_OUTLINE_LINEAR,
     SETTLEMENT_METRO_FILL_LINEAR, SETTLEMENT_METRO_OUTLINE_LINEAR, SETTLEMENT_REGIONAL_FILL_LINEAR,
     SETTLEMENT_REGIONAL_OUTLINE_LINEAR, SETTLEMENT_TOWN_FILL_LINEAR,
     SETTLEMENT_TOWN_OUTLINE_LINEAR, WATERWAY_RIVER_CASING_LINEAR, WATERWAY_RIVER_LINEAR,
@@ -20,8 +22,8 @@ use super::palette::{
 use super::spherical_mesh::project_unit_direction;
 use super::spherical_projection::SphericalProjection;
 use crate::world::human::{
-    HabitatSnapshot, RouteSegmentId, RouteTier, SettlementId, SettlementRouteSnapshot,
-    SettlementTier,
+    CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, RouteSegmentId, RouteTier,
+    SettlementId, SettlementRouteSnapshot, SettlementTier,
 };
 use crate::world::natural::{AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKind};
 use crate::world::spatial::{central_angle, UnitVector3};
@@ -29,6 +31,8 @@ use crate::world::{CellId, EdgeId};
 
 /// Screen-space logical radius of a mountain-pass diamond marker.
 const PASS_MARKER_RADIUS_PX: f32 = 6.5;
+/// Screen-space logical radius of an M4 sovereign capital star medallion.
+const CAPITAL_MARKER_RADIUS_PX: f32 = 7.6;
 /// Screen-space logical radius of a Metropolis double-ring emblem.
 const METRO_MARKER_RADIUS_PX: f32 = 6.2;
 /// Screen-space logical radius of a RegionalCenter solid dot.
@@ -36,7 +40,7 @@ const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
 /// Screen-space logical radius of a Town soft dot.
 const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
 
-/// Base visual line widths (pixels at 1x global scale) for M2 roads & M3a waterways.
+/// Base visual line widths (pixels at 1x global scale) for M2 roads, M3a waterways, and M4 borders.
 /// The GPU road shader smoothly widens tiers with zoom (`view_px_per_rad`).
 const ROAD_TRUNK_CASING_WIDTH_PX: f32 = 2.3;
 const ROAD_TRUNK_CORE_WIDTH_PX: f32 = 1.15;
@@ -47,6 +51,9 @@ const WATERWAY_SEA_MAJOR_WIDTH_PX: f32 = 1.25;
 const WATERWAY_SEA_MINOR_WIDTH_PX: f32 = 0.85;
 const WATERWAY_RIVER_CASING_WIDTH_PX: f32 = 2.0;
 const WATERWAY_RIVER_WIDTH_PX: f32 = 1.1;
+const POLITY_BORDER_CASING_WIDTH_PX: f32 = 3.8;
+const POLITY_BORDER_CORE_WIDTH_PX: f32 = 1.95;
+const FRONTIER_BORDER_WIDTH_PX: f32 = 1.45;
 
 /// Physical screen scale (pixels per radian) where `Local` feeder roads begin fading in.
 /// Shared between CPU screen-space picking and `assets/shaders/spherical_field.wgsl`.
@@ -86,6 +93,10 @@ pub enum HumanRoadLodTier {
     SeaMinor = 5,
     /// M3a `River` navigable inland river/lake waterway (fine turquoise-teal dashes).
     River = 6,
+    /// M4 international border separating two sovereign polities (always visible solid stroke).
+    PolityBorder = 7,
+    /// M4 state-to-tribal frontier border (always visible dashed stroke).
+    FrontierBorder = 8,
 }
 
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
@@ -108,6 +119,8 @@ pub enum HumanMarkerShape {
     RegionalCenterDot = 2,
     /// Local town soft dot with shader-side zoom fade (M2).
     TownDot = 3,
+    /// Sovereign polity capital 5-pointed star inside crimson medallion (M4).
+    CapitalStar = 4,
 }
 
 /// One projected 2D map marker ready for GPU upload.
@@ -194,8 +207,17 @@ pub struct PreparedSettlementAnchor {
     pub cell: CellId,
     /// Settlement tier for symbol styling.
     pub tier: SettlementTier,
+    /// Whether this settlement serves as an M4 sovereign polity capital.
+    pub is_capital: bool,
     /// Resolved dry-land unit direction on the sphere.
     pub direction: UnitVector3,
+}
+
+/// One smoothed 3D spherical polyline along M4 polity or frontier borders.
+#[derive(Debug, Clone, PartialEq)]
+struct PreparedBorderPolyline {
+    is_international: bool,
+    points: Vec<UnitVector3>,
 }
 
 /// One resolved 3D dry-land anchor for a published mountain pass.
@@ -207,18 +229,23 @@ pub struct PreparedPassAnchor {
     pub direction: UnitVector3,
 }
 
-/// Projection-independent 3D spherical presentation geometry for M1 passes and
-/// M2 settlements & smoothed roads, built once per published world.
+/// Projection-independent 3D spherical presentation geometry for M1 passes,
+/// M2/M3a settlements & smoothed routes, and M4 political borders, built once per published world.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedHumanGlobeGeometry {
     passes: Vec<PreparedPassAnchor>,
     settlements: Vec<PreparedSettlementAnchor>,
     routes: Vec<PreparedHumanRoutePolyline>,
+    borders: Vec<PreparedBorderPolyline>,
 }
 
-/// Projection-ready GPU primitives for roads, waterways, settlements, and mountain passes.
+/// Projection-ready GPU primitives for borders, roads, waterways, settlements, and mountain passes.
 #[derive(Debug, Clone, Default)]
 pub struct PreparedHumanGpuPrimitives {
+    /// Ordered 2D M4 political border segments (`FrontierBorder` -> `PolityBorder` casing -> core).
+    pub map_borders: Vec<HumanMapRoadSegment>,
+    /// Ordered 3D M4 political border segments (`FrontierBorder` -> `PolityBorder` casing -> core).
+    pub globe_borders: Vec<HumanGlobeRoadSegment>,
     /// Ordered 2D overland road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
     pub map_roads: Vec<HumanMapRoadSegment>,
     /// Ordered 3D overland road segments (`Trunk` casing -> `Local` -> `Regional` -> `Trunk` core).
@@ -243,6 +270,7 @@ impl PreparedHumanGlobeGeometry {
     pub fn build(
         atlas: &AtlasTerrainSnapshot,
         habitat: &HabitatSnapshot,
+        civilization: &CivilizationSnapshot,
         settlement_routes: &SettlementRouteSnapshot,
     ) -> Self {
         let surface = atlas.surface();
@@ -323,6 +351,7 @@ impl PreparedHumanGlobeGeometry {
                         id: s.id,
                         cell: s.cell,
                         tier: s.tier,
+                        is_capital: s.is_capital,
                         direction,
                     })
             })
@@ -442,10 +471,13 @@ impl PreparedHumanGlobeGeometry {
             })
             .collect();
 
+        let borders = build_polity_border_polylines(atlas, civilization);
+
         Self {
             passes,
             settlements,
             routes,
+            borders,
         }
     }
 
@@ -468,6 +500,79 @@ impl PreparedHumanGlobeGeometry {
     /// for `projection`, with true `±π` central-meridian seam splitting on 2D roads.
     pub fn project_for_view(&self, projection: SphericalProjection) -> PreparedHumanGpuPrimitives {
         let mut out = PreparedHumanGpuPrimitives::default();
+
+        // 0. M4 Political & Frontier Borders (chained Voronoi dual edges with exact ±π seam split).
+        let emit_border_layer =
+            |international: bool,
+             lod_tier: HumanRoadLodTier,
+             color: [f32; 4],
+             width_px: f32,
+             map_dst: &mut Vec<HumanMapRoadSegment>,
+             globe_dst: &mut Vec<HumanGlobeRoadSegment>| {
+                for poly in &self.borders {
+                    if poly.is_international != international || poly.points.len() < 2 {
+                        continue;
+                    }
+                    let mut arc_rad = 0.0_f64;
+                    for pair in poly.points.windows(2) {
+                        let a = pair[0];
+                        let b = pair[1];
+                        let step_rad = central_angle(a, b);
+                        let ac = a.components();
+                        let bc = b.components();
+                        globe_dst.push(HumanGlobeRoadSegment {
+                            start: [ac[0] as f32, ac[1] as f32, ac[2] as f32],
+                            end: [bc[0] as f32, bc[1] as f32, bc[2] as f32],
+                            color,
+                            width_px,
+                            lod_tier,
+                            arc_start_rad: arc_rad as f32,
+                        });
+                        let split = project_spherical_arc_split_at_seam(projection, a, b);
+                        let split_count = split.len();
+                        for (idx, [p0, p1]) in split.into_iter().enumerate() {
+                            let phase = if split_count == 2 && idx == 1 {
+                                arc_rad + 0.5 * step_rad
+                            } else {
+                                arc_rad
+                            };
+                            map_dst.push(HumanMapRoadSegment {
+                                start: p0,
+                                end: p1,
+                                color,
+                                width_px,
+                                lod_tier,
+                                arc_start_rad: phase as f32,
+                            });
+                        }
+                        arc_rad += step_rad;
+                    }
+                }
+            };
+        emit_border_layer(
+            false,
+            HumanRoadLodTier::FrontierBorder,
+            FRONTIER_BORDER_LINEAR,
+            FRONTIER_BORDER_WIDTH_PX,
+            &mut out.map_borders,
+            &mut out.globe_borders,
+        );
+        emit_border_layer(
+            true,
+            HumanRoadLodTier::PolityBorder,
+            POLITY_BORDER_CASING_LINEAR,
+            POLITY_BORDER_CASING_WIDTH_PX,
+            &mut out.map_borders,
+            &mut out.globe_borders,
+        );
+        emit_border_layer(
+            true,
+            HumanRoadLodTier::PolityBorder,
+            POLITY_BORDER_CORE_LINEAR,
+            POLITY_BORDER_CORE_WIDTH_PX,
+            &mut out.map_borders,
+            &mut out.globe_borders,
+        );
 
         // 1. Roads & Waterways: layered draw order with cumulative arc phase for seamless dashes.
         let emit_route_layer =
@@ -593,7 +698,7 @@ impl PreparedHumanGlobeGeometry {
             &mut out.globe_waterways,
         );
 
-        // 2. Settlements: draw order Town -> RegionalCenter -> Metropolis so hubs sit on top.
+        // 2. Settlements: draw order Town -> RegionalCenter -> Metropolis -> Capital so capitals sit on top.
         for tier_order in [
             SettlementTier::Town,
             SettlementTier::RegionalCenter,
@@ -620,7 +725,7 @@ impl PreparedHumanGlobeGeometry {
                 ),
             };
             for s in &self.settlements {
-                if s.tier != tier_order {
+                if s.is_capital || s.tier != tier_order {
                     continue;
                 }
                 let dc = s.direction.components();
@@ -640,6 +745,28 @@ impl PreparedHumanGlobeGeometry {
                         shape,
                     });
                 }
+            }
+        }
+        for s in &self.settlements {
+            if !s.is_capital {
+                continue;
+            }
+            let dc = s.direction.components();
+            out.globe_settlements.push(HumanGlobeMarker {
+                position: [dc[0] as f32, dc[1] as f32, dc[2] as f32],
+                radius_px: CAPITAL_MARKER_RADIUS_PX,
+                fill_color: SETTLEMENT_CAPITAL_FILL_LINEAR,
+                outline_color: SETTLEMENT_CAPITAL_OUTLINE_LINEAR,
+                shape: HumanMarkerShape::CapitalStar,
+            });
+            if let Some(projected) = project_unit_direction(projection, dc) {
+                out.map_settlements.push(HumanMapMarker {
+                    position: [projected[0] as f32, projected[1] as f32],
+                    radius_px: CAPITAL_MARKER_RADIUS_PX,
+                    fill_color: SETTLEMENT_CAPITAL_FILL_LINEAR,
+                    outline_color: SETTLEMENT_CAPITAL_OUTLINE_LINEAR,
+                    shape: HumanMarkerShape::CapitalStar,
+                });
             }
         }
 
@@ -869,6 +996,117 @@ fn resolve_wet_ocean_anchors(atlas: &AtlasTerrainSnapshot, cells: &[CellId]) -> 
     }
 
     anchors
+}
+
+/// Extracts M4 international and frontier borders along Voronoi dual edges, chains connected
+/// arcs between triple-junctions/coasts, and applies 1-pass anchored spherical Chaikin smoothing
+/// so political frontiers read cleanly without separating at triple junctions.
+fn build_polity_border_polylines(
+    atlas: &AtlasTerrainSnapshot,
+    civilization: &CivilizationSnapshot,
+) -> Vec<PreparedBorderPolyline> {
+    if civilization.mode() != HumanGeographyMode::Civilization {
+        return Vec::new();
+    }
+    let surface = atlas.surface();
+    let edges = surface.edges();
+    let vertices = surface.vertices();
+    let cell_polity = civilization.cell_polity();
+    let cell_region = civilization.cell_region();
+
+    let mut out = Vec::new();
+    for is_international in [false, true] {
+        let mut border_edges: Vec<(usize, usize)> = Vec::new();
+        let mut adj: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for edge in edges {
+            let u = edge.cells[0].raw() as usize;
+            let v = edge.cells[1].raw() as usize;
+            let pu = cell_polity[u];
+            let pv = cell_polity[v];
+            let matches = if is_international {
+                matches!((pu, pv), (Some(a), Some(b)) if a != b)
+            } else {
+                pu.is_some() != pv.is_some() && cell_region[u].is_some() && cell_region[v].is_some()
+            };
+            if !matches {
+                continue;
+            }
+            let va = edge.vertices[0].raw() as usize;
+            let vb = edge.vertices[1].raw() as usize;
+            let ei = border_edges.len();
+            border_edges.push((va, vb));
+            adj.entry(va).or_default().push((vb, ei));
+            adj.entry(vb).or_default().push((va, ei));
+        }
+        if border_edges.is_empty() {
+            continue;
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable_by_key(|&(_, ei)| ei);
+        }
+        let mut used = vec![false; border_edges.len()];
+        let mut anchors: Vec<usize> = adj
+            .iter()
+            .filter_map(|(&v, list)| (list.len() != 2).then_some(v))
+            .collect();
+        anchors.sort_unstable();
+
+        let trace_chain = |used: &mut [bool], start_v: usize, first_nb: usize, first_ei: usize| {
+            used[first_ei] = true;
+            let mut chain_verts = vec![start_v, first_nb];
+            let mut cur = first_nb;
+            loop {
+                let list = &adj[&cur];
+                if list.len() != 2 || cur == start_v {
+                    break;
+                }
+                let next_opt = list.iter().copied().find(|&(_, ei)| !used[ei]);
+                let Some((nxt, ei)) = next_opt else {
+                    break;
+                };
+                used[ei] = true;
+                chain_verts.push(nxt);
+                cur = nxt;
+            }
+            let raw: Vec<[f64; 3]> = chain_verts
+                .into_iter()
+                .map(|vi| vertices[vi].position.components())
+                .collect();
+            let smooth = anchored_spherical_chaikin(&raw, 1);
+            let points: Vec<UnitVector3> = smooth
+                .into_iter()
+                .filter_map(|p| UnitVector3::new(p[0], p[1], p[2]).ok())
+                .collect();
+            if points.len() >= 2 {
+                Some(PreparedBorderPolyline {
+                    is_international,
+                    points,
+                })
+            } else {
+                None
+            }
+        };
+
+        for &a in &anchors {
+            let nbs = adj[&a].clone();
+            for (nb, ei) in nbs {
+                if !used[ei] {
+                    if let Some(poly) = trace_chain(&mut used, a, nb, ei) {
+                        out.push(poly);
+                    }
+                }
+            }
+        }
+        // Trace any closed pure-degree-2 enclave rings.
+        for (ei, &(va, vb)) in border_edges.iter().enumerate() {
+            if !used[ei] {
+                if let Some(poly) = trace_chain(&mut used, va, vb, ei) {
+                    out.push(poly);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Anchored spherical Chaikin corner-cutting (Chaikin 1974), keeping start and

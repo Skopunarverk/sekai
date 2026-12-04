@@ -1091,6 +1091,7 @@ pub struct SphericalFieldRenderer {
     coastlines_visible: bool,
     rivers_visible: bool,
     isolines_visible: bool,
+    borders_visible: bool,
     roads_visible: bool,
     waterways_visible: bool,
     settlements_visible: bool,
@@ -1109,6 +1110,10 @@ pub struct SphericalFieldRenderer {
     river_globe_instance_count: u32,
     road_map_pipeline: wgpu::RenderPipeline,
     road_globe_pipeline: wgpu::RenderPipeline,
+    border_map_buffer: Option<wgpu::Buffer>,
+    border_map_instance_count: u32,
+    border_globe_buffer: Option<wgpu::Buffer>,
+    border_globe_instance_count: u32,
     road_map_buffer: Option<wgpu::Buffer>,
     road_map_instance_count: u32,
     road_globe_buffer: Option<wgpu::Buffer>,
@@ -1417,6 +1422,7 @@ impl SphericalFieldRenderer {
             coastlines_visible: true,
             rivers_visible: true,
             isolines_visible: false,
+            borders_visible: true,
             roads_visible: true,
             waterways_visible: true,
             settlements_visible: true,
@@ -1431,6 +1437,10 @@ impl SphericalFieldRenderer {
             river_globe_instance_count: 0,
             road_map_pipeline,
             road_globe_pipeline,
+            border_map_buffer: None,
+            border_map_instance_count: 0,
+            border_globe_buffer: None,
+            border_globe_instance_count: 0,
             road_map_buffer: None,
             road_map_instance_count: 0,
             road_globe_buffer: None,
@@ -2206,6 +2216,61 @@ impl SphericalFieldRenderer {
         );
     }
 
+    /// Installs (or replaces) independent M4 political & frontier border segments on both views.
+    pub fn set_human_borders(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &[HumanMapRoadSegment],
+        globe: &[HumanGlobeRoadSegment],
+    ) {
+        let map_instances: Vec<GpuMapOverlayInstance> = map
+            .iter()
+            .map(|seg| GpuMapOverlayInstance {
+                start: seg.start,
+                end: seg.end,
+                color: seg.color,
+                width: seg.width_px,
+                kind: seg.lod_tier as u32,
+                width_vector: [seg.arc_start_rad, 0.0],
+            })
+            .collect();
+        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+            .iter()
+            .map(|seg| GpuGlobeOverlayInstance {
+                start: seg.start,
+                width: seg.width_px,
+                end_or_direction: seg.end,
+                length: seg.arc_start_rad,
+                color: seg.color,
+                kind: seg.lod_tier as u32,
+                width_vector: [0.0; 3],
+            })
+            .collect();
+        (self.border_map_buffer, self.border_map_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Human Map Borders",
+            bytemuck::cast_slice(&map_instances),
+            map_instances.len(),
+        );
+        (self.border_globe_buffer, self.border_globe_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Human Globe Borders",
+            bytemuck::cast_slice(&globe_instances),
+            globe_instances.len(),
+        );
+    }
+
+    /// Drops the display M4 political border instances.
+    pub fn clear_human_borders(&mut self) {
+        self.border_map_buffer = None;
+        self.border_map_instance_count = 0;
+        self.border_globe_buffer = None;
+        self.border_globe_instance_count = 0;
+    }
+
     /// Drops the display M3a waterway instances.
     pub fn clear_human_waterways(&mut self) {
         self.waterway_map_buffer = None;
@@ -2273,14 +2338,16 @@ impl SphericalFieldRenderer {
         self.settlement_globe_instance_count = 0;
     }
 
-    /// Updates independent human-geography layer visibility flags (roads, waterways, settlements, passes).
+    /// Updates independent human-geography layer visibility flags (borders, roads, waterways, settlements, passes).
     pub fn set_human_visibility(
         &mut self,
+        borders: bool,
         roads: bool,
         waterways: bool,
         settlements: bool,
         passes: bool,
     ) {
+        self.borders_visible = borders;
         self.roads_visible = roads;
         self.waterways_visible = waterways;
         self.settlements_visible = settlements;
@@ -2650,6 +2717,15 @@ impl SphericalFieldRenderer {
                     pass.draw(0..6, 0..self.river_map_instance_count);
                 }
                 if let (true, Some(instances)) = (
+                    self.borders_visible && self.border_map_instance_count > 0,
+                    &self.border_map_buffer,
+                ) {
+                    pass.set_pipeline(&self.road_map_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.border_map_instance_count);
+                }
+                if let (true, Some(instances)) = (
                     self.waterways_visible && self.waterway_map_instance_count > 0,
                     &self.waterway_map_buffer,
                 ) {
@@ -2772,6 +2848,15 @@ impl SphericalFieldRenderer {
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.river_globe_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    self.borders_visible && self.border_globe_instance_count > 0,
+                    &self.border_globe_buffer,
+                ) {
+                    pass.set_pipeline(&self.road_globe_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.border_globe_instance_count);
                 }
                 if let (true, Some(instances)) = (
                     self.waterways_visible && self.waterway_globe_instance_count > 0,
@@ -6373,12 +6458,12 @@ mod tests {
                 .unwrap(),
             };
             renderer.prepare_frame(&queue, mode, &uniform).unwrap();
-            renderer.set_human_visibility(false, false, false, false);
+            renderer.set_human_visibility(false, false, false, false, false);
             let none_img = readback_renderer(&device, &queue, &renderer, mode, viewport);
-            renderer.set_human_visibility(true, false, false, false);
+            renderer.set_human_visibility(false, true, false, false, false);
             let roads_img = readback_renderer(&device, &queue, &renderer, mode, viewport);
             assert_ne!(roads_img, none_img, "roads must render in {mode:?}");
-            renderer.set_human_visibility(false, false, true, false);
+            renderer.set_human_visibility(false, false, false, true, false);
             let cities_img = readback_renderer(&device, &queue, &renderer, mode, viewport);
             assert_ne!(cities_img, none_img, "settlements must render in {mode:?}");
         }
@@ -6389,7 +6474,7 @@ mod tests {
             ..map_road
         };
         renderer.set_human_roads(&device, &queue, &[local_map_road], &[]);
-        renderer.set_human_visibility(true, false, false, false);
+        renderer.set_human_visibility(false, true, false, false, false);
         let far_uniform =
             SphericalFrameUniform::for_map(&fixture.packet, MapCamera::default(), viewport)
                 .unwrap();
@@ -6403,7 +6488,7 @@ mod tests {
             SphericalRenderMode::Map,
             viewport,
         );
-        renderer.set_human_visibility(false, false, false, false);
+        renderer.set_human_visibility(false, false, false, false, false);
         let far_none = readback_renderer(
             &device,
             &queue,
@@ -6423,7 +6508,7 @@ mod tests {
         renderer
             .prepare_frame(&queue, SphericalRenderMode::Map, &close_uniform)
             .unwrap();
-        renderer.set_human_visibility(false, false, false, false);
+        renderer.set_human_visibility(false, false, false, false, false);
         let close_none = readback_renderer(
             &device,
             &queue,
@@ -6431,7 +6516,7 @@ mod tests {
             SphericalRenderMode::Map,
             viewport,
         );
-        renderer.set_human_visibility(true, false, false, false);
+        renderer.set_human_visibility(false, true, false, false, false);
         let close_local = readback_renderer(
             &device,
             &queue,

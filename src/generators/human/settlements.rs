@@ -13,13 +13,14 @@ use crate::world::human::constants::{
     SETTLEMENT_RADIUS_SCALE_MAX, SETTLEMENT_RADIUS_SCALE_MIN,
 };
 use crate::world::human::{
-    evaluate_cell_habitability_from_atlas, is_major_landmass, HabitatSnapshot, RouteCitySeed,
+    evaluate_cell_habitability_from_atlas, is_major_landmass, CivilizationSnapshot, CultureId,
+    HabitatSnapshot, HumanGeographyMode, PolityId, RouteCitySeed,
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::spatial::SphericalSurfaceSnapshot;
 use crate::world::CellId;
 
-/// Intermediate M2-A settlement selection result fed into M2-B routing and M2-C classification.
+/// Intermediate M2-A/M4 settlement selection result fed into M2-B routing and M2-C classification.
 #[derive(Debug, Clone)]
 pub(crate) struct PlacedSettlements {
     /// Decoupled route-engine city seeds (`cell`, `catchment_weight`, `is_major`).
@@ -30,12 +31,24 @@ pub(crate) struct PlacedSettlements {
     pub is_natural_harbor: Vec<bool>,
     /// Whether each placed settlement coincides with an M1 mountain pass.
     pub is_pass_town: Vec<bool>,
+    /// Whether each placed settlement is an M4 sovereign polity capital.
+    pub is_capital: Vec<bool>,
+    /// M4 ecological culture owning each settlement's cell (`None` in Geographic mode).
+    pub culture_id: Vec<Option<CultureId>>,
+    /// M4 sovereign polity governing each settlement's cell (`None` for stateless/Geographic).
+    pub polity_id: Vec<Option<PolityId>>,
 }
 
-/// Generates M2-A settlements, catchment weights, and major hubs on truth layer T.
+/// Generates M2-A/M4 settlements, catchment weights, and major hubs on truth layer T.
+///
+/// In [`HumanGeographyMode::Geographic`], all habitable dry land is eligible.
+/// In [`HumanGeographyMode::Civilization`], polity capitals are anchored first as guaranteed
+/// `is_major` hubs, and remaining settlements are strictly restricted to culture-settled cells
+/// (`civilization.cell_culture()[cell].is_some()`), preserving uninhabited wilderness margins.
 pub(crate) fn place_settlements(
     atlas: &AtlasTerrainSnapshot,
     habitat: &HabitatSnapshot,
+    civilization: &CivilizationSnapshot,
     root_seed: u64,
     cancellation: &BuildCancellation,
 ) -> Result<PlacedSettlements, ()> {
@@ -90,6 +103,11 @@ pub(crate) fn place_settlements(
         cursor[v] += 1;
     }
 
+    let civ_active = civilization.mode() == HumanGeographyMode::Civilization;
+    let cell_culture = civilization.cell_culture();
+    let cell_polity = civilization.cell_polity();
+    let cell_allowed = |i: usize| -> bool { !civ_active || cell_culture[i].is_some() };
+
     // Include isolated habitable islands (no traversable land edges, yet habitable dry land).
     let mut cell_component = vec![u32::MAX; n];
     let mut comp_areas_km2: Vec<f64> = Vec::new();
@@ -110,7 +128,7 @@ pub(crate) fn place_settlements(
         while let Some(u) = queue.pop_front() {
             area_km2 += cells[u].area.get() / 1_000_000.0;
             let hu = hab[u];
-            if hu >= SETTLEMENT_MIN_HABITABILITY {
+            if hu >= SETTLEMENT_MIN_HABITABILITY && cell_allowed(u) {
                 let better = match best {
                     None => true,
                     Some((best_u, best_h)) => hu > best_h || (hu == best_h && u < best_u),
@@ -133,10 +151,10 @@ pub(crate) fn place_settlements(
         comp_best_candidate.push(best);
     }
 
-    // Build sorted candidate list: (H * jitter desc, cell_id asc).
+    // Build sorted candidate list: (H * jitter desc, cell_id asc), honoring settled_mask in M4.
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     for (i, &h) in hab.iter().enumerate() {
-        if h >= SETTLEMENT_MIN_HABITABILITY {
+        if h >= SETTLEMENT_MIN_HABITABILITY && cell_allowed(i) {
             let score = f64::from(h) * deterministic_jitter(root_seed, i as u64);
             candidates.push((i, score));
         }
@@ -148,10 +166,43 @@ pub(crate) fn place_settlements(
     let mut nearest_city_dist = vec![f64::INFINITY; n];
     let mut city_cells: Vec<usize> = Vec::new();
     let mut is_city_cell = vec![false; n];
+    let mut is_capital_cell = vec![false; n];
     let mut comp_has_city = vec![false; comp_areas_km2.len()];
     let mut dijkstra_heap: BinaryHeap<MinDistState> = BinaryHeap::new();
     let mut local_dist = vec![f64::INFINITY; n];
     let mut touched = Vec::new();
+
+    // In M4 civilization mode, unconditionally anchor all polity capitals first so their
+    // exclusion disks shape surrounding town spacing cleanly.
+    if civ_active {
+        for pol in civilization.polities() {
+            let cell_idx = pol.capital_cell.raw() as usize;
+            if is_city_cell[cell_idx] {
+                continue;
+            }
+            let r_i = settlement_spacing_radius_km(hab[cell_idx]);
+            accept_city(
+                cell_idx,
+                r_i,
+                max_radius_km,
+                &adj_offsets,
+                &adj_nb,
+                &adj_km,
+                &mut blocked,
+                &mut nearest_city_dist,
+                &mut local_dist,
+                &mut touched,
+                &mut dijkstra_heap,
+            );
+            is_city_cell[cell_idx] = true;
+            is_capital_cell[cell_idx] = true;
+            city_cells.push(cell_idx);
+            let cid = cell_component[cell_idx];
+            if cid != u32::MAX {
+                comp_has_city[cid as usize] = true;
+            }
+        }
+    }
 
     for &(cell_idx, _) in &candidates {
         if cancellation.is_cancelled() {
@@ -217,6 +268,7 @@ pub(crate) fn place_settlements(
             continue;
         }
         if hab[idx] >= PASS_TOWN_MIN_HABITABILITY
+            && cell_allowed(idx)
             && nearest_city_dist[idx] >= PASS_TOWN_MIN_SPACING_KM
         {
             accept_city(
@@ -261,6 +313,14 @@ pub(crate) fn place_settlements(
     }
 
     let mut is_major = vec![false; city_count];
+    let mut is_capital = vec![false; city_count];
+    for (city_id, &cell_idx) in city_cells.iter().enumerate() {
+        if is_capital_cell[cell_idx] {
+            is_capital[city_id] = true;
+            // Every sovereign capital serves as a Round-1 trunk backbone hub.
+            is_major[city_id] = true;
+        }
+    }
     for (cid, cities_in_comp) in comp_cities.iter().enumerate() {
         let n_b = cities_in_comp.len();
         if !is_major_landmass(n_b) {
@@ -281,12 +341,19 @@ pub(crate) fn place_settlements(
                 .then_with(|| city_cells[a].cmp(&city_cells[b]))
         });
 
-        let mut selected: Vec<usize> = Vec::with_capacity(target_k);
+        let mut selected: Vec<usize> = cities_in_comp
+            .iter()
+            .copied()
+            .filter(|&ci| is_major[ci])
+            .collect();
         // Use spherical geodesic separation between cell centroids for continental hub dispersion.
         let radius_km = surface.radius().get() / 1_000.0;
         for &cand in &ranked {
             if selected.len() >= target_k {
                 break;
+            }
+            if is_major[cand] {
+                continue;
             }
             let cand_dir = cells[city_cells[cand]].centroid;
             let too_close = selected.iter().any(|&other| {
@@ -311,10 +378,12 @@ pub(crate) fn place_settlements(
         }
     }
 
-    // Build final RouteCitySeeds and harbor/pass metadata using SSOT cell evaluator.
+    // Build final RouteCitySeeds and harbor/pass/civilization metadata using SSOT cell evaluator.
     let mut seeds = Vec::with_capacity(city_count);
     let mut is_natural_harbor = Vec::with_capacity(city_count);
     let mut is_pass_town = Vec::with_capacity(city_count);
+    let mut culture_id = Vec::with_capacity(city_count);
+    let mut polity_id = Vec::with_capacity(city_count);
     for (city_id, &cell_idx) in city_cells.iter().enumerate() {
         let cell = CellId::from_raw(cell_idx as u32);
         let harbor = evaluate_cell_habitability_from_atlas(atlas, cell)
@@ -326,6 +395,8 @@ pub(crate) fn place_settlements(
         });
         is_natural_harbor.push(harbor);
         is_pass_town.push(pass_cell_mask[cell_idx]);
+        culture_id.push(cell_culture[cell_idx]);
+        polity_id.push(cell_polity[cell_idx]);
     }
 
     Ok(PlacedSettlements {
@@ -333,6 +404,9 @@ pub(crate) fn place_settlements(
         city_component,
         is_natural_harbor,
         is_pass_town,
+        is_capital,
+        culture_id,
+        polity_id,
     })
 }
 

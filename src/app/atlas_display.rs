@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
 use crate::engine::{BuildOutcome, PreparedArtifact};
-use crate::generators::human::{HabitatArtifact, SettlementRouteArtifact};
+use crate::generators::human::{CivilizationArtifact, HabitatArtifact, SettlementRouteArtifact};
 use crate::generators::natural::{AtlasMetallogenicEnvArtifact, AtlasTerrainArtifact};
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
@@ -16,7 +16,8 @@ use crate::view::{
 use crate::world::fields::{FieldId, FieldRegistry, FieldRegistryBuilder, ValueRange};
 use crate::world::human::{
     habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas,
-    HabitatSnapshot, SettlementRouteSnapshot, HABITABILITY_DISPLAY_MAX,
+    CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, SettlementRouteSnapshot,
+    HABITABILITY_DISPLAY_MAX,
 };
 use crate::world::natural::atlas_terrain::{
     atlas_climate_face_resolution, atlas_climate_model_profile,
@@ -35,6 +36,7 @@ pub struct AtlasFieldDocument {
     artifact: PreparedArtifact<AtlasTerrainArtifact>,
     metallogenic_env: PreparedArtifact<AtlasMetallogenicEnvArtifact>,
     habitat: Arc<HabitatArtifact>,
+    civilization: Arc<CivilizationArtifact>,
     settlement_routes: Arc<SettlementRouteArtifact>,
     human_geometry: PreparedHumanGlobeGeometry,
     land_route_cost_display: Vec<f32>,
@@ -63,6 +65,10 @@ impl AtlasFieldDocument {
             .artifacts
             .get::<HabitatArtifact>()
             .map_err(|e| e.to_string())?;
+        let civilization = outcome
+            .artifacts
+            .get::<CivilizationArtifact>()
+            .map_err(|e| e.to_string())?;
         let settlement_routes = outcome
             .artifacts
             .get::<SettlementRouteArtifact>()
@@ -72,13 +78,18 @@ impl AtlasFieldDocument {
             .snapshot()
             .validate_against(snapshot)
             .map_err(|e| e.to_string())?;
-        settlement_routes
+        civilization
             .snapshot()
             .validate_against(snapshot, habitat.snapshot())
+            .map_err(|e| e.to_string())?;
+        settlement_routes
+            .snapshot()
+            .validate_against(snapshot, habitat.snapshot(), civilization.snapshot())
             .map_err(|e| e.to_string())?;
         let human_geometry = PreparedHumanGlobeGeometry::build(
             snapshot,
             habitat.snapshot(),
+            civilization.snapshot(),
             settlement_routes.snapshot(),
         );
         let land_route_cost_display = habitat.snapshot().finite_land_route_cost_display();
@@ -133,6 +144,7 @@ impl AtlasFieldDocument {
             artifact,
             metallogenic_env,
             habitat,
+            civilization,
             settlement_routes,
             human_geometry,
             land_route_cost_display,
@@ -167,7 +179,11 @@ impl AtlasFieldDocument {
     pub fn habitat(&self) -> &HabitatSnapshot {
         self.habitat.snapshot()
     }
-    /// Returns the bound M2 settlements and tiered macro road-network snapshot.
+    /// Returns the bound M4 civilization snapshot (natural regions, cultures, polities).
+    pub fn civilization(&self) -> &CivilizationSnapshot {
+        self.civilization.snapshot()
+    }
+    /// Returns the bound M2/M3a/M4 settlements and tiered macro route-network snapshot.
     pub fn settlement_routes(&self) -> &SettlementRouteSnapshot {
         self.settlement_routes.snapshot()
     }
@@ -361,6 +377,20 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 .size(11.5),
             );
             ui.end_row();
+            let civ = document.civilization();
+            label_col(ui, "自然州 / 文化 / 政权");
+            let civ_text = if civ.mode().is_civilization() {
+                format!(
+                    "{} / {} / {}",
+                    civ.regions().len(),
+                    civ.cultures().len(),
+                    civ.polities().len()
+                )
+            } else {
+                "纯地理模式（未启用）".to_owned()
+            };
+            ui.label(egui::RichText::new(civ_text).monospace().size(11.5));
+            ui.end_row();
         });
     ui.add_space(2.0);
     ui.collapsing(text::ATLAS_SOURCE_DETAILS_LABEL, |ui| {
@@ -498,6 +528,24 @@ pub(super) fn show_author_controls(
         })
         .response
         .on_hover_text(text::ATLAS_PERFORMANCE_HINT);
+    let human_mode_label = |mode: HumanGeographyMode| match mode {
+        HumanGeographyMode::Civilization => "文明政权（M4 · 州·文化·政权）",
+        HumanGeographyMode::Geographic => "纯地理（M2/M3 · 全域宜居）",
+    };
+    egui::ComboBox::from_label("人文生成模式")
+        .selected_text(human_mode_label(inputs.human_mode))
+        .show_ui(ui, |ui| {
+            for mode in [
+                HumanGeographyMode::Civilization,
+                HumanGeographyMode::Geographic,
+            ] {
+                ui.selectable_value(&mut inputs.human_mode, mode, human_mode_label(mode));
+            }
+        })
+        .response
+        .on_hover_text(
+            "文明政权模式先构自然州、气候约束文化圈与距都衰减政权，以无人荒野留白、国都主干官道与国界阻力驱动聚落和路网；纯地理模式仅依物理宜居度全域生成。",
+        );
     ui.collapsing(text::ATLAS_AUTHOR_DETAILS_LABEL, |ui| {
         ui.weak(text::ATLAS_AUTHOR_HINT);
         let p = &mut inputs.atlas_shape;

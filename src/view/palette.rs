@@ -121,6 +121,44 @@ pub const SETTLEMENT_TOWN_FILL_LINEAR: [f32; 4] = [0.85, 0.80, 0.70, 0.88];
 /// Linear-space outline color for M2 `Town` markers.
 pub const SETTLEMENT_TOWN_OUTLINE_LINEAR: [f32; 4] = [0.12, 0.10, 0.08, 0.82];
 
+/// Linear-space medallion fill color for M4 sovereign `Capital` star emblems (classic cartographic crimson).
+pub const SETTLEMENT_CAPITAL_FILL_LINEAR: [f32; 4] = [0.76, 0.11, 0.10, 0.99];
+/// Linear-space outline & rim color for M4 `Capital` emblems (deep editorial ink).
+pub const SETTLEMENT_CAPITAL_OUTLINE_LINEAR: [f32; 4] = [0.05, 0.02, 0.02, 0.99];
+
+/// Linear-space outer halo casing for M4 international political borders (crisp warm parchment lift).
+pub const POLITY_BORDER_CASING_LINEAR: [f32; 4] = [0.97, 0.94, 0.86, 0.74];
+/// Linear-space core stroke for M4 international borders between two sovereign polities (crisp imperial plum-ink).
+pub const POLITY_BORDER_CORE_LINEAR: [f32; 4] = [0.11, 0.02, 0.08, 0.98];
+/// Linear-space dashed stroke for M4 state-to-tribal frontier borders (crisp umber-ink).
+pub const FRONTIER_BORDER_LINEAR: [f32; 4] = [0.18, 0.10, 0.08, 0.86];
+
+/// Curated 16-slot editorial atlas political palette (linear light) for Welsh-Powell graph-colored
+/// M4 polities, cultures, and natural regions (inspired by Times Atlas & National Geographic
+/// political-physical tints: distinct, clean hues that stay legible over shaded elevation relief).
+pub const POLITY_ATLAS_PALETTE: [[f32; 3]; 16] = [
+    [0.82, 0.16, 0.15], // 0: Coral Vermilion
+    [0.10, 0.34, 0.78], // 1: Adriatic Cobalt
+    [0.14, 0.58, 0.22], // 2: Meadow Emerald
+    [0.86, 0.56, 0.06], // 3: Sunlit Gold
+    [0.42, 0.16, 0.72], // 4: Royal Amethyst
+    [0.06, 0.56, 0.54], // 5: Aegean Turquoise
+    [0.86, 0.30, 0.08], // 6: Tangerine Ochre
+    [0.76, 0.14, 0.44], // 7: Rose Magenta
+    [0.18, 0.24, 0.82], // 8: Periwinkle Indigo
+    [0.46, 0.66, 0.08], // 9: Chartreuse Lime
+    [0.08, 0.50, 0.34], // 10: Jade Verdigris
+    [0.72, 0.09, 0.20], // 11: Crimson Berry
+    [0.14, 0.50, 0.82], // 12: Cerulean Azure
+    [0.78, 0.44, 0.14], // 13: Warm Amber
+    [0.58, 0.22, 0.68], // 14: Orchid Lavender
+    [0.12, 0.64, 0.68], // 15: Baltic Cyan
+];
+
+/// Subtle warm parchment-stone tint (linear light) marking settled stateless tribal frontiers
+/// inside the M4 `Polities` composite overlay so tribal lands read distinctly from uninhabited wilderness.
+pub const POLITY_TRIBAL_FRONTIER_TINT_LINEAR: [f32; 3] = [0.68, 0.62, 0.52];
+
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,
 /// and semantic domain accents.
 ///

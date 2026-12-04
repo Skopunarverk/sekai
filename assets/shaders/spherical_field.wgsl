@@ -665,6 +665,21 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
     }
 
+    if input.shape == 4u {
+        // Shape 4: M4 sovereign polity Capital medallion (dark rim, crimson disc, bright golden 5-point star).
+        let outer_border = smoothstep(0.76 - aa, 0.76 + aa, r);
+        // Polar 5-pointed star SDF centered in uv (points upward at -y in screen space).
+        let angle = atan2(input.uv.x, -input.uv.y);
+        let sector = 1.25663706; // 2*pi / 5
+        let local_a = abs(angle - sector * floor(angle / sector + 0.5));
+        let star_r = 0.64 / (cos(local_a) + 1.18 * sin(local_a));
+        let star_mask = 1.0 - smoothstep(star_r - aa, star_r + aa, r);
+        let star_gold = vec4<f32>(1.00, 0.90, 0.42, 1.0);
+        let disc_color = mix(input.fill_color, input.outline_color, outer_border);
+        let base_color = mix(disc_color, star_gold, star_mask * (1.0 - outer_border));
+        return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
+    }
+
     // Shape 3: Town soft dot with rotation-invariant shader-side zoom fade (M2),
     // synchronized with Local feeder roads via view_px_per_rad().
     let px_per_rad = view_px_per_rad();
@@ -749,10 +764,19 @@ fn expanded_road_vertex(
         lod_alpha = smoothstep(280.0, 500.0, px_per_rad);
         width_scale = mix(1.0, 1.32, zoom_t);
         dash_style = 2u;
-    } else {
+    } else if lod_tier == 6u {
         lod_alpha = 1.0;
         width_scale = mix(1.0, 1.35, zoom_t);
         dash_style = 3u;
+    } else if lod_tier == 7u {
+        // M4 international political border: always visible crisp solid line.
+        lod_alpha = 1.0;
+        width_scale = mix(1.0, 1.45, zoom_t);
+    } else {
+        // M4 state-to-tribal frontier border: always visible dashed line.
+        lod_alpha = 1.0;
+        width_scale = mix(1.0, 1.35, zoom_t);
+        dash_style = 4u;
     }
     if lod_alpha <= 0.001 {
         return clipped_road(base_color);
@@ -881,6 +905,9 @@ fn fs_road(input: RoadOutput) -> @location(0) vec4<f32> {
         } else if input.dash_style == 3u {
             period = 7.5;
             duty = 4.8;
+        } else if input.dash_style == 4u {
+            period = 9.0;
+            duty = 4.6;
         }
         let s = input.dash_phase_px + input.local_px.x;
         let phase = s - period * floor(s / period);

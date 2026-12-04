@@ -252,11 +252,17 @@ pub enum CompositeOverlayLayer {
     SshAnomaly,
     /// Cell-to-neighbor terrain slope (°, land only).
     TerrainSlope,
+    /// M4 sovereign polities territorial tint (land only, graph-colored).
+    Polities,
+    /// M4 ecological culture spheres tint (land only, graph-colored).
+    Cultures,
+    /// M4 natural geographic regions mosaic tint (land only).
+    NaturalRegions,
 }
 
 impl CompositeOverlayLayer {
     /// Stable UI presentation order for the multi-select translucent overlay bar.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::Temperature,
         Self::Precipitation,
         Self::Koppen,
@@ -273,6 +279,9 @@ impl CompositeOverlayLayer {
         Self::SstAnomaly,
         Self::SshAnomaly,
         Self::TerrainSlope,
+        Self::Polities,
+        Self::Cultures,
+        Self::NaturalRegions,
     ];
 
     /// Short Chinese label for toolbar pills and the hover inspector.
@@ -294,6 +303,9 @@ impl CompositeOverlayLayer {
             Self::SstAnomaly => "海温异常",
             Self::SshAnomaly => "海面高度",
             Self::TerrainSlope => "地形坡度",
+            Self::Polities => "政权疆界",
+            Self::Cultures => "文化圈",
+            Self::NaturalRegions => "自然州",
         }
     }
 
@@ -320,6 +332,9 @@ impl CompositeOverlayLayer {
                 | Self::Runoff
                 | Self::OrographicRain
                 | Self::TerrainSlope
+                | Self::Polities
+                | Self::Cultures
+                | Self::NaturalRegions
         )
     }
 

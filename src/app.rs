@@ -1180,6 +1180,7 @@ impl<'de> serde::Deserialize<'de> for TemplateApp {
                     tectonic_spec: wire.tectonic_spec.unwrap_or(defaults.tectonic_spec),
                     relief_spec: wire.relief_spec.unwrap_or(defaults.relief_spec),
                     geologic_spec: wire.geologic_spec.unwrap_or(defaults.geologic_spec),
+                    human_mode: defaults.human_mode,
                     mineral_catalog: defaults.mineral_catalog,
                 }
             }
@@ -1374,11 +1375,12 @@ impl TemplateApp {
         run_spherical_world_build(
             SphericalWorldBuildRequest {
                 root_seed: RootSeed::new(inputs.world_seed),
-                target: SphericalWorldBuildTarget::CivAtlas(
-                    inputs
+                target: SphericalWorldBuildTarget::CivAtlas {
+                    terrain: inputs
                         .atlas_request()
                         .map_err(|e| SphericalPresentationError::Atlas(e.to_string()))?,
-                ),
+                    human_mode: inputs.human_mode,
+                },
                 formation: inputs.formation_spec.clone(),
                 tectonic: inputs.tectonic_spec.clone(),
                 relief: inputs.relief_spec.clone(),
@@ -1883,6 +1885,7 @@ impl TemplateApp {
         render_state: &RenderState,
     ) {
         let Some(atlas_doc) = presentation.document().atlas() else {
+            renderer.clear_human_borders();
             renderer.clear_human_roads();
             renderer.clear_human_waterways();
             renderer.clear_human_settlements();
@@ -1892,6 +1895,12 @@ impl TemplateApp {
         let primitives = atlas_doc
             .human_geometry()
             .project_for_view(presentation.map().projection());
+        renderer.set_human_borders(
+            &render_state.device,
+            &render_state.queue,
+            &primitives.map_borders,
+            &primitives.globe_borders,
+        );
         renderer.set_human_roads(
             &render_state.device,
             &render_state.queue,
@@ -2162,6 +2171,7 @@ impl TemplateApp {
                 relief_spec,
                 geologic_spec,
                 mineral_catalog: _,
+                human_mode,
             } = inputs;
             let root_seed = RootSeed::new(world_seed);
             let mut stage_cache = stage_cache;
@@ -2171,9 +2181,10 @@ impl TemplateApp {
                     .as_ref()
                     .map(|o| o.span(BuildPhase::InputAndSurface, Some(1)));
                 let target = match pipeline {
-                    WorldPipeline::CivAtlas => SphericalWorldBuildTarget::CivAtlas(
-                        atlas_request.map_err(|e| e.to_string())?,
-                    ),
+                    WorldPipeline::CivAtlas => SphericalWorldBuildTarget::CivAtlas {
+                        terrain: atlas_request.map_err(|e| e.to_string())?,
+                        human_mode,
+                    },
                     WorldPipeline::Formation => {
                         let (geometry, slot) = take_formation_geometry(
                             formation_geometry.take(),

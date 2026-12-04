@@ -1431,13 +1431,27 @@ mod tests {
                 }
             })
             .collect();
-        let port_b = (1..n)
-            .find(|&c| !ring1.contains(&c))
-            .expect("distant island cell");
+        // Pick a deterministic ring-2 island cell separated from `port_a` by one ring-1
+        // land blocker cell, staying well inside `SEA_MAX_RAW_COST_KM`.
+        let mut ring1_sorted: Vec<usize> = ring1.iter().copied().collect();
+        ring1_sorted.sort_unstable();
+        let blocker = ring1_sorted[0];
+        let port_b = cells[blocker]
+            .boundary_edges
+            .iter()
+            .filter_map(|&eid| {
+                let e = &edges[eid.raw() as usize];
+                let nb = if e.cells[0].raw() as usize == blocker {
+                    e.cells[1].raw() as usize
+                } else {
+                    e.cells[0].raw() as usize
+                };
+                (nb != port_a && !ring1.contains(&nb)).then_some(nb)
+            })
+            .min()
+            .expect("ring-2 island cell across blocker");
         nav_ocean[port_a] = false;
         nav_ocean[port_b] = false;
-        // Also turn one ring1 cell into a land isthmus blocker to assert sea routes never cross it.
-        let blocker = *ring1.iter().next().expect("ring1 blocker");
         nav_ocean[blocker] = false;
 
         let mut land_edge_cost = vec![f32::INFINITY; m];
