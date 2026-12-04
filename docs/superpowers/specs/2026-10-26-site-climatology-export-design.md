@@ -534,3 +534,32 @@ sekai 重新生成导致下列任一身份变化时，必须重新导出；Voxim
 `../plans/2026-11-01-integration-validation.md`。
 
 本轮未接管用户鼠标，也未替代用户的实际面板/文件验收；浏览器交互和 Voxim 导入仍未验收。
+
+## 14. 修订 R3：V3 规则空间网格导出与 UI 接入（2026-12-03）
+
+本修订在完全保留 V2 单站点导出（`SITE_CLIMATOLOGY_SCHEMA_VERSION`，不序列化 `spatial_grid` 键）的基础上，新增可选的 V3 规则空间网格导出（`SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION`），供需要在游戏坐标 `(x_m, z_m)` 上读取区域气候空间梯度的下游消费者使用。
+
+### 14.1 几何投影与核聚合（出处与常量）
+
+- **球面逆投影**：网格节点 `x_m, z_m ∈ [-half_extent_m, +half_extent_m]` 经 `SiteFootprint::planet_direction_for_game_offset`（`gnomonic_inverse`，Snyder 1987 USGS PP 1395 §22）映射回球面单位方向与当地经纬度 `(lat_deg, lon_deg)`。
+- **测地高斯核聚合**：以发布真值层 Voronoi 格元为唯一数据来源，按面积加权测地高斯核平滑聚合：
+  - 核宽 `sigma_m = SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS * climate_grid_spacing_m`（半气候格距连续重构尺度，消除跨格阶跃且不抹平已解析天气尺度梯度）；
+  - 截断半径 `cutoff_m = SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS * sigma_m`（二维各向同性高斯尾权重约 `2.2e-3`，避免整球扫描）；
+  - 网格轴长范围：`MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM`，UI 默认 `DEFAULT_SITE_CLIMATOLOGY_GRID_DIM`。
+  - 全部常量归 `src/world/natural/site_climatology.rs` 单点定义（SSOT），`lapse_rate_c_per_m` 直接引用 `CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M`（U.S. Standard Atmosphere 1976）。
+- **节点当地风向投影**：每个节点在自身球面方向 `dir` 的地理切面基底 `canonical_east_north_basis(dir)` 上投影 3D 风矢量（方法标识 `tangent_vector_onto_node_east_north_v1`），消除大跨度高纬区沿锚点单一基底投影的经线收敛偏角。
+
+### 14.2 能力降级与未解析尺度声明
+
+- **单层模型引导风**：`SiteClimatologyGridMonth` 显式提供 `steering_wind_en_m_s: Option<[f64; 2]>`。分层气候（如 `C2LayeredV1`）输出上层风矢量；无上层的单层模型（如 `DiagnosticSeasonalV1`、`C1SingleLayerV1`）输出 `null`，与顶层 `capabilities` 中的 `SteeringFlow`（`available_with_substitute` / `near_surface_wind`）严格对应，不静默混淆上层风与近地面风。
+- **未解析尺度标志**：`SiteClimatologyGrid::sub_grid_interpolated` 在请求区域边长小于当前气候格距（`footprint.expanded()`）时置为 `true`，明确告知下游与 UI：节点差异来自粗气候真值的平滑核插值，不是微气候解析结果。
+
+### 14.3 UI 接入与用户验收步骤
+
+- 入口：`src/app/site_climatology.rs`（文案归 `src/ui/field/localization.rs`）。
+- 面板在「站点气候」区域参数中提供「导出格式」切换（`V2 单站点` / `V3 空间网格`）；切至 V3 后显示 `nx`、`nz` 控件（会话保留）、节点年均温与降水范围摘要、以及小足迹下的 `SITE_GRID_SUBGRID_HINT` 提示。
+- 用户验证步骤：
+  1. `cargo run --release --bin sekai`，用默认 Civ Atlas 草稿/标准档生成世界。
+  2. 打开「站点气候」面板，在地图选点或点「推荐锚点 → 使用」，默认处于「V2 单站点」，确认导出指纹与 12 个月表格正常。
+  3. 切换导出格式为「V3 空间网格」，调整 `nx`、`nz`（如 `5×5`），确认面板展示节点数、核宽与温/降水范围，且当请求区域小于气候格距时显示平滑插值提示，导出指纹随模式与维数变化。
+  4. 点击「导出」，确认写入 JSON 中 `schema_version` 为 `3`、包含 `spatial_grid.nodes`，且在单层诊断气候下各节点月项的 `steering_wind_en_m_s` 为 `null`。

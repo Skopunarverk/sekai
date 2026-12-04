@@ -9,20 +9,23 @@
 use crate::app::SphericalFormationFieldDocument;
 use crate::app::SphericalWorldFieldDocument;
 use crate::generators::natural::{
-    recommend_site_anchors, sample_site_climatology, SiteAnchorCandidate, SiteClimatologyInputs,
-    SiteFootprint,
+    recommend_site_anchors, sample_site_climatology, sample_site_climatology_grid,
+    SiteAnchorCandidate, SiteClimatologyInputs, SiteFootprint,
 };
 use crate::ui::field::localization::{
     site_capability_label, site_capability_reason_label, SITE_CLIMATOLOGY_HEADING,
-    SITE_EXPORT_LABEL, SITE_FINGERPRINT_LABEL, SITE_FORMATION_ONLY_HINT, SITE_HALF_EXTENT_LABEL,
+    SITE_EXPORT_LABEL, SITE_EXPORT_MODE_GRID_LABEL, SITE_EXPORT_MODE_LABEL,
+    SITE_EXPORT_MODE_SINGLE_LABEL, SITE_FINGERPRINT_LABEL, SITE_FORMATION_ONLY_HINT,
+    SITE_GRID_NX_LABEL, SITE_GRID_NZ_LABEL, SITE_GRID_SUBGRID_HINT, SITE_HALF_EXTENT_LABEL,
     SITE_HEADING_LABEL, SITE_MONTH_COLUMNS, SITE_NO_ANCHOR_HINT, SITE_NO_CANDIDATE_HINT,
     SITE_RECOMMEND_LABEL, SITE_SCALE_LABEL, SITE_UNAVAILABLE_LABEL, SITE_USE_CANDIDATE_LABEL,
     SITE_USE_SELECTION_LABEL,
 };
 use crate::view::SelectedSurfaceEntity;
 use crate::world::natural::{
-    site_climatology_fingerprint, SiteAvailability, SiteClimatology, SiteClimatologySource,
-    SiteRegion, QINGLAN_HALF_EXTENT_M,
+    site_climatology_fingerprint, SiteAvailability, SiteClimatology, SiteClimatologyGrid,
+    SiteClimatologySource, SiteRegion, DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
+    MAX_SITE_CLIMATOLOGY_GRID_DIM, MIN_SITE_CLIMATOLOGY_GRID_DIM, QINGLAN_HALF_EXTENT_M,
 };
 use crate::world::spatial::UnitVector3;
 use crate::world::CellId;
@@ -41,6 +44,7 @@ struct RegionInputs {
     heading_deg: f64,
     scale: f64,
     half_extent_m: f64,
+    spatial_grid: Option<(usize, usize)>,
 }
 
 struct SampledSite {
@@ -58,6 +62,9 @@ pub(crate) struct SiteClimatologyPanel {
     heading_deg: f64,
     scale: f64,
     half_extent_m: f64,
+    export_spatial_grid: bool,
+    grid_nx: usize,
+    grid_nz: usize,
     anchor: Option<CellId>,
     candidates: Option<Vec<SiteAnchorCandidate>>,
     sampled: Option<Result<SampledSite, String>>,
@@ -71,6 +78,9 @@ impl Default for SiteClimatologyPanel {
             heading_deg: 0.0,
             scale: 1.0,
             half_extent_m: QINGLAN_HALF_EXTENT_M,
+            export_spatial_grid: false,
+            grid_nx: DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
+            grid_nz: DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
             anchor: None,
             candidates: None,
             sampled: None,
@@ -141,8 +151,11 @@ fn sample(
         region_inputs.half_extent_m,
     )
     .map_err(|error| error.to_string())?;
-    let export = sample_site_climatology(&query, &region, source(world))
-        .map_err(|error| error.to_string())?;
+    let export = match region_inputs.spatial_grid {
+        Some((nx, nz)) => sample_site_climatology_grid(&query, &region, source(world), nx, nz),
+        None => sample_site_climatology(&query, &region, source(world)),
+    }
+    .map_err(|error| error.to_string())?;
     let footprint = SiteFootprint::new(&query, &region).map_err(|error| error.to_string())?;
     let bytes = export.to_json_bytes();
     let fingerprint_hex = blake3::Hash::from(site_climatology_fingerprint(&bytes))
@@ -171,6 +184,9 @@ impl SiteClimatologyPanel {
                 heading_deg: self.heading_deg,
                 scale: self.scale,
                 half_extent_m: self.half_extent_m,
+                export_spatial_grid: self.export_spatial_grid,
+                grid_nx: self.grid_nx,
+                grid_nz: self.grid_nz,
                 ..Self::default()
             };
         }
@@ -182,6 +198,12 @@ impl SiteClimatologyPanel {
             heading_deg: self.heading_deg,
             scale: self.scale,
             half_extent_m: self.half_extent_m,
+            spatial_grid: self.export_spatial_grid.then_some((
+                self.grid_nx
+                    .clamp(MIN_SITE_CLIMATOLOGY_GRID_DIM, MAX_SITE_CLIMATOLOGY_GRID_DIM),
+                self.grid_nz
+                    .clamp(MIN_SITE_CLIMATOLOGY_GRID_DIM, MAX_SITE_CLIMATOLOGY_GRID_DIM),
+            )),
         })
     }
 
@@ -274,6 +296,36 @@ impl SiteClimatologyPanel {
                         .speed(64.0),
                 );
                 ui.end_row();
+                ui.label(SITE_EXPORT_MODE_LABEL);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.export_spatial_grid,
+                        false,
+                        SITE_EXPORT_MODE_SINGLE_LABEL,
+                    );
+                    ui.selectable_value(
+                        &mut self.export_spatial_grid,
+                        true,
+                        SITE_EXPORT_MODE_GRID_LABEL,
+                    );
+                });
+                ui.end_row();
+                if self.export_spatial_grid {
+                    ui.label(SITE_GRID_NX_LABEL);
+                    ui.add(
+                        egui::DragValue::new(&mut self.grid_nx)
+                            .range(MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM)
+                            .speed(1.0),
+                    );
+                    ui.end_row();
+                    ui.label(SITE_GRID_NZ_LABEL);
+                    ui.add(
+                        egui::DragValue::new(&mut self.grid_nz)
+                            .range(MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM)
+                            .speed(1.0),
+                    );
+                    ui.end_row();
+                }
             });
         let selected_cell = match selection {
             Some(SelectedSurfaceEntity::Cell(cell)) => Some(cell),
@@ -456,6 +508,9 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
             site_capability_label(status.id)
         ));
     }
+    if let Some(grid) = &site.spatial_grid {
+        show_spatial_grid_summary(ui, grid);
+    }
     let dash = || "—".to_owned();
     egui::Grid::new("site_months")
         .striped(true)
@@ -493,6 +548,44 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
                 ui.end_row();
             }
         });
+}
+
+fn show_spatial_grid_summary(ui: &mut egui::Ui, grid: &SiteClimatologyGrid) {
+    let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut p_min, mut p_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for node in &grid.nodes {
+        if node.months.is_empty() {
+            continue;
+        }
+        let inv = 1.0 / node.months.len() as f64;
+        let mean_t: f64 = node.months.iter().map(|m| m.air_temperature_c).sum::<f64>() * inv;
+        let mean_p: f64 = node
+            .months
+            .iter()
+            .map(|m| m.precipitation_mm_day)
+            .sum::<f64>()
+            * inv;
+        t_min = t_min.min(mean_t);
+        t_max = t_max.max(mean_t);
+        p_min = p_min.min(mean_p);
+        p_max = p_max.max(mean_p);
+    }
+    if t_min.is_finite() && p_min.is_finite() {
+        ui.label(format!(
+            "V3 空间网格 {}×{}（{} 节点）｜核宽 σ = {:.0} km｜节点年均温 {:.1}–{:.1} °C｜年均降水 {:.2}–{:.2} mm/日",
+            grid.nx,
+            grid.nz,
+            grid.nodes.len(),
+            grid.kernel_sigma_m / 1_000.0,
+            t_min,
+            t_max,
+            p_min,
+            p_max,
+        ));
+    }
+    if grid.sub_grid_interpolated {
+        ui.weak(SITE_GRID_SUBGRID_HINT);
+    }
 }
 
 #[cfg(test)]
@@ -574,6 +667,9 @@ mod tests {
             world: Some([1; 32]),
             anchor: Some(CellId::from_raw(7)),
             heading_deg: 17.0,
+            export_spatial_grid: true,
+            grid_nx: 11,
+            grid_nz: 7,
             candidates: Some(Vec::new()),
             message: Some("old export".to_owned()),
             // The cached result owns either an error or a sampled footprint. Testing
@@ -581,7 +677,14 @@ mod tests {
             sampled: Some(Err("old sample".to_owned())),
             ..Default::default()
         };
-        let preferences = (panel.heading_deg, panel.scale, panel.half_extent_m);
+        let preferences = (
+            panel.heading_deg,
+            panel.scale,
+            panel.half_extent_m,
+            panel.export_spatial_grid,
+            panel.grid_nx,
+            panel.grid_nz,
+        );
         panel.synchronize_world(Some([1; 32]));
         assert!(
             panel.sampled.is_some(),
@@ -591,7 +694,14 @@ mod tests {
         assert!(panel.sampled.is_none());
         assert!(panel.anchor.is_none() && panel.candidates.is_none() && panel.message.is_none());
         assert_eq!(
-            (panel.heading_deg, panel.scale, panel.half_extent_m),
+            (
+                panel.heading_deg,
+                panel.scale,
+                panel.half_extent_m,
+                panel.export_spatial_grid,
+                panel.grid_nx,
+                panel.grid_nz,
+            ),
             preferences
         );
         panel.synchronize_world(None);

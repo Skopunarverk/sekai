@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 use sekai::generators::natural::circulation::CubedSphereGrid;
 use sekai::generators::natural::{
     climate_grid_spacing_m, eady_growth_rate_per_day, global_circulation_model_fingerprint,
-    recommend_site_anchors, sample_site_climatology, SiteClimatologyInputs,
+    recommend_site_anchors, sample_site_climatology, sample_site_climatology_grid,
+    SiteClimatologyInputs,
 };
 use sekai::generators::spatial::GeodesicVoronoiBuilder;
 use sekai::world::natural::{
@@ -19,9 +20,11 @@ use sekai::world::natural::{
     ClimateLayerLayout, ClimateModelProfile, ClimateQuantizationId, ClimateRemapReport,
     ClimateSolveReport, GlobalCirculationFields, GlobalCirculationSnapshot, MonthlyScalarField,
     MonthlyVector3Field, NaturalQualityProfile, ProductionIntegratorId, SiteAvailability,
-    SiteCapabilityId, SiteClimatology, SiteClimatologySource, SiteRegion, SiteSubstitute,
-    SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
-    ANCHOR_RECOMMENDATION_COUNT, GLOBAL_CIRCULATION_SCHEMA_V2, WET_DAY_THRESHOLD_MM,
+    SiteCapabilityId, SiteClimatology, SiteClimatologyError, SiteClimatologySource, SiteRegion,
+    SiteSubstitute, SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
+    ANCHOR_RECOMMENDATION_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
+    GLOBAL_CIRCULATION_SCHEMA_V2, SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION,
+    SITE_CLIMATOLOGY_SCHEMA_VERSION, WET_DAY_THRESHOLD_MM,
 };
 use sekai::world::spatial::{
     canonical_east_north_basis, central_angle, latitude_longitude_radians,
@@ -384,6 +387,213 @@ fn recommended_anchors_meet_every_inland_criterion() {
             let other_centroid = surface.cells()[other.cell.raw() as usize].centroid;
             assert!(central_angle(centroid, other_centroid) * 6_371_000.0 >= spacing);
         }
+    }
+}
+
+/// 契约：v2 单站点导出不带 `spatial_grid` 键，v3 规则网格导出在均匀场上逐格复现原值，
+/// 在存在纬向温度梯度与经向降水梯度的场上平滑单调呈现空间变化，且拒绝非法网格维数。
+#[test]
+fn spatial_grid_export_preserves_uniform_tracks_gradient_and_rejects_bad_dims() {
+    let surface = surface();
+    let water = surface_water(surface);
+    let elevation = elevation(surface);
+
+    // 1. v2 单站点导出零破坏：不序列化 spatial_grid 字段。
+    let v2 = export(ClimateModelProfile::C2LayeredV1);
+    assert_eq!(v2.schema_version, SITE_CLIMATOLOGY_SCHEMA_VERSION);
+    assert!(v2.spatial_grid.is_none());
+    let v2_text = String::from_utf8(v2.to_json_bytes()).unwrap();
+    assert!(!v2_text.contains("spatial_grid"));
+
+    // 2. 均匀场 3x3 网格逐格复现原气候，且两次导出逐字节一致。
+    let uniform_climate = snapshot(surface, ClimateModelProfile::C2LayeredV1);
+    let uniform_inputs = SiteClimatologyInputs {
+        surface,
+        climate: &uniform_climate,
+        surface_water: &water,
+        elevation_m: &elevation,
+        climate_face_resolution: FACE_RESOLUTION,
+    };
+    let region = SiteRegion::new(midlatitude_anchor(surface), 0.0, 40.0, 8_192.0).unwrap();
+    let v3_a = sample_site_climatology_grid(&uniform_inputs, &region, source(), 3, 3).unwrap();
+    let v3_b = sample_site_climatology_grid(&uniform_inputs, &region, source(), 3, 3).unwrap();
+    assert_eq!(v3_a.schema_version, SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION);
+    assert_eq!(v3_a.to_json_bytes(), v3_b.to_json_bytes());
+    let grid = v3_a
+        .spatial_grid
+        .as_ref()
+        .expect("v3 contains spatial_grid");
+    assert_eq!((grid.nx, grid.nz), (3, 3));
+    assert_eq!(grid.nodes.len(), 9);
+    assert_eq!(
+        grid.wind_projection,
+        "tangent_vector_onto_node_east_north_v1"
+    );
+    assert!(!grid.sub_grid_interpolated);
+    assert_eq!(
+        grid.lapse_rate_c_per_m,
+        CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M
+    );
+    for node in &grid.nodes {
+        assert_eq!(node.months.len(), 12);
+        for month in &node.months {
+            assert!((month.air_temperature_c - 12.0).abs() < 1.0e-9);
+            assert!((month.precipitation_mm_day - 2.0).abs() < 1.0e-9);
+            assert!(
+                month.steering_wind_en_m_s.is_some(),
+                "C2 layered climate must expose upper steering wind on grid nodes"
+            );
+        }
+    }
+
+    // 2b. 单层模型下 steering_wind_en_m_s 显式为 None，且小于气候格距的请求标为 sub_grid_interpolated。
+    let c1_climate = snapshot(surface, ClimateModelProfile::C1SingleLayerV1);
+    let c1_inputs = SiteClimatologyInputs {
+        surface,
+        climate: &c1_climate,
+        surface_water: &water,
+        elevation_m: &elevation,
+        climate_face_resolution: FACE_RESOLUTION,
+    };
+    let mut c1_source = source();
+    c1_source.climate_profile = ClimateModelProfile::C1SingleLayerV1;
+    let small_region = SiteRegion::new(midlatitude_anchor(surface), 0.0, 1.0, 8_192.0).unwrap();
+    let v3_c1 = sample_site_climatology_grid(&c1_inputs, &small_region, c1_source, 2, 2).unwrap();
+    let c1_grid = v3_c1
+        .spatial_grid
+        .as_ref()
+        .expect("v3 single-layer contains spatial_grid");
+    assert!(c1_grid.sub_grid_interpolated);
+    for node in &c1_grid.nodes {
+        for month in &node.months {
+            assert!(
+                month.steering_wind_en_m_s.is_none(),
+                "single-layer climate must report steering_wind_en_m_s = None"
+            );
+        }
+    }
+
+    // 3. 反例：nx < 2 或 nz < 2 显式报错。
+    assert_eq!(
+        sample_site_climatology_grid(&uniform_inputs, &region, source(), 1, 3).unwrap_err(),
+        SiteClimatologyError::InvalidGridDimensions { nx: 1, nz: 3 }
+    );
+    assert_eq!(
+        sample_site_climatology_grid(&uniform_inputs, &region, source(), 3, 0).unwrap_err(),
+        SiteClimatologyError::InvalidGridDimensions { nx: 3, nz: 0 }
+    );
+
+    // 4. 空间梯度场：纬度越高越冷（南暖北冷，+Z 朝南 → Z 增大升温），经度越东越干（+X 朝东 → X 增大降水降）。
+    let count = surface.cells().len();
+    let mut temp_vals = Vec::with_capacity(count);
+    let mut precip_vals = Vec::with_capacity(count);
+    for cell in surface.cells() {
+        let (lat, lon) = latitude_longitude_radians(cell.centroid);
+        let t = (30.0 - 40.0 * lat.to_degrees() / 90.0) as f32;
+        let p = (10.0 - 8.0 * ((lon.to_degrees() - 20.0) / 30.0).clamp(0.0, 1.0)) as f32;
+        temp_vals.push([t; 12]);
+        precip_vals.push([p; 12]);
+    }
+    let gradient_fields = GlobalCirculationFields::new_c2(
+        local_vectors(surface, [1.0, 0.0]),
+        local_vectors(surface, [1.0, 2.0]),
+        exact_shear(
+            &local_vectors(surface, [1.0, 2.0]),
+            &local_vectors(surface, [1.0, 0.0]),
+        ),
+        local_vectors(surface, [0.0, 0.0]),
+        MonthlyScalarField::from_values(temp_vals).unwrap(),
+        scalar(count, 15.0),
+        vec![0.1; count],
+        scalar(count, 240.0),
+        scalar(count, 240.0),
+        scalar(count, 8.0),
+        scalar(count, 900.0),
+        scalar(count, 0.008),
+        scalar(count, 0.0),
+        MonthlyScalarField::from_values(precip_vals).unwrap(),
+        scalar(count, 0.5),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 4.0),
+    )
+    .unwrap();
+    let grad_checkpoint = ClimateCheckpoint::new(
+        NaturalQualityProfile::Draft,
+        ClimateModelProfile::C2LayeredV1,
+        ProductionIntegratorId::SplitExplicitRk3V1,
+        *CubedSphereGrid::new(FACE_RESOLUTION, surface.radius().get())
+            .unwrap()
+            .fingerprint(),
+        [2; 32],
+        global_circulation_model_fingerprint(ClimateModelProfile::C2LayeredV1),
+        [3; 32],
+        ClimateQuantizationId::DeterministicF64V1,
+        24,
+        gradient_fields.fingerprint(),
+    )
+    .unwrap();
+    let grad_snapshot = GlobalCirculationSnapshot::new(
+        GLOBAL_CIRCULATION_SCHEMA_V2,
+        SurfaceRef::for_spherical(surface),
+        ClimateLayerLayout::for_profile(ClimateModelProfile::C2LayeredV1),
+        ProductionIntegratorId::SplitExplicitRk3V1,
+        ClimateCapabilitySet::for_profile(ClimateModelProfile::C2LayeredV1),
+        grad_checkpoint,
+        ClimateSolveReport::new(
+            2,
+            24,
+            192,
+            0,
+            1.0,
+            1.0e-5,
+            0.41,
+            expected_global_circulation_dense_state_bytes(
+                NaturalQualityProfile::Draft,
+                ClimateModelProfile::C2LayeredV1,
+                count as u32,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        ClimateBudgetReport::new(1.0e-10, 2.0e-10, 3.0e-10, 4.0e-9, 5.0e-10).unwrap(),
+        ClimateRemapReport::new(1.0e-13, 2.0e-13, 3.0e-13, 4.0e-13, 5.0e-8, 100, 100).unwrap(),
+        gradient_fields,
+    )
+    .unwrap();
+    let grad_inputs = SiteClimatologyInputs {
+        surface,
+        climate: &grad_snapshot,
+        surface_water: &water,
+        elevation_m: &elevation,
+        climate_face_resolution: FACE_RESOLUTION,
+    };
+    let grad_region = SiteRegion::new(midlatitude_anchor(surface), 0.0, 60.0, 8_192.0).unwrap();
+    let grad_export =
+        sample_site_climatology_grid(&grad_inputs, &grad_region, source(), 5, 5).unwrap();
+    let g = grad_export.spatial_grid.as_ref().unwrap();
+    assert_eq!(g.nodes.len(), 25);
+    // 沿中间列 ix = 2，从北 (iz=0, z=-8192) 到南 (iz=4, z=+8192)，气温严格单调上升。
+    let ns_temps: Vec<f64> = (0..5)
+        .map(|iz| g.nodes[iz * 5 + 2].months[0].air_temperature_c)
+        .collect();
+    for pair in ns_temps.windows(2) {
+        assert!(
+            pair[1] > pair[0] + 0.1,
+            "expected warmer southward: {ns_temps:?}"
+        );
+    }
+    // 沿中间行 iz = 2，从西 (ix=0, x=-8192) 到东 (ix=4, x=+8192)，降水严格单调下降。
+    let we_precips: Vec<f64> = (0..5)
+        .map(|ix| g.nodes[2 * 5 + ix].months[0].precipitation_mm_day)
+        .collect();
+    for pair in we_precips.windows(2) {
+        assert!(
+            pair[1] < pair[0] - 0.05,
+            "expected drier eastward: {we_precips:?}"
+        );
     }
 }
 

@@ -10,12 +10,15 @@ use crate::world::natural::{
     saturation_specific_humidity_kg_kg, AnchorAssessment, ClimateCapabilityAvailability,
     ClimateCapabilityId, ClimateLayerRole, ClimateModelProfile, GlobalCirculationSnapshot,
     SiteAvailability, SiteCapabilityId, SiteCapabilityReason, SiteCapabilityStatus,
-    SiteClimatology, SiteClimatologyError, SiteClimatologyMonth, SiteClimatologySource,
-    SiteElevationSummary, SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute,
-    SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
-    ANCHOR_RECOMMENDATION_COUNT, CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT,
-    CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S,
-    MEAN_SOLAR_DAY_SECONDS, P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K,
+    SiteClimatology, SiteClimatologyError, SiteClimatologyGrid, SiteClimatologyGridMonth,
+    SiteClimatologyGridNode, SiteClimatologyMonth, SiteClimatologySource, SiteElevationSummary,
+    SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute, SurfaceWaterField,
+    SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS, ANCHOR_RECOMMENDATION_COUNT,
+    CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
+    EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S, MAX_SITE_CLIMATOLOGY_GRID_DIM,
+    MEAN_SOLAR_DAY_SECONDS, MIN_SITE_CLIMATOLOGY_GRID_DIM,
+    P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K, SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS,
+    SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION, SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS,
     SITE_CLIMATOLOGY_SCHEMA_VERSION, STANDARD_GRAVITY_M_S2, WET_DAY_THRESHOLD_MM,
 };
 use crate::world::spatial::{
@@ -211,6 +214,21 @@ impl SiteFootprint {
         }
         points.push(points[0]);
         points
+    }
+
+    /// Maps a canonical game-frame offset `(x_m, z_m)` (in game metres, scaled by
+    /// `region.scale()`) onto the planet sphere via inverse gnomonic projection.
+    pub fn planet_direction_for_game_offset(
+        &self,
+        game_x_m: f64,
+        game_z_m: f64,
+        scale: f64,
+    ) -> UnitVector3 {
+        let px = game_x_m * scale / self.radius_m;
+        let pz = game_z_m * scale / self.radius_m;
+        let (sin, cos) = self.heading_rad.sin_cos();
+        // The game rotation is an involution: the same matrix maps back.
+        gnomonic_inverse(self.anchor, [px * cos - pz * sin, -px * sin - pz * cos])
     }
 
     /// Angular radius of the circle circumscribing the effective footprint.
@@ -487,6 +505,23 @@ fn capabilities(climate: &GlobalCirculationSnapshot) -> Vec<SiteCapabilityStatus
     ]
 }
 
+fn cell_relative_humidity(temperature_c: f64, specific_humidity_kg_kg: f64) -> f64 {
+    let q_sat = saturation_specific_humidity_kg_kg(temperature_c);
+    if q_sat > 0.0 {
+        (specific_humidity_kg_kg / q_sat).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn project_onto_basis(vector: [f32; 3], east: [f64; 3], north: [f64; 3]) -> [f64; 2] {
+    let vector = vector.map(f64::from);
+    [
+        vector[0] * east[0] + vector[1] * east[1] + vector[2] * east[2],
+        vector[0] * north[0] + vector[1] * north[1] + vector[2] * north[2],
+    ]
+}
+
 /// Samples the region and assembles the complete export document.
 pub fn sample_site_climatology(
     inputs: &SiteClimatologyInputs<'_>,
@@ -515,13 +550,6 @@ pub fn sample_site_climatology(
     let anchor = footprint.anchor();
     let (latitude, longitude) = latitude_longitude_radians(anchor);
     let (east, north) = canonical_east_north_basis(anchor);
-    let project = |vector: [f32; 3]| {
-        let vector = vector.map(f64::from);
-        [
-            vector[0] * east[0] + vector[1] * east[1] + vector[2] * east[2],
-            vector[0] * north[0] + vector[1] * north[1] + vector[2] * north[2],
-        ]
-    };
     let fields = inputs.climate.fields();
     let separation = layer_midpoint_separation_m(inputs.climate);
     let months = (0..CLIMATE_MONTH_COUNT)
@@ -544,15 +572,9 @@ pub fn sample_site_climatology(
                         fields.monthly_orographic_precipitation_mm_day().values()[index][month],
                     );
                 sums[3] += weight * humidity;
-                let q_sat = saturation_specific_humidity_kg_kg(temperature);
-                let rh = if q_sat > 0.0 {
-                    (humidity / q_sat).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                sums[4] += weight * rh;
+                sums[4] += weight * cell_relative_humidity(temperature, humidity);
                 let accumulate = |target: &mut [f64; 2], vector: [f32; 3]| {
-                    let [e, n] = project(vector);
+                    let [e, n] = project_onto_basis(vector, east, north);
                     target[0] += weight * e;
                     target[1] += weight * n;
                 };
@@ -629,7 +651,221 @@ pub fn sample_site_climatology(
             },
             wet_day_threshold: "new_et_al_2002_cru_cl_2_0_gt_0_1_mm",
         },
+        spatial_grid: None,
     })
+}
+
+/// Cells whose centroid lies within angular distance `bound_angle` of the anchor,
+/// gathered deterministically by BFS from `anchor_cell`.
+fn cells_within_angle(
+    inputs: &SiteClimatologyInputs<'_>,
+    anchor_dir: UnitVector3,
+    anchor_cell: CellId,
+    bound_angle: f64,
+) -> Vec<CellId> {
+    let mut visited = std::collections::HashSet::from([anchor_cell]);
+    let mut queue = VecDeque::from([anchor_cell]);
+    let mut found = Vec::new();
+    while let Some(cell) = queue.pop_front() {
+        let centroid = inputs.centroid(cell);
+        if central_angle(anchor_dir, centroid) <= bound_angle {
+            found.push(cell);
+            for neighbor in inputs.neighbors(cell) {
+                if visited.insert(neighbor) {
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Samples the region summary plus a regular `nx x nz` spatial climate grid in
+/// game canonical `(x_m, z_m)` coordinates (`schema_version = 3`).
+///
+/// Each grid node is projected back onto the sphere via `gnomonic_inverse`
+/// (Snyder 1987, §22), aggregated from published Voronoi cells with an area-weighted
+/// geodesic Gaussian kernel (`sigma = SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS * climate_spacing_m`),
+/// and its wind vectors are projected onto that node's local geographic `[east, north]` basis.
+///
+/// # Arguments
+///
+/// * `inputs` - Published surface, climate snapshot, water classification, and elevations.
+/// * `region` - Authored anchor cell, heading, scale, and game half-extent.
+/// * `source` - Provenance stamp matching `inputs.climate`.
+/// * `nx` - Number of grid nodes along canonical game `+X`.
+/// * `nz` - Number of grid nodes along canonical game `+Z`.
+///
+/// # Returns
+///
+/// A V3 [`SiteClimatology`] containing both the V2 region summary and `spatial_grid = Some(...)`.
+///
+/// # Errors
+///
+/// Returns [`SiteClimatologyError::InvalidGridDimensions`] if `nx` or `nz` is outside
+/// `MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM`, or forwards any
+/// validation error from [`sample_site_climatology`].
+pub fn sample_site_climatology_grid(
+    inputs: &SiteClimatologyInputs<'_>,
+    region: &SiteRegion,
+    source: SiteClimatologySource,
+    nx: usize,
+    nz: usize,
+) -> Result<SiteClimatology, SiteClimatologyError> {
+    let dim_range = MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM;
+    if !dim_range.contains(&nx) || !dim_range.contains(&nz) {
+        return Err(SiteClimatologyError::InvalidGridDimensions { nx, nz });
+    }
+    let mut site = sample_site_climatology(inputs, region, source)?;
+    let footprint = SiteFootprint::new(inputs, region)?;
+    let radius_m = inputs.radius_m();
+    let sigma_m = (SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS * footprint.climate_spacing_m()).max(1.0);
+    let cutoff_m = SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS * sigma_m;
+    let bound_angle =
+        (footprint.circumradius_angle() + cutoff_m / radius_m + inputs.max_neighbor_angle())
+            .min(PI);
+    let candidates = cells_within_angle(
+        inputs,
+        footprint.anchor(),
+        region.anchor_cell(),
+        bound_angle,
+    );
+    if candidates.is_empty() {
+        return Err(SiteClimatologyError::EmptyFootprint);
+    }
+
+    let fields = inputs.climate.fields();
+    let half = region.half_extent_m();
+    let scale = region.scale();
+    let inv_two_sigma2 = 1.0 / (2.0 * sigma_m * sigma_m);
+    let mut nodes = Vec::with_capacity(nx * nz);
+    let mut weighted_cells: Vec<(usize, f64)> = Vec::with_capacity(candidates.len().min(64));
+
+    for iz in 0..nz {
+        let z_m = -half + (2.0 * half) * (iz as f64) / ((nz - 1) as f64);
+        for ix in 0..nx {
+            let x_m = -half + (2.0 * half) * (ix as f64) / ((nx - 1) as f64);
+            let dir = footprint.planet_direction_for_game_offset(x_m, z_m, scale);
+            let (lat_rad, lon_rad) = latitude_longitude_radians(dir);
+            let (east, north) = canonical_east_north_basis(dir);
+
+            weighted_cells.clear();
+            let mut total_w = 0.0_f64;
+            let mut nearest_idx = candidates[0].raw() as usize;
+            let mut nearest_dist = f64::INFINITY;
+
+            for &cell in &candidates {
+                let idx = cell.raw() as usize;
+                let dist_m = central_angle(dir, inputs.surface.cells()[idx].centroid) * radius_m;
+                if dist_m < nearest_dist {
+                    nearest_dist = dist_m;
+                    nearest_idx = idx;
+                }
+                if dist_m <= cutoff_m {
+                    let area = inputs.surface.cells()[idx].area.get();
+                    let w = area * (-dist_m * dist_m * inv_two_sigma2).exp();
+                    if w > 0.0 {
+                        weighted_cells.push((idx, w));
+                        total_w += w;
+                    }
+                }
+            }
+            if total_w <= 0.0 {
+                weighted_cells.push((nearest_idx, 1.0));
+                total_w = 1.0;
+            }
+            let inv_total_w = 1.0 / total_w;
+            for &mut (_, ref mut w) in &mut weighted_cells {
+                *w *= inv_total_w;
+            }
+
+            let mut elev = 0.0_f64;
+            let mut land = 0.0_f64;
+            for &(idx, norm) in &weighted_cells {
+                elev += norm * f64::from(inputs.elevation_m[idx]);
+                if inputs.kind(CellId::from_raw(idx as u32)) == SurfaceWaterKind::DryLand {
+                    land += norm;
+                }
+            }
+
+            let months = (0..CLIMATE_MONTH_COUNT)
+                .map(|month| {
+                    let mut temp = 0.0_f64;
+                    let mut precip = 0.0_f64;
+                    let mut rh_sum = 0.0_f64;
+                    let mut near = [0.0_f64; 2];
+                    let mut upper = [0.0_f64; 2];
+
+                    for &(idx, norm) in &weighted_cells {
+                        let t = f64::from(fields.monthly_air_temperature_c().values()[idx][month]);
+                        let q = f64::from(fields.monthly_specific_humidity().values()[idx][month]);
+                        temp += norm * t;
+                        precip += norm
+                            * f64::from(fields.monthly_precipitation_mm_day().values()[idx][month]);
+                        rh_sum += norm * cell_relative_humidity(t, q);
+
+                        let [ne, nn] = project_onto_basis(
+                            fields.near_surface_wind_m_s().values()[idx][month],
+                            east,
+                            north,
+                        );
+                        near[0] += norm * ne;
+                        near[1] += norm * nn;
+                        if let Some(upper_field) = fields.upper_wind_m_s() {
+                            let [ue, un] =
+                                project_onto_basis(upper_field.values()[idx][month], east, north);
+                            upper[0] += norm * ue;
+                            upper[1] += norm * un;
+                        }
+                    }
+
+                    let steering = fields.upper_wind_m_s().map(|_| upper);
+
+                    SiteClimatologyGridMonth {
+                        month: (month + 1) as u8,
+                        air_temperature_c: temp,
+                        precipitation_mm_day: precip,
+                        relative_humidity: rh_sum,
+                        near_surface_wind_en_m_s: near,
+                        steering_wind_en_m_s: steering,
+                        steering_flow_toward_bearing_deg: toward_bearing_deg(
+                            steering.unwrap_or(near),
+                        ),
+                    }
+                })
+                .collect();
+
+            nodes.push(SiteClimatologyGridNode {
+                ix: ix as u32,
+                iz: iz as u32,
+                x_m,
+                z_m,
+                lat_deg: lat_rad.to_degrees(),
+                lon_deg: lon_rad.to_degrees(),
+                elevation_m: elev,
+                land_fraction: land,
+                months,
+            });
+        }
+    }
+
+    site.schema_version = SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION;
+    site.spatial_grid = Some(SiteClimatologyGrid {
+        nx: nx as u32,
+        nz: nz as u32,
+        min_x_m: -half,
+        max_x_m: half,
+        min_z_m: -half,
+        max_z_m: half,
+        sampling_method: "gaussian_geodesic_kernel_v1",
+        wind_projection: "tangent_vector_onto_node_east_north_v1",
+        kernel_sigma_m: sigma_m,
+        lapse_rate_c_per_m: CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
+        sub_grid_interpolated: footprint.expanded(),
+        nodes,
+    });
+    Ok(site)
 }
 
 /// One recommended anchor with the assessment that qualified it.

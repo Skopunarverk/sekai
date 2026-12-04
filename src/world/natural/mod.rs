@@ -321,10 +321,13 @@ pub(crate) use site_climatology::QINGLAN_HALF_EXTENT_M;
 pub use site_climatology::{
     site_climatology_fingerprint, AnchorAssessment, SiteAvailability, SiteCapabilityId,
     SiteCapabilityReason, SiteCapabilityStatus, SiteClimatology, SiteClimatologyError,
-    SiteClimatologyMonth, SiteClimatologySource, SiteElevationSummary, SiteMethods, SiteRegion,
-    SiteRegionSummary, SiteSubstitute, SiteTerrainSource, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
-    ANCHOR_RECOMMENDATION_COUNT, EADY_GROWTH_RATE_COEFFICIENT, SITE_CLIMATOLOGY_SCHEMA_VERSION,
-    WET_DAY_THRESHOLD_MM,
+    SiteClimatologyGrid, SiteClimatologyGridMonth, SiteClimatologyGridNode, SiteClimatologyMonth,
+    SiteClimatologySource, SiteElevationSummary, SiteMethods, SiteRegion, SiteRegionSummary,
+    SiteSubstitute, SiteTerrainSource, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
+    ANCHOR_RECOMMENDATION_COUNT, DEFAULT_SITE_CLIMATOLOGY_GRID_DIM, EADY_GROWTH_RATE_COEFFICIENT,
+    MAX_SITE_CLIMATOLOGY_GRID_DIM, MIN_SITE_CLIMATOLOGY_GRID_DIM,
+    SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS, SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION,
+    SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS, SITE_CLIMATOLOGY_SCHEMA_VERSION, WET_DAY_THRESHOLD_MM,
 };
 pub use spec::{
     NaturalSpecError, TectonicActivity, TectonicSpec, MAX_CONTINENTAL_CRUST_FRACTION,

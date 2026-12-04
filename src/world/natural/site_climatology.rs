@@ -11,8 +11,33 @@ use thiserror::Error;
 use crate::world::natural::{ClimateModelProfile, NaturalQualityProfile};
 use crate::world::CellId;
 
-/// The only export schema written by this build.
+/// The single-site export schema written by `sample_site_climatology`.
 pub const SITE_CLIMATOLOGY_SCHEMA_VERSION: u16 = 2;
+
+/// The spatial-grid export schema written by `sample_site_climatology_grid`.
+pub const SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION: u16 = 3;
+
+/// Minimum supported grid dimension per axis for spatial climate exports.
+/// Two nodes per axis are required so `min..=max` spans both endpoints without
+/// dividing by zero.
+pub const MIN_SITE_CLIMATOLOGY_GRID_DIM: usize = 2;
+
+/// Default grid dimension per axis in the site climatology UI (`9 x 9 = 81` nodes).
+pub const DEFAULT_SITE_CLIMATOLOGY_GRID_DIM: usize = 9;
+
+/// Maximum supported grid dimension per axis for spatial climate exports (`65 = 2^6 + 1`,
+/// capped at 4,225 nodes to bound interactive sampling latency and JSON size).
+pub const MAX_SITE_CLIMATOLOGY_GRID_DIM: usize = 65;
+
+/// Geodesic Gaussian smoothing kernel width in multiples of the published climate grid
+/// spacing (`sigma = 0.5 * climate_spacing_m`), providing C-infinity spatial continuity
+/// across coarse Voronoi cell boundaries without smoothing over resolved synoptic gradients.
+pub const SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS: f64 = 0.5;
+
+/// Support cutoff radius of the geodesic Gaussian kernel in multiples of `sigma`.
+/// At `3.5 * sigma`, the 2D isotropic Gaussian tail weight outside the disk is
+/// `exp(-3.5^2 / 2) ≈ 2.2e-3`, bounding per-node work without whole-sphere scans.
+pub const SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS: f64 = 3.5;
 
 /// Wet-day definition: daily precipitation above 0.1 mm.
 ///
@@ -312,6 +337,82 @@ pub struct SiteMethods {
     pub wet_day_threshold: &'static str,
 }
 
+/// One month of spatially sampled climatology at a single grid node.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteClimatologyGridMonth {
+    /// Calendar month, 1–12.
+    pub month: u8,
+    /// Kernel-weighted monthly mean near-surface air temperature, °C.
+    pub air_temperature_c: f64,
+    /// Kernel-weighted monthly mean precipitation rate, mm/day.
+    pub precipitation_mm_day: f64,
+    /// Kernel-weighted relative humidity in `[0, 1]` using the P4 Bolton saturation definition.
+    pub relative_humidity: f64,
+    /// Near-surface wind `[east, north]` projected onto the node's local geographic basis, m/s.
+    pub near_surface_wind_en_m_s: [f64; 2],
+    /// Upper-level steering wind `[east, north]` in the node's local geographic basis, m/s;
+    /// `None` when the climate profile has no upper layer (matching top-level `capabilities`).
+    pub steering_wind_en_m_s: Option<[f64; 2]>,
+    /// Local geographic bearing the steering flow blows toward (north = 0, clockwise), degrees;
+    /// derived from `steering_wind_en_m_s` when available, or `near_surface_wind_en_m_s` when
+    /// top-level `capabilities` reports `SteeringFlow` as `available_with_substitute`.
+    pub steering_flow_toward_bearing_deg: f64,
+}
+
+/// One node of the regular game-frame spatial climate grid.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteClimatologyGridNode {
+    /// Zero-based column index along canonical game `+X` (`0..nx`).
+    pub ix: u32,
+    /// Zero-based row index along canonical game `+Z` (`0..nz`).
+    pub iz: u32,
+    /// Canonical game-frame X coordinate, game metres.
+    pub x_m: f64,
+    /// Canonical game-frame Z coordinate, game metres.
+    pub z_m: f64,
+    /// Node latitude on the planet, degrees north.
+    pub lat_deg: f64,
+    /// Node longitude on the planet, degrees east.
+    pub lon_deg: f64,
+    /// Kernel-weighted surface elevation at this node, metres.
+    pub elevation_m: f64,
+    /// Kernel-weighted dry-land fraction at this node in `[0, 1]`.
+    pub land_fraction: f64,
+    /// Twelve monthly climate entries for this node.
+    pub months: Vec<SiteClimatologyGridMonth>,
+}
+
+/// Regular `nx x nz` climate grid in game canonical `(x_m, z_m)` coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteClimatologyGrid {
+    /// Number of columns along canonical game `+X`.
+    pub nx: u32,
+    /// Number of rows along canonical game `+Z`.
+    pub nz: u32,
+    /// Minimum canonical game X coordinate (`-half_extent_m`), game metres.
+    pub min_x_m: f64,
+    /// Maximum canonical game X coordinate (`+half_extent_m`), game metres.
+    pub max_x_m: f64,
+    /// Minimum canonical game Z coordinate (`-half_extent_m`), game metres.
+    pub min_z_m: f64,
+    /// Maximum canonical game Z coordinate (`+half_extent_m`), game metres.
+    pub max_z_m: f64,
+    /// Stable method identifier describing the spatial aggregation kernel.
+    pub sampling_method: &'static str,
+    /// Stable method identifier describing how 3D wind vectors are projected per node.
+    pub wind_projection: &'static str,
+    /// Geodesic Gaussian kernel standard deviation on the planet sphere, metres.
+    pub kernel_sigma_m: f64,
+    /// Environmental lapse rate used for downstream elevation downscaling, °C/m.
+    pub lapse_rate_c_per_m: f64,
+    /// `true` when the requested footprint side is narrower than the published climate grid
+    /// spacing, signalling that node-to-node differences are smooth interpolation of coarse
+    /// climate truth rather than resolved sub-grid microclimate.
+    pub sub_grid_interpolated: bool,
+    /// Row-major (`iz * nx + ix`) grid nodes.
+    pub nodes: Vec<SiteClimatologyGridNode>,
+}
+
 /// Complete export document. Field order is the serialized key order.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SiteClimatology {
@@ -323,6 +424,8 @@ pub struct SiteClimatology {
     pub capabilities: Vec<SiteCapabilityStatus>,
     pub months: Vec<SiteClimatologyMonth>,
     pub methods: SiteMethods,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial_grid: Option<SiteClimatologyGrid>,
 }
 
 impl SiteClimatology {
@@ -373,4 +476,8 @@ pub enum SiteClimatologyError {
         declared: ClimateModelProfile,
         snapshot: ClimateModelProfile,
     },
+    /// Spatial grid dimensions must lie in
+    /// `MIN_SITE_CLIMATOLOGY_GRID_DIM..=MAX_SITE_CLIMATOLOGY_GRID_DIM` on each axis.
+    #[error("invalid spatial grid dimensions {nx}x{nz}; each axis must be in {MIN_SITE_CLIMATOLOGY_GRID_DIM}..={MAX_SITE_CLIMATOLOGY_GRID_DIM}")]
+    InvalidGridDimensions { nx: usize, nz: usize },
 }

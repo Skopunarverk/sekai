@@ -192,6 +192,13 @@ pub(crate) const SITE_CLIMATOLOGY_HEADING: &str = "站点气候";
 pub(crate) const SITE_HEADING_LABEL: &str = "朝向（+X 自东顺时针，°）";
 pub(crate) const SITE_SCALE_LABEL: &str = "尺度（行星米 / 游戏米）";
 pub(crate) const SITE_HALF_EXTENT_LABEL: &str = "游戏世界半边长（m）";
+pub(crate) const SITE_EXPORT_MODE_LABEL: &str = "导出格式";
+pub(crate) const SITE_EXPORT_MODE_SINGLE_LABEL: &str = "V2 单站点";
+pub(crate) const SITE_EXPORT_MODE_GRID_LABEL: &str = "V3 空间网格";
+pub(crate) const SITE_GRID_NX_LABEL: &str = "网格东西节点数（nx）";
+pub(crate) const SITE_GRID_NZ_LABEL: &str = "网格南北节点数（nz）";
+pub(crate) const SITE_GRID_SUBGRID_HINT: &str =
+    "请求区域小于当前气候格距：空间网格为粗气候真值的高斯平滑插值，非微气候解析结果";
 pub(crate) const SITE_USE_SELECTION_LABEL: &str = "以选中单元为锚点";
 pub(crate) const SITE_RECOMMEND_LABEL: &str = "推荐锚点";
 pub(crate) const SITE_USE_CANDIDATE_LABEL: &str = "使用";
