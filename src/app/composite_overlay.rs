@@ -14,10 +14,10 @@ use crate::app::PublishedSphericalPresentation;
 use crate::view::{
     built_in_palette, category_color, sample_palette, CompositeOverlayLayer, PaletteId,
     ARIDITY_INDEX_DISPLAY_MAX, BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR, EADY_STORM_DISPLAY_MAX_PER_DAY,
-    MONSOON_REVERSAL_DISPLAY_MAX_M_S, PRECIPITATION_DISPLAY_MAX_MM_YR,
-    PRESSURE_HEIGHT_DISPLAY_RADIUS_M, SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C,
-    TEMPERATURE_DISPLAY_MAX_C, TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG,
-    WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
+    ELEVATION_CONTOUR_LINEAR, FROST_ISOLINE_LINEAR, MONSOON_REVERSAL_DISPLAY_MAX_M_S,
+    PRECIPITATION_DISPLAY_MAX_MM_YR, PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
+    SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C, TEMPERATURE_DISPLAY_MAX_C,
+    TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG, WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
 };
 use crate::world::natural::{
     circulation_annual_orographic_precipitation_mm_field_id,
@@ -42,10 +42,8 @@ pub(crate) const SEA_ICE_FREEZING_C: f32 = -1.8;
 const SNOW_COVER_RGB: [f32; 3] = [0.82, 0.85, 0.87];
 const SEA_ICE_RGB: [f32; 3] = [0.72, 0.80, 0.86];
 
-/// Muted glacial-ice 0 °C isotherm color and subtle warm-sepia elevation contour color.
-const FROST_ISOLINE_COLOR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
+/// Stroke widths and elevation levels for Voronoi-edge isolines (colors live in `view::palette`).
 const FROST_ISOLINE_WIDTH_PX: f32 = 1.75;
-const ELEVATION_CONTOUR_COLOR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
 const ELEVATION_CONTOUR_WIDTH_PX: f32 = 1.05;
 const ELEVATION_CONTOUR_LEVELS_M: [f32; 2] = [1_500.0, 3_000.0];
 
@@ -845,7 +843,7 @@ pub(crate) fn build_isoline_edge_styles(
         let ib = b.raw() as usize;
         if let (Some(ta), Some(tb)) = (temp_at(ia), temp_at(ib)) {
             if (ta < 0.0) != (tb < 0.0) {
-                styles[edge_idx] = Some((FROST_ISOLINE_COLOR, FROST_ISOLINE_WIDTH_PX));
+                styles[edge_idx] = Some((FROST_ISOLINE_LINEAR, FROST_ISOLINE_WIDTH_PX));
                 continue;
             }
         }
@@ -863,7 +861,7 @@ pub(crate) fn build_isoline_edge_styles(
                     .iter()
                     .any(|&lvl| (ea < lvl) != (eb < lvl))
                 {
-                    styles[edge_idx] = Some((ELEVATION_CONTOUR_COLOR, ELEVATION_CONTOUR_WIDTH_PX));
+                    styles[edge_idx] = Some((ELEVATION_CONTOUR_LINEAR, ELEVATION_CONTOUR_WIDTH_PX));
                 }
             }
         }

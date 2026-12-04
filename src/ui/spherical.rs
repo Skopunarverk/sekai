@@ -3346,39 +3346,257 @@ pub fn paint_spherical_canvas_legend(
             names.join(" + ")
         )
     });
-    let isoline_note = state
-        .show_isolines
-        .then_some("等值线：淡蓝 0 °C 冰冻线 · 褐细线 1500/3000 m");
-    let human_legend_note = (presentation.document().settlement_routes().is_some()
-        && (state.show_roads || state.show_settlements))
-        .then_some("人文：褐金主干 · 赭色区域 · 细褐支路(放大显)｜双环大都市 · 圆点中心/城镇");
-    let min_notes_w = [
-        composite_summary.as_deref(),
-        isoline_note,
-        human_legend_note,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|text| {
+    #[derive(Clone, Copy)]
+    enum LegendGlyph {
+        FrostIsoline,
+        ElevationContour,
+        RoadTrunk,
+        RoadRegional,
+        RoadLocal,
+        SettlementMetro,
+        SettlementRegional,
+        SettlementTown,
+        MountainPass,
+    }
+
+    let glyph_width = |glyph: LegendGlyph| -> f32 {
+        match glyph {
+            LegendGlyph::FrostIsoline
+            | LegendGlyph::ElevationContour
+            | LegendGlyph::RoadTrunk
+            | LegendGlyph::RoadRegional
+            | LegendGlyph::RoadLocal => 16.0,
+            LegendGlyph::SettlementMetro
+            | LegendGlyph::SettlementRegional
+            | LegendGlyph::SettlementTown
+            | LegendGlyph::MountainPass => 11.0,
+        }
+    };
+
+    let linear_to_color32 = |rgba: [f32; 4]| -> egui::Color32 {
+        let [r, g, b, a] =
+            crate::view::LinearRgba::new(rgba[0], rgba[1], rgba[2], rgba[3]).to_srgba8();
+        egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+
+    let has_human = presentation.document().habitat().is_some();
+    let has_routes = presentation.document().settlement_routes().is_some();
+    let mut symbol_rows: Vec<Vec<(LegendGlyph, &'static str)>> = Vec::new();
+    if state.show_isolines {
+        symbol_rows.push(vec![
+            (LegendGlyph::FrostIsoline, "0 °C 冰冻线"),
+            (LegendGlyph::ElevationContour, "1500/3000 m"),
+        ]);
+    }
+    if has_routes && state.show_roads {
+        symbol_rows.push(vec![
+            (LegendGlyph::RoadTrunk, "主干道"),
+            (LegendGlyph::RoadRegional, "区域道"),
+            (LegendGlyph::RoadLocal, "支路(放大)"),
+        ]);
+    }
+    let mut marker_row = Vec::new();
+    if has_routes && state.show_settlements {
+        marker_row.push((LegendGlyph::SettlementMetro, "大都市"));
+        marker_row.push((LegendGlyph::SettlementRegional, "中心"));
+        marker_row.push((LegendGlyph::SettlementTown, "城镇"));
+    }
+    if has_human && state.show_passes {
+        marker_row.push((LegendGlyph::MountainPass, "关隘"));
+    }
+    if !marker_row.is_empty() {
+        symbol_rows.push(marker_row);
+    }
+
+    const SYMBOL_TEXT_GAP: f32 = 4.5;
+    const SYMBOL_ITEM_GAP: f32 = 10.0;
+    const SYMBOL_ROW_H: f32 = 16.0;
+    let symbol_rows_max_w = symbol_rows
+        .iter()
+        .map(|row| {
+            let mut w = 0.0_f32;
+            for (idx, &(glyph, label)) in row.iter().enumerate() {
+                if idx > 0 {
+                    w += SYMBOL_ITEM_GAP;
+                }
+                let text_w = painter
+                    .layout_no_wrap(label.to_owned(), font_tick.clone(), muted)
+                    .size()
+                    .x;
+                w += glyph_width(glyph) + SYMBOL_TEXT_GAP + text_w;
+            }
+            w
+        })
+        .fold(0.0_f32, f32::max);
+    let composite_w = composite_summary.as_deref().map_or(0.0_f32, |text| {
         painter
-            .layout_no_wrap(text.to_owned(), font_tick.clone(), muted)
+            .layout_no_wrap(text.to_owned(), font_tick.clone(), ink)
             .size()
             .x
-    })
-    .fold(0.0_f32, f32::max);
+    });
+    let min_notes_w = composite_w.max(symbol_rows_max_w);
+    let symbol_divider_h = if !symbol_rows.is_empty() {
+        6.0_f32
+    } else {
+        0.0_f32
+    };
     let extra_notes_h = (if composite_summary.is_some() {
         16.0_f32
     } else {
         0.0
-    }) + (if isoline_note.is_some() {
-        15.0_f32
-    } else {
-        0.0
-    }) + (if human_legend_note.is_some() {
-        15.0_f32
-    } else {
-        0.0
-    });
+    }) + symbol_divider_h
+        + symbol_rows.len() as f32 * SYMBOL_ROW_H;
+
+    let paint_legend_footer = |painter: &egui::Painter, origin: egui::Pos2, content_w: f32| {
+        let mut fy = origin.y;
+        if let Some(summary) = &composite_summary {
+            painter.text(
+                egui::pos2(origin.x, fy),
+                egui::Align2::LEFT_TOP,
+                summary,
+                font_tick.clone(),
+                ink,
+            );
+            fy += 16.0;
+        }
+        if !symbol_rows.is_empty() {
+            let sep_y = fy + 2.0;
+            painter.line_segment(
+                [
+                    egui::pos2(origin.x, sep_y),
+                    egui::pos2(origin.x + content_w, sep_y),
+                ],
+                egui::Stroke::new(0.8_f32, theme::rgba(p.legend_border)),
+            );
+            fy += symbol_divider_h;
+        }
+        for row in &symbol_rows {
+            let mut x = origin.x;
+            let cy = fy + 6.5;
+            for (idx, &(glyph, label)) in row.iter().enumerate() {
+                if idx > 0 {
+                    x += SYMBOL_ITEM_GAP;
+                }
+                let gw = glyph_width(glyph);
+                match glyph {
+                    LegendGlyph::FrostIsoline => {
+                        let a = egui::pos2(x + 1.0, cy);
+                        let b = egui::pos2(x + gw - 1.0, cy);
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                3.2_f32,
+                                egui::Color32::from_rgba_unmultiplied(44, 62, 78, 125),
+                            ),
+                        );
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                1.8_f32,
+                                linear_to_color32(crate::view::FROST_ISOLINE_LINEAR),
+                            ),
+                        );
+                    }
+                    LegendGlyph::ElevationContour => {
+                        let a = egui::pos2(x + 1.0, cy);
+                        let b = egui::pos2(x + gw - 1.0, cy);
+                        let mut c = crate::view::ELEVATION_CONTOUR_LINEAR;
+                        c[3] = c[3].max(0.75);
+                        painter
+                            .line_segment([a, b], egui::Stroke::new(1.3_f32, linear_to_color32(c)));
+                    }
+                    LegendGlyph::RoadTrunk => {
+                        let a = egui::pos2(x + 1.5, cy);
+                        let b = egui::pos2(x + gw - 1.5, cy);
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                4.2_f32,
+                                linear_to_color32(crate::view::ROAD_TRUNK_CASING_LINEAR),
+                            ),
+                        );
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                2.1_f32,
+                                linear_to_color32(crate::view::ROAD_TRUNK_CORE_LINEAR),
+                            ),
+                        );
+                    }
+                    LegendGlyph::RoadRegional => {
+                        let a = egui::pos2(x + 1.0, cy);
+                        let b = egui::pos2(x + gw - 1.0, cy);
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                2.0_f32,
+                                linear_to_color32(crate::view::ROAD_REGIONAL_CORE_LINEAR),
+                            ),
+                        );
+                    }
+                    LegendGlyph::RoadLocal => {
+                        let a = egui::pos2(x + 1.0, cy);
+                        let b = egui::pos2(x + gw - 1.0, cy);
+                        painter.line_segment(
+                            [a, b],
+                            egui::Stroke::new(
+                                1.25_f32,
+                                linear_to_color32(crate::view::ROAD_LOCAL_CORE_LINEAR),
+                            ),
+                        );
+                    }
+                    LegendGlyph::SettlementMetro => {
+                        let center = egui::pos2(x + gw * 0.5, cy);
+                        let fill_c = linear_to_color32(crate::view::SETTLEMENT_METRO_FILL_LINEAR);
+                        let out_c = linear_to_color32(crate::view::SETTLEMENT_METRO_OUTLINE_LINEAR);
+                        painter.circle_filled(center, 5.2, out_c);
+                        painter.circle_filled(center, 4.1, fill_c);
+                        painter.circle_filled(center, 2.7, out_c);
+                        painter.circle_filled(center, 1.7, fill_c);
+                    }
+                    LegendGlyph::SettlementRegional => {
+                        let center = egui::pos2(x + gw * 0.5, cy);
+                        let fill_c =
+                            linear_to_color32(crate::view::SETTLEMENT_REGIONAL_FILL_LINEAR);
+                        let out_c =
+                            linear_to_color32(crate::view::SETTLEMENT_REGIONAL_OUTLINE_LINEAR);
+                        painter.circle_filled(center, 3.8, out_c);
+                        painter.circle_filled(center, 2.7, fill_c);
+                    }
+                    LegendGlyph::SettlementTown => {
+                        let center = egui::pos2(x + gw * 0.5, cy);
+                        let fill_c = linear_to_color32(crate::view::SETTLEMENT_TOWN_FILL_LINEAR);
+                        let out_c = linear_to_color32(crate::view::SETTLEMENT_TOWN_OUTLINE_LINEAR);
+                        painter.circle_filled(center, 2.7, out_c);
+                        painter.circle_filled(center, 1.8, fill_c);
+                    }
+                    LegendGlyph::MountainPass => {
+                        let cx = x + gw * 0.5;
+                        let r = 4.6_f32;
+                        let pts = vec![
+                            egui::pos2(cx, cy - r),
+                            egui::pos2(cx + r, cy),
+                            egui::pos2(cx, cy + r),
+                            egui::pos2(cx - r, cy),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            pts,
+                            linear_to_color32(crate::view::PASS_MARKER_FILL_LINEAR),
+                            egui::Stroke::new(
+                                1.1_f32,
+                                linear_to_color32(crate::view::PASS_MARKER_OUTLINE_LINEAR),
+                            ),
+                        ));
+                    }
+                }
+                let galley = painter.layout_no_wrap(label.to_owned(), font_tick.clone(), muted);
+                let text_w = galley.size().x;
+                painter.galley(egui::pos2(x + gw + SYMBOL_TEXT_GAP, fy), galley, muted);
+                x += gw + SYMBOL_TEXT_GAP + text_w;
+            }
+            fy += SYMBOL_ROW_H;
+        }
+    };
     let overlay_section_h = match &overlay_info {
         Some(CanvasOverlayLegend::ScalarBar { .. }) => 38.0_f32,
         Some(CanvasOverlayLegend::CategoryEdges { entries, .. }) => {
@@ -3522,35 +3740,11 @@ pub fn paint_spherical_canvas_legend(
             y = bar_rect.max.y + 20.0;
 
             y += paint_overlay_section(&painter, egui::pos2(box_rect.min.x + pad, y), bar_w);
-            if let Some(summary) = &composite_summary {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, y),
-                    egui::Align2::LEFT_TOP,
-                    summary,
-                    font_tick.clone(),
-                    ink,
-                );
-                y += 16.0;
-            }
-            if let Some(note) = isoline_note {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, y),
-                    egui::Align2::LEFT_TOP,
-                    note,
-                    font_tick.clone(),
-                    muted,
-                );
-                y += 15.0;
-            }
-            if let Some(note) = human_legend_note {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, y),
-                    egui::Align2::LEFT_TOP,
-                    note,
-                    font_tick.clone(),
-                    muted,
-                );
-            }
+            paint_legend_footer(
+                &painter,
+                egui::pos2(box_rect.min.x + pad, y),
+                box_w - 2.0 * pad,
+            );
         }
         crate::view::PreparedFieldKind::Category => {
             let total_categories = schema.category_labels.len();
@@ -3636,35 +3830,11 @@ pub fn paint_spherical_canvas_legend(
                 egui::pos2(box_rect.min.x + pad, extra_y),
                 box_w - 2.0 * pad,
             );
-            if let Some(summary) = &composite_summary {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, extra_y),
-                    egui::Align2::LEFT_TOP,
-                    summary,
-                    font_tick.clone(),
-                    ink,
-                );
-                extra_y += 16.0;
-            }
-            if let Some(note) = isoline_note {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, extra_y),
-                    egui::Align2::LEFT_TOP,
-                    note,
-                    font_tick.clone(),
-                    muted,
-                );
-                extra_y += 15.0;
-            }
-            if let Some(note) = human_legend_note {
-                painter.text(
-                    egui::pos2(box_rect.min.x + pad, extra_y),
-                    egui::Align2::LEFT_TOP,
-                    note,
-                    font_tick.clone(),
-                    muted,
-                );
-            }
+            paint_legend_footer(
+                &painter,
+                egui::pos2(box_rect.min.x + pad, extra_y),
+                box_w - 2.0 * pad,
+            );
         }
     }
 }

@@ -76,6 +76,11 @@ pub(crate) const SITE_FOOTPRINT_SRGB: [u8; 3] = [255, 196, 0];
 /// Requested-region outline in sRGB when climate support widens the footprint.
 pub(crate) const SITE_REQUESTED_FOOTPRINT_SRGB: [u8; 3] = [255, 255, 255];
 
+/// Linear-space color for the 0 °C freezing isotherm edge overlay (muted glacial ice-blue).
+pub const FROST_ISOLINE_LINEAR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
+/// Linear-space color for 1,500 m / 3,000 m highland elevation contours (subtle warm sepia).
+pub const ELEVATION_CONTOUR_LINEAR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
+
 /// Linear-space fill color for M1 mountain-pass diamond markers (warm amber-gold, high legibility).
 pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];
 /// Linear-space outline color for M1 mountain-pass diamond markers (deep charcoal ink).
