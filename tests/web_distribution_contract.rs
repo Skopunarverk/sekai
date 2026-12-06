@@ -105,3 +105,30 @@ fn page_recovers_from_hard_reload_when_worker_is_already_active() {
         "hard-reload recovery must be guarded by sessionStorage to prevent reload loops"
     );
 }
+
+#[test]
+fn pages_workflow_and_manifest_stay_host_agnostic() {
+    let workflow = workspace_file(".github/workflows/pages.yml");
+    let manifest = workspace_file("assets/manifest.json");
+
+    assert!(
+        workflow.contains("--public-url \"./\""),
+        "Pages build must emit relative asset URLs so repo renames or custom domains do not break asset and Service Worker loading"
+    );
+    assert!(
+        !workflow.contains("github.io"),
+        "Pages workflow must not bake an absolute github.io origin into dist/index.html"
+    );
+    assert!(
+        workflow.contains("workflow_dispatch:"),
+        "Pages workflow should allow manual redeployment without an empty push"
+    );
+    assert!(
+        manifest.contains("\"id\": \"./index.html\""),
+        "PWA manifest id must stay relative to the deployment subpath"
+    );
+    assert!(
+        manifest.contains("\"start_url\": \"./index.html\""),
+        "PWA manifest start_url must stay relative to the deployment subpath"
+    );
+}

@@ -6,9 +6,9 @@
     以单一已验证自然世界产物驱动 2D 等面积投影与 3D 球体：涵盖球面地形、风驱大洋环流、12 个月季节气候、流域水文与潜在植被带，面向世界观设定、跑团与独立游戏创作。
   </p>
   <p>
-    <a href="https://hemifuture.github.io/sekai/"><strong>在线体验（WebGPU）</strong></a>
+    <a href="https://skopunarverk.github.io/sekai/"><strong>在线体验（WebGPU）</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Hemifuture/sekai/releases"><strong>下载桌面版（Releases）</strong></a>
+    <a href="https://github.com/skopunarverk/sekai/releases"><strong>下载桌面版（Releases）</strong></a>
     &nbsp;·&nbsp;
     <a href="docs/SHOWCASE.md"><strong>作品墙</strong></a>
     &nbsp;·&nbsp;
@@ -17,8 +17,8 @@
     <a href="#工程验证与文档"><strong>设计规格</strong></a>
   </p>
   <p>
-    <a href="https://github.com/Hemifuture/sekai/actions/workflows/rust.yml"><img src="https://github.com/Hemifuture/sekai/actions/workflows/rust.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/Hemifuture/sekai/actions/workflows/pages.yml"><img src="https://github.com/Hemifuture/sekai/actions/workflows/pages.yml/badge.svg" alt="GitHub Pages" /></a>
+    <a href="https://github.com/skopunarverk/sekai/actions/workflows/rust.yml"><img src="https://github.com/skopunarverk/sekai/actions/workflows/rust.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/skopunarverk/sekai/actions/workflows/pages.yml"><img src="https://github.com/skopunarverk/sekai/actions/workflows/pages.yml/badge.svg" alt="GitHub Pages" /></a>
     <a href="LICENSE-AGPL-3.0"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg" alt="License: AGPL-3.0-only" /></a>
   </p>
 </div>
@@ -62,7 +62,7 @@
 
 ## 在线体验（公开预览版）
 
-- **线上地址**：<https://hemifuture.github.io/sekai/>（由 GitHub Pages 自动构建部署）
+- **线上地址**：<https://skopunarverk.github.io/sekai/>（由 GitHub Pages 自动构建部署）
 - **浏览器要求**：桌面端支持 WebGPU 的浏览器（Chrome / Edge 113+，通过 HTTPS 访问）
 - **运行机制**：以多线程 WebAssembly（`+atomics`、Web Workers + Rayon）与 WebGPU 运行；首次打开会注册 Service Worker 以启用跨源隔离多线程环境并自动刷新一次。
 
@@ -107,7 +107,7 @@
 
 ### 原生桌面版
 
-可从仓库 [Releases](https://github.com/Hemifuture/sekai/releases) 下载 Nightly 自动构建产物，或在仓库根目录运行：
+可从仓库 [Releases](https://github.com/skopunarverk/sekai/releases) 下载 Nightly 自动构建产物，或在仓库根目录运行：
 
 ```powershell
 cargo run --release --bin sekai
@@ -150,10 +150,10 @@ trunk serve --release
 如果你愿意支持项目，欢迎在作品说明或画面角落保留一句推荐署名，或在开启「要素 → 制图角标（Sekai 署名）」的状态下截屏分享（专业排版需要时可随时一键隐藏）：
 
 ```text
-Map generated with Sekai (github.com/Hemifuture/sekai)
+Map generated with Sekai (github.com/skopunarverk/sekai)
 ```
 
-欢迎浏览 **[Sekai 作品墙（docs/SHOWCASE.md）](docs/SHOWCASE.md)** 查看实机演示世界与社区作品，也欢迎通过 **[一键投稿表单](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml)** 提交你用 Sekai 创作的世界、跑团地图或独立游戏，我们会整理收录展示。
+欢迎浏览 **[Sekai 作品墙（docs/SHOWCASE.md）](docs/SHOWCASE.md)** 查看实机演示世界与社区作品，也欢迎通过 **[一键投稿表单](https://github.com/skopunarverk/sekai/issues/new?template=showcase.yml)** 提交你用 Sekai 创作的世界、跑团地图或独立游戏，我们会整理收录展示。
 
 ## 开源许可与致谢
 
