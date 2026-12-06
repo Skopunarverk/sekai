@@ -619,6 +619,13 @@ fn vs_globe_marker(
 
 @fragment
 fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
+    // Evaluate screen-space derivatives in uniform control flow before any
+    // per-fragment branch or discard (required by WebGPU / WGSL uniformity).
+    let dist = abs(input.uv.x) + abs(input.uv.y);
+    let diamond_aa = max(fwidth(dist), 0.04);
+    let r = length(input.uv);
+    let aa = max(fwidth(r), 0.04);
+
     if frame.globe_silhouette_clip != 0u {
         let radius = vec2<f32>(
             length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
@@ -631,22 +638,18 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
     }
     if input.shape == 0u {
         // Shape 0: mountain-pass diamond (M1).
-        let dist = abs(input.uv.x) + abs(input.uv.y);
         if dist > 1.0 {
             discard;
         }
-        let aa = max(fwidth(dist), 0.04);
-        let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
-        let border_mix = smoothstep(0.64 - aa, 0.64 + aa, dist);
+        let edge_alpha = 1.0 - smoothstep(1.0 - diamond_aa, 1.0, dist);
+        let border_mix = smoothstep(0.64 - diamond_aa, 0.64 + diamond_aa, dist);
         let base_color = mix(input.fill_color, input.outline_color, border_mix);
         return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
     }
 
-    let r = length(input.uv);
     if r > 1.0 {
         discard;
     }
-    let aa = max(fwidth(r), 0.04);
     let outer_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, r);
 
     if input.shape == 1u {
