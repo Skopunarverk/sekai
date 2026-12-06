@@ -27,8 +27,8 @@ mod climate_tests {
     fn downscaled_biome_and_koppen_cool_with_the_display_bed() {
         let climate = AtlasDisplayClimate::from_fields(&[0.0], &[[23.0; CLIMATE_MONTH_COUNT]]);
         let rain = [[6.0; CLIMATE_MONTH_COUNT]];
-        let lowland = climate.at([0; 3], [1.0, 0.0], 0.0, 0.2, &rain);
-        let summit = climate.at([0; 3], [1.0, 0.0], 1_000.0, 0.2, &rain);
+        let lowland = climate.at([0; 3], [1.0, 0.0], 0.0, 0.2, (&rain, 1.0));
+        let summit = climate.at([0; 3], [1.0, 0.0], 1_000.0, 0.2, (&rain, 1.0));
         assert_eq!(lowland.annual_temp_c - summit.annual_temp_c, 6.5);
         assert_eq!(summit.elev_delta_m, 1_000.0);
         let biome = |sample: AtlasDisplayVertex| {
@@ -188,19 +188,23 @@ impl AtlasDisplayClimate {
         weights: [f32; 2],
         bed_m: f32,
         latitude_rad: f64,
-        precipitation: &[[f32; CLIMATE_MONTH_COUNT]],
+        (precipitation, moisture_scale): (&[[f32; CLIMATE_MONTH_COUNT]], f32),
     ) -> AtlasDisplayVertex {
         let [a, b] = weights;
         let c = 1.0 - a - b;
         let interpolate = |[v0, v1, v2]: [f32; 3]| a * v0 + b * v1 + c * v2;
         let dry_elev_m = bed_m.max(0.0);
-        let local_correction = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M as f32 * dry_elev_m;
         let sites = cells.map(|cell| &self.sites[cell]);
+        let elev_delta_m = dry_elev_m - interpolate(sites.map(|site| site.dry_elev_m));
+        // Display-scale elevation correction following Daly et al. (1994) and Roe (2005).
+        let rain_scale = (0.00035 * elev_delta_m.clamp(-2_000.0, 2_000.0)).exp() * moisture_scale;
+        let local_correction = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M as f32 * dry_elev_m;
         let rain = cells.map(|cell| &precipitation[cell]);
         let temperature = std::array::from_fn(|month| {
             interpolate(sites.map(|site| site.temp_at_sea_level_c[month])) - local_correction
         });
-        let rain = std::array::from_fn(|month| interpolate(rain.map(|site| site[month])));
+        let rain =
+            std::array::from_fn(|month| interpolate(rain.map(|site| site[month])) * rain_scale);
         let annual_temp_c = climatological_monthly_mean(&temperature);
         let koppen = classify_koppen_peel_2007(false, latitude_rad, &temperature, &rain);
         AtlasDisplayVertex {
@@ -209,7 +213,7 @@ impl AtlasDisplayClimate {
                 cells: cells.map(|cell| cell as u32),
                 weights,
             },
-            elev_delta_m: dry_elev_m - interpolate(sites.map(|site| site.dry_elev_m)),
+            elev_delta_m,
             annual_temp_c,
             annual_precip_mm: climatological_annual_total_mm(&rain) as f32,
             categories: AtlasDisplayCategories::new(0, koppen),
@@ -511,11 +515,14 @@ impl DetailEvaluator {
                 [a as f32, b as f32],
                 bed_m,
                 direction[2].asin(),
-                snapshot
-                    .climate()
-                    .fields()
-                    .monthly_precipitation_mm_day()
-                    .values(),
+                (
+                    snapshot
+                        .climate()
+                        .fields()
+                        .monthly_precipitation_mm_day()
+                        .values(),
+                    values.micro_detail.moisture_scale(direction, leaf_edge_m),
+                ),
             )
         })
     }

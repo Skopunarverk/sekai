@@ -42,6 +42,26 @@ impl AtlasMicroDetail {
         }
     }
 
+    /// Chart-independent mesoscale moisture multiplier with a zero-centered log perturbation.
+    pub(super) fn moisture_scale(&self, direction: [f64; 3], leaf_edge_m: f64) -> f32 {
+        let nyquist_m = 2.0 * leaf_edge_m;
+        let mut wavelength_m = 60_000.0;
+        let mut gain = 1.0;
+        let mut noise = 0.0;
+        let phase = [17.0, 37.0, 71.0];
+        for _ in 0..3 {
+            if wavelength_m <= nyquist_m {
+                break;
+            }
+            let frequency = self.radius_m / wavelength_m;
+            let point: [f64; 3] = std::array::from_fn(|i| direction[i] * frequency + phase[i]);
+            noise += gain * smoothstep(wavelength_m / nyquist_m - 1.0) * self.noise.get(point);
+            wavelength_m *= 0.5;
+            gain *= 0.5;
+        }
+        (0.18 * noise).exp() as f32
+    }
+
     /// The flat lake plane and its display coverage at a source-chart point.
     pub(super) fn lake_mask(
         &self,
