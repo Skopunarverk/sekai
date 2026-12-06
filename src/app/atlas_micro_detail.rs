@@ -2,19 +2,23 @@
 
 use civ_atlas_terrain::LocatedSurfaceSample;
 use noise::{NoiseFn, Perlin};
+use rustc_hash::FxHashMap;
 
 use crate::view::AtlasDisplayVertex;
-use crate::world::natural::AtlasTerrainSnapshot;
+use crate::world::natural::{AtlasTerrainSnapshot, LandOceanKind};
 use crate::world::spatial::dot;
 
 const LAMBDA_START_M: f64 = 14_000.0;
 const LAMBDA_LAKE_START_M: f64 = 20_000.0;
 const DEEP_OCEAN_M: f64 = -500.0;
+const BLOCKED_LAKE_EDGE_WIDTH: f64 = 0.30;
 
 pub(super) struct AtlasMicroDetail {
     relief: Vec<f64>,
     noise: Perlin,
     radius_m: f64,
+    face_lake_blocked_edges: Vec<u8>,
+    lake_edge_overrides: FxHashMap<(usize, usize), u8>,
 }
 
 impl AtlasMicroDetail {
@@ -35,10 +39,13 @@ impl AtlasMicroDetail {
                 f64::from(hi - lo) / spacing_m * terrain.params().rugged
             })
             .collect();
+        let (face_lake_blocked_edges, lake_edge_overrides) = lake_edge_masks(snapshot);
         Self {
             relief,
             noise: Perlin::new(terrain.params().seed),
             radius_m: snapshot.surface().radius().get(),
+            face_lake_blocked_edges,
+            lake_edge_overrides,
         }
     }
 
@@ -87,34 +94,58 @@ impl AtlasMicroDetail {
         }) else {
             return connected;
         };
-        if !site_lakes.contains(&Some(lake)) {
+        let face = located.source_face;
+        if connected_lake.is_none() && !snapshot.lake_map_face_contains(face, lake) {
             return connected;
         }
         let level = surface_m(lake);
-        let coarse_beds = snapshot.fine_terrain().coarse_terrain().bed_elevation_m();
         let mut w_lake = 0.0;
         let mut w_downstream = 0.0;
-        for ((site, site_lake), weight) in sites.into_iter().zip(site_lakes).zip(located.weights) {
-            if site_lake == Some(lake) {
-                w_lake += weight;
-            } else if f64::from(coarse_beds[site]) < level {
-                w_downstream += weight;
+        let mut separates_lakes = false;
+        if site_lakes.contains(&Some(lake)) {
+            let coarse_beds = snapshot.fine_terrain().coarse_terrain().bed_elevation_m();
+            let land_ocean = snapshot.fields().land_ocean();
+            for ((site, site_lake), weight) in
+                sites.into_iter().zip(site_lakes).zip(located.weights)
+            {
+                if site_lake == Some(lake) {
+                    w_lake += weight;
+                    continue;
+                }
+                let other_lake = site_lake.is_some();
+                separates_lakes |= other_lake;
+                if other_lake
+                    || land_ocean.get(site) == Some(LandOceanKind::Ocean)
+                    || f64::from(coarse_beds[site]) < level
+                {
+                    w_downstream += weight;
+                }
             }
         }
-        if w_downstream <= 0.0 {
+        let blocked = self
+            .lake_edge_overrides
+            .get(&(face, lake))
+            .copied()
+            .unwrap_or(self.face_lake_blocked_edges[face]);
+        let near_blocked_edge = |corner: usize| {
+            blocked & (1 << corner) != 0 && located.weights[corner] < BLOCKED_LAKE_EDGE_WIDTH
+        };
+        if w_downstream <= 0.0 && !(0..3).any(near_blocked_edge) {
             return connected;
         }
-        let mask = self.spillway_mask(direction, 2.0 * leaf_edge_m, [w_lake, w_downstream]);
+        let noise = self.shoreline_noise(direction, 2.0 * leaf_edge_m);
+        let mut mask = if w_downstream > 0.0 {
+            spillway_mask([w_lake, w_downstream], noise, separates_lakes)
+        } else {
+            connected.0
+        };
+        for corner in (0..3).filter(|&corner| near_blocked_edge(corner)) {
+            mask = mask.min(blocked_edge_mask(located.weights[corner], noise));
+        }
         (mask, if mask > 0.0 { level as f32 } else { 0.0 })
     }
 
-    fn spillway_mask(
-        &self,
-        direction: [f64; 3],
-        nyquist_m: f64,
-        [lake, downstream]: [f64; 2],
-    ) -> f32 {
-        let s = (lake - downstream) / (lake + downstream);
+    fn shoreline_noise(&self, direction: [f64; 3], nyquist_m: f64) -> f64 {
         let mut wavelength = LAMBDA_LAKE_START_M;
         let mut gain = 0.5;
         let mut noise = 0.0;
@@ -128,8 +159,7 @@ impl AtlasMicroDetail {
             wavelength *= 0.5;
             gain *= 0.5;
         }
-        let wobble = 0.35 * (1.0 - s * s) * noise;
-        (0.5 + 1.5 * (s + wobble)).clamp(0.0, 1.0) as f32
+        noise
     }
 
     pub(super) fn display_bed_elevation_m(
@@ -244,8 +274,110 @@ impl AtlasMicroDetail {
     }
 }
 
+fn spillway_mask([lake, downstream]: [f64; 2], noise: f64, separates_lakes: bool) -> f32 {
+    let s = (lake - downstream) / (lake + downstream);
+    let envelope = 1.0 - s * s;
+    if separates_lakes {
+        // Bound the wobble so both lakes reach zero before the shared bisector.
+        let wobble = 0.20 * envelope * noise.clamp(-0.55, 0.55);
+        (0.5 + 2.8 * (s - 0.30 + wobble)).clamp(0.0, 1.0) as f32
+    } else {
+        let wobble = 0.35 * envelope * noise;
+        (0.5 + 1.5 * (s + wobble)).clamp(0.0, 1.0) as f32
+    }
+}
+
+fn blocked_edge_mask(weight: f64, noise: f64) -> f32 {
+    let u = (weight / BLOCKED_LAKE_EDGE_WIDTH).clamp(0.0, 1.0);
+    let wobble = 0.28 * 4.0 * u * (1.0 - u) * noise;
+    (3.5 * (u - 0.14 + wobble)).clamp(0.0, 1.0) as f32
+}
+
+fn lake_edge_masks(snapshot: &AtlasTerrainSnapshot) -> (Vec<u8>, FxHashMap<(usize, usize), u8>) {
+    if snapshot.lakes().is_empty() {
+        return Default::default();
+    }
+    let terrain = snapshot.fine_terrain().coarse_terrain();
+    let triangles = terrain.site_triangles();
+    let opposite_edges = |corners: &[usize]| {
+        let [a, b, c] = [corners[0], corners[1], corners[2]];
+        [(b, c), (c, a), (a, b)].map(|(u, v)| (u.min(v), u.max(v)))
+    };
+    let mut wet_faces = Vec::new();
+    let mut wet_sites = vec![false; terrain.bed_elevation_m().len()];
+    let mut edge_faces = FxHashMap::<_, [Option<usize>; 2]>::default();
+    for (face, corners) in triangles.chunks_exact(3).enumerate() {
+        if snapshot.lake_map_find_face_lake(face, |_| true).is_none() {
+            continue;
+        }
+        wet_faces.push(face);
+        for &site in corners {
+            wet_sites[site] = true;
+        }
+        for edge in opposite_edges(corners) {
+            edge_faces.entry(edge).or_default();
+        }
+    }
+    // Index only edges incident to a wet face, including their opposite faces.
+    for (face, corners) in triangles.chunks_exact(3).enumerate() {
+        let [a, b, c] = [corners[0], corners[1], corners[2]].map(|site| wet_sites[site]);
+        if u8::from(a) + u8::from(b) + u8::from(c) < 2 {
+            continue;
+        }
+        for edge in opposite_edges(corners) {
+            if let Some(pair) = edge_faces.get_mut(&edge) {
+                let slot = usize::from(pair[0].is_some());
+                pair[slot] = Some(face);
+            }
+        }
+    }
+    let mut masks = vec![0; triangles.len() / 3];
+    let mut overrides = FxHashMap::default();
+    let mut lakes = Vec::new();
+    for face in wet_faces {
+        let neighbors = opposite_edges(&triangles[3 * face..3 * face + 3]).map(|edge| {
+            let [first, second] = edge_faces[&edge];
+            if first == Some(face) {
+                second
+            } else {
+                first
+            }
+        });
+        lakes.clear();
+        snapshot.lake_map_find_face_lake(face, |lake| {
+            if !lakes.contains(&lake) {
+                lakes.push(lake);
+            }
+            false
+        });
+        let mask_for = |lake| {
+            neighbors
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (corner, neighbor)| {
+                    if neighbor.is_none_or(|face| !snapshot.lake_map_face_contains(face, lake)) {
+                        mask | (1 << corner)
+                    } else {
+                        mask
+                    }
+                })
+        };
+        let default = mask_for(lakes[0]);
+        masks[face] = default;
+        // A split chart can carry multiple lakes with different blocked edges.
+        for &lake in &lakes[1..] {
+            let mask = mask_for(lake);
+            if mask != default {
+                overrides.insert((face, lake), mask);
+            }
+        }
+    }
+    (masks, overrides)
+}
+
 /// Repairs connectivity on the shared Atlas vertices before flat lake planes are bound.
 pub(super) fn repair_water_masks(vertices: &mut [AtlasDisplayVertex], triangles: &[u32]) {
+    const FULL_LAKE: f32 = 0.999;
     if !vertices.iter().any(|v| v.marine > 0.5 || v.lake > 0.5)
         || !vertices.iter().any(|v| v.marine <= 0.5 && v.lake <= 0.5)
     {
@@ -304,15 +436,53 @@ pub(super) fn repair_water_masks(vertices: &mut [AtlasDisplayVertex], triangles:
         }
         touches_marine.then_some(index)
     }));
-    for index in queue {
+    for &index in &queue {
         vertices[index].marine = 1.0;
+    }
+
+    let touches_fade = |vertices: &[AtlasDisplayVertex], index| {
+        neighbors(index).iter().any(|&i| {
+            let mask = vertices[i].lake;
+            mask > 0.0 && mask < FULL_LAKE
+        })
+    };
+    queue.clear();
+    queue.extend(
+        vertices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (v.lake >= FULL_LAKE && v.bed_m < v.lake_surface_m).then_some(i)),
+    );
+    let mut head = 0;
+    for _ in 0..4 {
+        let end = queue.len();
+        if head == end {
+            break;
+        }
+        while head < end {
+            let parent = queue[head];
+            let level = vertices[parent].lake_surface_m;
+            for &index in neighbors(parent) {
+                let vertex = &vertices[index];
+                if vertex.lake == 0.0
+                    && vertex.marine <= 0.5
+                    && vertex.bed_m < level
+                    && !touches_fade(vertices, index)
+                {
+                    vertices[index].lake = 1.0;
+                    vertices[index].lake_surface_m = level;
+                    queue.push(index);
+                }
+            }
+            head += 1;
+        }
     }
 
     let promotions: Vec<_> = vertices
         .iter()
         .enumerate()
         .filter_map(|(index, vertex)| {
-            if vertex.lake > 0.0 || vertex.marine > 0.5 {
+            if vertex.lake > 0.0 || vertex.marine > 0.5 || touches_fade(vertices, index) {
                 return None;
             }
             let neighbors = neighbors(index);
@@ -346,15 +516,19 @@ mod tests {
 
     #[test]
     fn spillway_and_marine_masks_preserve_their_shore_boundaries() {
-        let detail = AtlasMicroDetail {
-            relief: vec![],
-            noise: Perlin::new(7),
-            radius_m: 6_371_000.0,
-        };
-        let mask = |weights| detail.spillway_mask([0.6, 0.8, 0.0], LAMBDA_LAKE_START_M, weights);
+        let mask = |weights| spillway_mask(weights, 0.0, false);
         assert_eq!(mask([1.0, 0.0]), 1.0);
         assert_eq!(mask([0.0, 1.0]), 0.0);
         assert!(mask([0.49, 0.51]) < 0.5 && mask([0.51, 0.49]) > 0.5);
+        assert_eq!(
+            (
+                spillway_mask([1.0, 0.0], 0.55, true),
+                spillway_mask([0.5, 0.5], 0.55, true),
+                blocked_edge_mask(0.0, 0.55),
+                blocked_edge_mask(0.30, -0.55),
+            ),
+            (1.0, 0.0, 0.0, 1.0),
+        );
 
         let mut vertices = [
             (-40.0, 1.0),
@@ -387,6 +561,8 @@ mod tests {
             relief: vec![],
             noise: Perlin::new(7),
             radius_m: 6_371_000.0,
+            face_lake_blocked_edges: Vec::new(),
+            lake_edge_overrides: FxHashMap::default(),
         };
         let direction = [0.6, 0.8, 0.0];
         let land = |edge| detail.displacement(direction, edge, 0.02, 150.0, None);

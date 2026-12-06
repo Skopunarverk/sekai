@@ -776,6 +776,20 @@ impl AtlasTerrainSnapshot {
         (marine, lake)
     }
 
+    /// Whether the closed lake map reaches this source face with the given lake.
+    pub(crate) fn lake_map_face_contains(&self, face: usize, lake: usize) -> bool {
+        self.site_water.lakes.face_contains_lake(face, lake)
+    }
+
+    /// Reads lake ownership within one source face without sampling the bed.
+    pub(crate) fn lake_map_find_face_lake(
+        &self,
+        face: usize,
+        matches: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        self.site_water.lakes.find_face_lake(face, matches)
+    }
+
     fn bind_surface_sample(
         &self,
         direction: [f64; 3],
