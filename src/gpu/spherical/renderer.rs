@@ -3920,8 +3920,9 @@ mod tests {
         assert!(zoomed.zoom_by(SphericalProjectionKind::Equirectangular, 32.0));
         let high = render(&mut renderer, zoomed);
         let column_span = |pixels: &[u8]| {
+            // Measure the >=50% SDF capsule core so the 0.65 px AA fringe does not inflate width.
             let rows = (0..viewport[1] as usize)
-                .filter(|&row| pixels[(row * viewport[0] as usize + 128) * 4 + 3] != 0)
+                .filter(|&row| pixels[(row * viewport[0] as usize + 128) * 4 + 3] >= 128)
                 .collect::<Vec<_>>();
             rows.last().unwrap() - rows.first().unwrap() + 1
         };
