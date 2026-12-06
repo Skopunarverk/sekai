@@ -1,5 +1,7 @@
 //! Deterministic human-geography generation stages built read-only atop `AtlasTerrainArtifact`.
 
+mod city_plan;
+mod city_plan_layout;
 mod civilization;
 mod geofeatures;
 mod gravity;
@@ -32,6 +34,10 @@ use crate::world::human::{
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 
+pub use city_plan::{
+    classify_city_morphology, derive_causal_city_tags, extract_city_boundary_conditions,
+    generate_local_city_plan,
+};
 pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};

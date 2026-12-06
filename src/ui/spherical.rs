@@ -736,6 +736,38 @@ impl SphericalCanvasState {
         }
     }
 
+    /// Returns the settlement whose marker is nearest a canvas-local point within its tier's
+    /// hit radius (shared by click picking and the hover name label).
+    fn settlement_at_screen(
+        &self,
+        geom: &crate::view::PreparedHumanGlobeGeometry,
+        screen: [f64; 2],
+        canvas_size: [f64; 2],
+    ) -> Option<crate::world::human::SettlementId> {
+        let mut best: Option<(crate::world::human::SettlementId, f64)> = None;
+        for s in geom.settlements() {
+            let Some(pos) = self.project_direction_to_screen(s.direction, canvas_size) else {
+                continue;
+            };
+            let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
+            let hit_r = match s.tier {
+                crate::world::human::SettlementTier::Metropolis => {
+                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 2.0
+                }
+                crate::world::human::SettlementTier::RegionalCenter => {
+                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS
+                }
+                crate::world::human::SettlementTier::Town => {
+                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS - 1.5
+                }
+            };
+            if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((s.id, d));
+            }
+        }
+        best.map(|(sid, _)| sid)
+    }
+
     fn pick_human_entity_in_screen_space(
         &self,
         geom: &crate::view::PreparedHumanGlobeGeometry,
@@ -747,28 +779,7 @@ impl SphericalCanvasState {
 
         // 1. Settlements (highest priority when visible).
         if self.show_settlements {
-            let mut best: Option<(crate::world::human::SettlementId, f64)> = None;
-            for s in geom.settlements() {
-                let Some(pos) = project_dir(s.direction) else {
-                    continue;
-                };
-                let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
-                let hit_r = match s.tier {
-                    crate::world::human::SettlementTier::Metropolis => {
-                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 2.0
-                    }
-                    crate::world::human::SettlementTier::RegionalCenter => {
-                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS
-                    }
-                    crate::world::human::SettlementTier::Town => {
-                        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS - 1.5
-                    }
-                };
-                if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((s.id, d));
-                }
-            }
-            if let Some((sid, _)) = best {
+            if let Some(sid) = self.settlement_at_screen(geom, screen, canvas_size) {
                 return Some(SelectedSurfaceEntity::Settlement(sid));
             }
         }
@@ -2409,8 +2420,8 @@ fn show_quick_overlay_bar(
             }
             let mut labels = state.show_place_labels;
             if ui
-                .checkbox(&mut labels, "地名标注（国名·族名·城名）")
-                .on_hover_text("M5 文化语言音译地名：国名居中国土，城名随缩放分级显示并自动避让")
+                .checkbox(&mut labels, "地名标注（政权·城·山河海）")
+                .on_hover_text("M5 文化语言地名：政权/文化、大洋/海域、山脉/河流与分级聚落标注")
                 .changed()
             {
                 actions.push(SphericalCanvasAction::SetPlaceLabelsVisible(labels));
@@ -2439,7 +2450,7 @@ fn show_quick_overlay_bar(
             if ui
                 .checkbox(&mut settlements, "聚落点位（大都市·中心·城镇）")
                 .on_hover_text(
-                    "M2 地理泊松聚落与分级标志（双环大都市、实心区域中心、缩放淡显城镇）",
+                    "M2/M4 扁平分级聚落标志（实心带点国都圆、大都市圆、区域中心与缩放淡显城镇）",
                 )
                 .changed()
             {
@@ -3859,42 +3870,16 @@ pub fn paint_spherical_canvas_legend(
                         let fill_c = linear_to_color32(crate::view::SETTLEMENT_CAPITAL_FILL_LINEAR);
                         let out_c =
                             linear_to_color32(crate::view::SETTLEMENT_CAPITAL_OUTLINE_LINEAR);
-                        painter.circle_filled(center, 5.5, out_c);
-                        painter.circle_filled(center, 4.4, fill_c);
-                        let r_outer = 3.2_f32;
-                        let r_inner = 1.35_f32;
-                        for k in 0..5 {
-                            let a_tip = -std::f32::consts::FRAC_PI_2
-                                + k as f32 * (std::f32::consts::TAU / 5.0);
-                            let a_left = a_tip - std::f32::consts::PI / 5.0;
-                            let a_right = a_tip + std::f32::consts::PI / 5.0;
-                            let tip = egui::pos2(
-                                center.x + r_outer * a_tip.cos(),
-                                center.y + r_outer * a_tip.sin(),
-                            );
-                            let left = egui::pos2(
-                                center.x + r_inner * a_left.cos(),
-                                center.y + r_inner * a_left.sin(),
-                            );
-                            let right = egui::pos2(
-                                center.x + r_inner * a_right.cos(),
-                                center.y + r_inner * a_right.sin(),
-                            );
-                            painter.add(egui::Shape::convex_polygon(
-                                vec![center, left, tip, right],
-                                out_c,
-                                egui::Stroke::NONE,
-                            ));
-                        }
+                        painter.circle_filled(center, 4.0, out_c);
+                        painter.circle_filled(center, 3.1, fill_c);
+                        painter.circle_filled(center, 1.35, out_c);
                     }
                     LegendGlyph::SettlementMetro => {
                         let center = egui::pos2(x + gw * 0.5, cy);
                         let fill_c = linear_to_color32(crate::view::SETTLEMENT_METRO_FILL_LINEAR);
                         let out_c = linear_to_color32(crate::view::SETTLEMENT_METRO_OUTLINE_LINEAR);
-                        painter.circle_filled(center, 5.2, out_c);
-                        painter.circle_filled(center, 4.1, fill_c);
-                        painter.circle_filled(center, 2.7, out_c);
-                        painter.circle_filled(center, 1.7, fill_c);
+                        painter.circle_filled(center, 3.1, out_c);
+                        painter.circle_filled(center, 2.35, fill_c);
                     }
                     LegendGlyph::SettlementRegional => {
                         let center = egui::pos2(x + gw * 0.5, cy);
@@ -3902,19 +3887,19 @@ pub fn paint_spherical_canvas_legend(
                             linear_to_color32(crate::view::SETTLEMENT_REGIONAL_FILL_LINEAR);
                         let out_c =
                             linear_to_color32(crate::view::SETTLEMENT_REGIONAL_OUTLINE_LINEAR);
-                        painter.circle_filled(center, 3.8, out_c);
-                        painter.circle_filled(center, 2.7, fill_c);
+                        painter.circle_filled(center, 2.3, out_c);
+                        painter.circle_filled(center, 1.65, fill_c);
                     }
                     LegendGlyph::SettlementTown => {
                         let center = egui::pos2(x + gw * 0.5, cy);
                         let fill_c = linear_to_color32(crate::view::SETTLEMENT_TOWN_FILL_LINEAR);
                         let out_c = linear_to_color32(crate::view::SETTLEMENT_TOWN_OUTLINE_LINEAR);
-                        painter.circle_filled(center, 2.7, out_c);
-                        painter.circle_filled(center, 1.8, fill_c);
+                        painter.circle_filled(center, 1.7, out_c);
+                        painter.circle_filled(center, 1.15, fill_c);
                     }
                     LegendGlyph::MountainPass => {
                         let cx = x + gw * 0.5;
-                        let r = 4.6_f32;
+                        let r = 3.2_f32;
                         let pts = vec![
                             egui::pos2(cx, cy - r),
                             egui::pos2(cx + r, cy),
@@ -3925,7 +3910,7 @@ pub fn paint_spherical_canvas_legend(
                             pts,
                             linear_to_color32(crate::view::PASS_MARKER_FILL_LINEAR),
                             egui::Stroke::new(
-                                1.1_f32,
+                                0.8_f32,
                                 linear_to_color32(crate::view::PASS_MARKER_OUTLINE_LINEAR),
                             ),
                         ));
@@ -4181,11 +4166,9 @@ pub fn paint_spherical_canvas_legend(
     }
 }
 
-/// Paints discrete mineral deposit markers (distinct shapes by category, sized by
-/// grade) over both 2D map projections and the 3D globe, plus a compact bottom-right
-/// mineral legend when mineral markers or suitability heatmap are visible.
 /// Places and paints M5 place-name labels over the canvas (2D map and 3D globe share one
-/// path), returning the placed boxes for same-source label picking (M5 spec §4.2–§4.3).
+/// path), plus the name of the hovered settlement, returning the placed labels for
+/// same-source label picking (M5 spec §4.2–§4.3).
 pub(crate) fn paint_spherical_place_labels(
     ui: &egui::Ui,
     presentation: &PublishedSphericalPresentation,
@@ -4193,8 +4176,8 @@ pub(crate) fn paint_spherical_place_labels(
     rect: egui::Rect,
 ) -> crate::view::PlacedMapLabels {
     use crate::view::{
-        place_label_ink_rgba, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
-        PLACE_LABEL_HALO_RGBA, TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+        place_hover_label, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
+        REGIONAL_LABEL_MIN_PX_PER_RAD, TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
     };
 
     let Some(atlas) = presentation.document().atlas() else {
@@ -4221,65 +4204,187 @@ pub(crate) fn paint_spherical_place_labels(
         pixels_per_point,
         area_layer,
         settlements: state.show_settlements,
+        regional_centers: physical_px_per_rad >= REGIONAL_LABEL_MIN_PX_PER_RAD,
         towns: physical_px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
         rivers: state.show_rivers,
     };
     let labels = atlas.map_labels();
     let locator = presentation.locator();
-    let placed = place_map_labels(
-        labels,
-        &request,
-        |dir| state.project_direction_to_screen(dir, canvas_size),
-        |screen| {
-            state
-                .screen_direction(screen, canvas_size)
-                .and_then(|dir| locator.locate_cell(dir))
-        },
-    );
-
+    let project = |dir| state.project_direction_to_screen(dir, canvas_size);
+    let carto_font_id = |role: crate::view::MapLabelFont, font_px: f64| {
+        egui::FontId::new(
+            font_px as f32,
+            egui::FontFamily::Name(std::sync::Arc::from(role.family_name())),
+        )
+    };
+    // Glyph advances come from the exact cartographic font the painter uses, so boxes match ink.
+    let placed = ui.fonts(|fonts| {
+        place_map_labels(
+            labels,
+            &request,
+            project,
+            |screen| {
+                state
+                    .screen_direction(screen, canvas_size)
+                    .and_then(|dir| locator.locate_cell(dir))
+            },
+            |role, c, font_px| f64::from(fonts.glyph_width(&carto_font_id(role, font_px), c)),
+        )
+    });
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .filter(|pos| state.show_settlements && rect.contains(*pos))
+        .and_then(|pos| {
+            let local = pos - rect.min;
+            state.settlement_at_screen(
+                atlas.human_geometry(),
+                [f64::from(local.x), f64::from(local.y)],
+                canvas_size,
+            )
+        })
+        .filter(|&id| {
+            placed
+                .labels
+                .iter()
+                .all(|l| l.target != crate::view::MapLabelTarget::Settlement(id))
+        });
     let painter = ui.painter_at(rect);
-    let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-    let halo = rgba(PLACE_LABEL_HALO_RGBA);
-    let halo_offsets = [
-        egui::vec2(-1.0, 0.0),
-        egui::vec2(1.0, 0.0),
-        egui::vec2(0.0, -1.0),
-        egui::vec2(0.0, 1.0),
-        egui::vec2(-0.8, -0.8),
-        egui::vec2(0.8, -0.8),
-        egui::vec2(-0.8, 0.8),
-        egui::vec2(0.8, 0.8),
-    ];
-    let mut glyph = [0_u8; 4];
-    for label in &placed.labels {
-        let Some(candidate) = labels.candidate(label.candidate) else {
-            continue;
-        };
-        let font = egui::FontId::proportional(label.font_px as f32);
-        let ink = rgba(place_label_ink_rgba(label.style));
-        // Glyph-by-glyph at the placed centers, so painting and picking share one layout.
-        for (ch, center) in candidate
-            .text
-            .chars()
-            .zip(&placed.glyph_centers[label.glyphs.clone()])
-        {
-            let text: &str = ch.encode_utf8(&mut glyph);
-            let origin = rect.min + egui::vec2(center[0] as f32, center[1] as f32);
-            for offset in halo_offsets {
-                painter.text(
-                    origin + offset,
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    font.clone(),
-                    halo,
-                );
-            }
-            painter.text(origin, egui::Align2::CENTER_CENTER, text, font.clone(), ink);
-        }
+    paint_place_label_glyphs(&painter, rect, labels, &placed, false);
+    if let Some(id) = hovered {
+        let hover = ui.fonts(|fonts| {
+            place_hover_label(labels, id, &request, project, |role, c, font_px| {
+                f64::from(fonts.glyph_width(&carto_font_id(role, font_px), c))
+            })
+        });
+        paint_place_label_glyphs(&painter, rect, labels, &hover, true);
     }
     placed
 }
 
+/// Paints placed labels using dedicated cartographic serif/italic families: horizontal labels
+/// render as single kerned `LayoutJob` lines (supporting two-line stacked seas/oceans), while
+/// curved river and mountain-range labels render glyph by glyph along their smoothed tangent.
+fn paint_place_label_glyphs(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    labels: &crate::view::PreparedMapLabels,
+    placed: &crate::view::PlacedMapLabels,
+    hover_plate: bool,
+) {
+    use crate::view::{
+        place_label_colors, PLACE_LABEL_HOVER_BORDER_RGBA, PLACE_LABEL_HOVER_PLATE_RGBA,
+    };
+
+    let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    // Tight 4-way diagonal micro-halo + soft vertical drop shadow preserves crisp serif hairlines
+    // over both dark oceans and bright snow peaks without creating heavy opaque sticker halos.
+    const MICRO_HALO_OFFSETS: [egui::Vec2; 4] = [
+        egui::vec2(-0.55, -0.55),
+        egui::vec2(0.55, -0.55),
+        egui::vec2(-0.55, 0.55),
+        egui::vec2(0.55, 0.55),
+    ];
+    const DROP_SHADOW_OFFSET: egui::Vec2 = egui::vec2(0.0, 0.85);
+
+    for label in &placed.labels {
+        let Some(candidate) = labels.candidate(label.candidate) else {
+            continue;
+        };
+        let font = egui::FontId::new(
+            label.font_px as f32,
+            egui::FontFamily::Name(std::sync::Arc::from(label.style.font().family_name())),
+        );
+        let colors = place_label_colors(label.style);
+        let ink = rgba(colors.ink);
+        let halo = rgba(colors.halo);
+        let shadow = rgba(colors.shadow);
+        let tracking = (label.font_px * label.style.tracking_em()) as f32;
+
+        if !label.lines.is_empty() {
+            for line in &placed.lines[label.lines.clone()] {
+                let text = &candidate.text[line.text_range.clone()];
+                let mut job = egui::text::LayoutJob::single_section(
+                    text.to_owned(),
+                    egui::text::TextFormat {
+                        font_id: font.clone(),
+                        extra_letter_spacing: tracking,
+                        color: ink,
+                        ..Default::default()
+                    },
+                );
+                job.round_output_to_gui = false;
+                let galley = painter.layout_job(job);
+                let center = rect.min + egui::vec2(line.center[0] as f32, line.center[1] as f32);
+                let corner = center - 0.5 * galley.size();
+                if hover_plate {
+                    let plate = egui::Rect::from_min_size(corner, galley.size())
+                        .expand2(egui::vec2(5.0, 2.0));
+                    painter.rect(
+                        plate,
+                        egui::CornerRadius::same(4),
+                        rgba(PLACE_LABEL_HOVER_PLATE_RGBA),
+                        egui::Stroke::new(0.8_f32, rgba(PLACE_LABEL_HOVER_BORDER_RGBA)),
+                        egui::StrokeKind::Outside,
+                    );
+                } else {
+                    painter.add(
+                        egui::epaint::TextShape::new(
+                            corner + DROP_SHADOW_OFFSET,
+                            galley.clone(),
+                            shadow,
+                        )
+                        .with_override_text_color(shadow),
+                    );
+                    for offset in MICRO_HALO_OFFSETS {
+                        painter.add(
+                            egui::epaint::TextShape::new(corner + offset, galley.clone(), halo)
+                                .with_override_text_color(halo),
+                        );
+                    }
+                }
+                painter.add(egui::epaint::TextShape::new(corner, galley, ink));
+            }
+            continue;
+        }
+
+        // Curved linear features (rivers and mountain ranges): glyph by glyph along tangent.
+        for (ch, glyph) in candidate
+            .text
+            .chars()
+            .zip(&placed.glyphs[label.glyphs.clone()])
+        {
+            if ch.is_whitespace() {
+                continue;
+            }
+            let galley = painter.layout_no_wrap(ch.to_string(), font.clone(), ink);
+            let angle = glyph.angle as f32;
+            // TextShape rotates about its top-left corner; offset it so the box center lands
+            // on the placed glyph center.
+            let half = 0.5 * galley.size();
+            let (sin, cos) = angle.sin_cos();
+            let corner = rect.min + egui::vec2(glyph.center[0] as f32, glyph.center[1] as f32)
+                - egui::vec2(cos * half.x - sin * half.y, sin * half.x + cos * half.y);
+            painter.add(
+                egui::epaint::TextShape::new(corner + DROP_SHADOW_OFFSET, galley.clone(), shadow)
+                    .with_override_text_color(shadow)
+                    .with_angle(angle),
+            );
+            for offset in MICRO_HALO_OFFSETS {
+                painter.add(
+                    egui::epaint::TextShape::new(corner + offset, galley.clone(), halo)
+                        .with_override_text_color(halo)
+                        .with_angle(angle),
+                );
+            }
+            painter.add(egui::epaint::TextShape::new(corner, galley, ink).with_angle(angle));
+        }
+    }
+}
+
+/// Paints discrete mineral deposit markers (distinct shapes by category, sized by
+/// grade) over both 2D map projections and the 3D globe, plus a compact bottom-right
+/// mineral legend when mineral markers or suitability heatmap are visible.
 pub(crate) fn paint_mineral_deposits(
     ui: &egui::Ui,
     state: &SphericalCanvasState,

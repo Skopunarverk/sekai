@@ -630,14 +630,14 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
         }
     }
     if input.shape == 0u {
-        // Shape 0: mountain-pass diamond (M1).
+        // Shape 0: mountain-pass flat diamond (M1), minimalist hairline rim.
         let dist = abs(input.uv.x) + abs(input.uv.y);
         if dist > 1.0 {
             discard;
         }
-        let aa = max(fwidth(dist), 0.04);
+        let aa = max(fwidth(dist), 0.06);
         let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
-        let border_mix = smoothstep(0.64 - aa, 0.64 + aa, dist);
+        let border_mix = smoothstep(0.76 - aa, 0.76 + aa, dist);
         let base_color = mix(input.fill_color, input.outline_color, border_mix);
         return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
     }
@@ -646,45 +646,38 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
     if r > 1.0 {
         discard;
     }
-    let aa = max(fwidth(r), 0.04);
+    let aa = max(fwidth(r), 0.06);
     let outer_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, r);
 
     if input.shape == 1u {
-        // Shape 1: Metropolis concentric double-ring emblem (M2).
-        let outer_border = smoothstep(0.80 - aa, 0.80 + aa, r);
-        let inner_ring = smoothstep(0.42 - aa, 0.42 + aa, r) * (1.0 - smoothstep(0.58 - aa, 0.58 + aa, r));
-        let outline_mix = clamp(outer_border + inner_ring, 0.0, 1.0);
-        let base_color = mix(input.fill_color, input.outline_color, outline_mix);
+        // Shape 1: Metropolis flat solid circle with fine dark hairline rim (Azgaar FMG style).
+        let border_mix = smoothstep(0.76 - aa, 0.76 + aa, r);
+        let base_color = mix(input.fill_color, input.outline_color, border_mix);
         return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
     }
 
     if input.shape == 2u {
-        // Shape 2: RegionalCenter solid circle with crisp dark outline (M2).
-        let border_mix = smoothstep(0.68 - aa, 0.68 + aa, r);
+        // Shape 2: RegionalCenter smaller flat dot with fine hairline rim.
+        let border_mix = smoothstep(0.72 - aa, 0.72 + aa, r);
         let base_color = mix(input.fill_color, input.outline_color, border_mix);
         return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
     }
 
     if input.shape == 4u {
-        // Shape 4: M4 sovereign polity Capital medallion (dark rim, crimson disc, bright golden 5-point star).
-        let outer_border = smoothstep(0.76 - aa, 0.76 + aa, r);
-        // Polar 5-pointed star SDF centered in uv (points upward at -y in screen space).
-        let angle = atan2(input.uv.x, -input.uv.y);
-        let sector = 1.25663706; // 2*pi / 5
-        let local_a = abs(angle - sector * floor(angle / sector + 0.5));
-        let star_r = 0.64 / (cos(local_a) + 1.18 * sin(local_a));
-        let star_mask = 1.0 - smoothstep(star_r - aa, star_r + aa, r);
-        let star_gold = vec4<f32>(1.00, 0.90, 0.42, 1.0);
-        let disc_color = mix(input.fill_color, input.outline_color, outer_border);
-        let base_color = mix(disc_color, star_gold, star_mask * (1.0 - outer_border));
+        // Shape 4: M4 sovereign Capital flat circled-dot (Azgaar FMG / Swisstopo capital circle:
+        // flat warm-ivory disc with fine dark-slate rim and centered dark-slate dot).
+        let outer_border = smoothstep(0.78 - aa, 0.78 + aa, r);
+        let center_dot = 1.0 - smoothstep(0.34 - aa, 0.34 + aa, r);
+        let ink_mix = clamp(outer_border + center_dot, 0.0, 1.0);
+        let base_color = mix(input.fill_color, input.outline_color, ink_mix);
         return vec4<f32>(base_color.rgb, base_color.a * outer_alpha);
     }
 
-    // Shape 3: Town soft dot with rotation-invariant shader-side zoom fade (M2),
+    // Shape 3: Town tiny flat pinpoint with rotation-invariant shader-side zoom fade (M2),
     // synchronized with Local feeder roads via view_px_per_rad().
     let px_per_rad = view_px_per_rad();
     let zoom_fade = mix(0.28, 1.0, smoothstep(260.0, 560.0, px_per_rad));
-    let border_mix = smoothstep(0.60 - aa, 0.60 + aa, r);
+    let border_mix = smoothstep(0.66 - aa, 0.66 + aa, r);
     let base_color = mix(input.fill_color, input.outline_color, border_mix);
     return vec4<f32>(base_color.rgb, base_color.a * outer_alpha * zoom_fade);
 }

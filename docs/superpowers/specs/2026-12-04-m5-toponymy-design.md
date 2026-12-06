@@ -116,6 +116,25 @@
 
 ---
 
+### 4.4 修订：地图标注改用拉丁转写、城名分级与悬停显示（用户指令，2026-12-04）
+- **地图文字**：地图上的全部标注改用拉丁转写，通名改为英文（`Nosunil River`、`Diziba Mountains`、`Schesbun Sea`、`Tuha Ocean`；族名只用专名 `Vanen`）；政权、文化与大洋名按地图集惯例全大写宽字距。检视栏与悬停面板保持“汉字（拉丁）”。通名中英文对照只在 `view::map_labels::GenericTerm` 一处定义。真值层产物不变，不升版本。
+- **字宽**：拉丁字母不等宽，放置改用调用方提供的真实字体字宽（`egui` `Fonts::glyph_width`，与绘制同一字体），逐字记录中心、旋转角与字宽；碰撞与拾取都用旋转后字框的外接矩形。线状标注（河流、山脉）逐字沿切线旋转，整体保持自左向右。
+- **城名缩小与缩放分级**：字号降为首都 12、大都市 11、区域中心 10、城镇 9.5 px（面状名下限随之降为 12 px，仍不低于首都）。首都与大都市始终参与放置；区域中心自 `REGIONAL_LABEL_MIN_PX_PER_RAD`（= `ROAD_LOCAL_FADE_START_PX_PER_RAD`，与支路同一细节层级出现）起参与；城镇仍以 `TOWN_MARKER_FULL_OPACITY_PX_PER_RAD` 为门槛。
+- **悬停显示**：鼠标悬停任一聚落标记（与点击拾取同一命中判定 `settlement_at_screen`）而其名字未被放置时，在标记旁临时显示其名字（不参与避让、绘制于最上层）。
+- 实拍（种子 `27276201`，二维全球视图）：只剩首都与大都市名，区域中心与城镇圆点不再挤满名字；拉丁字宽较大，全球视图下只有 1 个大洋名能完整落在洋面内（汉字时为 3 个），放大后出现更多。
+- **国名/族名溢出回退**：全球视图下国家屏上等面积直径约 35–55 px，而最小字号的大写国名约 60–80 px，按“逐字落区”规则一个也放不下。故对政权与文化名增加回退：严格规则在各字号都失败后，以最小字号再试一次，要求中间字母与至少一半字母落在本区域内，其余字母只可落在海、荒野或无主边疆上，**不得压到另一政权（或另一文化）领土**。依据：Imhof (1975) 面状注记“尽量在区内，区小则可外延”的原则；小国名伸入相邻海面是常见地图集做法，而不入侵邻国保证名字归属无歧义。海与洋仍只用严格规则。实拍：全球视图下 26 个政权中 8 个显示国名（其余与城名、邻国冲突，放大后出现）。
+
+### 4.5 修订：制图字族体系、深色底图配色与排版精修（用户指令，2026-12-05）
+- **专用制图字族（SIL OFL 1.1）**：此前地图标注复用 UI 界面的 `NotoSansSC-Regular` 无衬线字族，拉丁字形厚重呆板、缺乏类别区分。现内嵌四款开源制图衬线体（见 `assets/fonts/README.md` 与 `OFL.txt`，通过 `egui::FontFamily::Name` 独立注册，不影响中文 UI）：
+  - `Cinzel Regular`（罗马碑刻大写衬线，`MapLabelFont::DisplaySerif`）：政权、文化、山脉；
+  - `EB Garamond Italic`（古典文艺复兴真斜体，`MapLabelFont::ItalicSerif`）：大洋、海、河流（水系用斜体衬线，Imhof 1975 / Brewer 2016 通用制图惯例）；
+  - `Source Serif 4 Medium`（光学微调出版衬线，`MapLabelFont::SerifMedium`）：政权首都；
+  - `Source Serif 4 Regular`（`MapLabelFont::Serif`）：大都市、区域中心、城镇。
+- **消除发胀白边与深色底图配色**：Sekai 的阴影晕渲地形与深海等深线在亮/暗 UI 主题下均呈中深色调；原 8 方向不透明浅米色描边（`alpha = 215` 叠印近 100%）在深海与暗地貌上形成发胀贴纸感。改为各要素独立的 `PlaceLabelColors { ink, halo, shadow }`（SSOT 归 `src/view/palette.rs`）：采用柔和暖象牙/香槟金（政权、文化、首都、聚落）与雾蓝/水冰蓝（大洋、海、河流）浅色字墨，配合 4 向 `0.65 px` 半透明深褐/深海微晕与 `(0, 1.0)` 柔和投影；悬停未放置聚落时配半透明深底金边铭牌。
+- **整行连字排版与海域双行堆叠**：水平标注（政权、文化、海、洋、聚落）由单字拆绘改为每行一个 `LayoutJob`（保留原生 TrueType 字距微调与 `extra_letter_spacing`），消除 `Pilil` 等逐字居中错位并降低绘制调用；大洋与边缘海在单行超宽时自动回退为居中双行堆叠（如 `GOHAGA` / `OCEAN`），并在严格落区判定中同时校验字框左右边缘。
+- **呼吸间距与曲线注记防折角**：碰撞框外扩 `COLLISION_PADDING_PX`（拾取框保持紧贴字框），聚落标记间距放宽至 `POINT_LABEL_GAP_PX`；河流与山脉弯曲注记改用跨越单字宽度的弦切向平滑转角，并加入相邻字转角上限（`LINE_LABEL_MAX_TURN_RAD = 35°`）与最大倾角上限（`LINE_LABEL_MAX_TILT_RAD = 75°`），避开急弯河段。
+- 实拍对比（种子 `27276201`，1776×1029 窗口，二维 Equal Earth 全球视图）：发胀白边消失，字形层级清晰；双行堆叠使 4 处大洋（`GOHAGA OCEAN`、`PASTIS OCEAN`、`HIRPU OCEAN`、`SESES OCEAN`）与 2 处边缘海（`Nurtel Sea`、`Pilil Sea`）在全球视图即可完整落入海域内。真值层产物不变，不升版本。
+
 ## 5. 常量（`src/world/human/constants.rs` 与 `src/view/`）
 - 真值层：`HUMAN_TOPONYMY_MODEL_VERSION`、`TOPONYM_MIN_LATIN_CHARS = 4`、`TOPONYM_MAX_LATIN_CHARS = 12`（O'Leary 默认 5/12，下限放到 4 以容纳两字汉名）、`TOPONYM_MIN_ZH_CHARS = 2`、`TOPONYM_MAX_ZH_CHARS = 5`、`TOPONYM_MAX_NAME_ATTEMPTS`、`TOPONYM_MAX_SYLLABLE_ATTEMPTS`。
 - 呈现层：面状标注字号比例与上下限、点状标注字号（按等级）、标记与文字间距、网格单元尺寸、`TOWN_MARKER_FULL_OPACITY_PX_PER_RAD`。属于制图样式先验，取值以规范种子实拍截图校核后钉定，记录在基线报告。
@@ -214,3 +233,5 @@
 | 外名取最近民族 | 图上 Voronoi（多源 Dijkstra）最近种子划分 | `world::spatial::nearest_label` |
 | 线状注记屈曲字列、字头朝上 | GB/T 20257.1-2017《国家基本比例尺地图图式 第1部分》注记排列 | `view::map_labels::place_line_label` |
 | 山脉注记沿主轴 | 面积加权主成分分析（切平面 PCA） | `view::map_labels::range_axis` |
+| 制图衬线/斜体字族分工与深色底图微晕配色 | Imhof (1975)；Brewer (2016) *Designing Better Maps* Ch. 5；SIL OFL 1.1 字体（Cinzel / EB Garamond / Source Serif 4） | `view::map_labels::MapLabelFont`、`view::palette::place_label_colors`、`app::setup_fonts` |
+| 弯曲注记弦切向平滑与转角门限 | Imhof (1975) 河流平滑段注记原则；Mapbox GL `text-max-angle` | `view::map_labels::place_line_label` |

@@ -1064,6 +1064,7 @@ pub struct TemplateApp {
     mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
     show_about_window: bool,
     about_attribution_copied: bool,
+    city_plan_viewer: crate::ui::city_plan::CityPlanViewerState,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
     build_observation: Option<BuildObservation>,
@@ -1243,6 +1244,7 @@ impl Default for TemplateApp {
             mineral_validation_error: None,
             show_about_window: false,
             about_attribution_copied: false,
+            city_plan_viewer: crate::ui::city_plan::CityPlanViewerState::new(),
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
             build_observation: None,
@@ -3523,6 +3525,7 @@ impl TemplateApp {
     }
 
     fn setup_fonts(ctx: &egui::Context) {
+        use crate::view::MapLabelFont;
         use egui::{FontData, FontDefinitions, FontFamily};
 
         let mut fonts = FontDefinitions::default();
@@ -3541,6 +3544,30 @@ impl TemplateApp {
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, "noto_sans_sc".to_owned());
+
+        // Dedicated cartographic map-label families (SIL OFL 1.1; see assets/fonts/OFL.txt).
+        // Keeping them in named families preserves Noto Sans SC for UI chrome while giving
+        // map lettering classical serif/italic hierarchy (Imhof 1975; Brewer 2016).
+        for role in MapLabelFont::ALL {
+            let bytes: &'static [u8] = match role {
+                MapLabelFont::DisplaySerif => include_bytes!("../assets/fonts/Cinzel-Regular.ttf"),
+                MapLabelFont::ItalicSerif => {
+                    include_bytes!("../assets/fonts/EBGaramond-Italic.ttf")
+                }
+                MapLabelFont::SerifMedium => {
+                    include_bytes!("../assets/fonts/SourceSerif4-Medium.ttf")
+                }
+                MapLabelFont::Serif => include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf"),
+            };
+            let name = role.family_name();
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+            fonts.families.insert(
+                FontFamily::Name(Arc::from(name)),
+                vec![name.to_owned(), "noto_sans_sc".to_owned()],
+            );
+        }
         ctx.set_fonts(fonts);
     }
 }
@@ -4412,6 +4439,44 @@ impl eframe::App for TemplateApp {
                                         ) {
                                             Ok(model) => {
                                                 show_spherical_inspector(ui, model);
+                                                if let (
+                                                    Some(crate::view::SelectedSurfaceEntity::Settlement(sid)),
+                                                    Some(atlas_doc),
+                                                ) = (model.entity(), presentation.document().atlas())
+                                                {
+                                                    let active = self.city_plan_viewer.is_showing(
+                                                        atlas_doc.snapshot().fingerprint(),
+                                                        sid,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    if crate::ui::theme::soft_pill(
+                                                        ui,
+                                                        active,
+                                                        "查看局部城图（M6 地形适配）",
+                                                        crate::ui::theme::DomainAccent::Terrain,
+                                                    )
+                                                    .on_hover_text(
+                                                        "基于真值层 T 岸线、河道、入境干道与高程按需生成局部 2D 地形适配城图",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        let anchor_override = atlas_doc
+                                                            .human_geometry()
+                                                            .settlements()
+                                                            .iter()
+                                                            .find(|s| s.id == sid)
+                                                            .map(|s| s.direction);
+                                                        self.city_plan_viewer.open_for_settlement(
+                                                            atlas_doc.snapshot(),
+                                                            atlas_doc.habitat(),
+                                                            atlas_doc.civilization(),
+                                                            atlas_doc.settlement_routes(),
+                                                            atlas_doc.toponymy(),
+                                                            sid,
+                                                            anchor_override,
+                                                        );
+                                                    }
+                                                }
                                                 if let Some(pick) = derived_pick(
                                                     &self.spherical_canvas_state,
                                                     self.amplified_context.as_deref(),
@@ -4499,6 +4564,7 @@ impl eframe::App for TemplateApp {
         self.try_start_pending_rebuild();
 
         self.show_about_dialog(ctx, &mut spherical_actions);
+        self.show_city_plan_dialog(ctx);
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
 }
@@ -4630,6 +4696,18 @@ impl TemplateApp {
             self.show_about_window = false;
             self.about_attribution_copied = false;
         }
+    }
+
+    fn show_city_plan_dialog(&mut self, ctx: &egui::Context) {
+        let active_fp = self.spherical_presentation.read_resource(|current| {
+            current
+                .as_ref()
+                .and_then(|pres| pres.document().atlas())
+                .map(|doc| *doc.snapshot().fingerprint())
+        });
+        self.city_plan_viewer
+            .sync_world_fingerprint(active_fp.as_ref());
+        self.city_plan_viewer.show_window(ctx);
     }
 
     fn finish_author_input(

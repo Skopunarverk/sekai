@@ -1,0 +1,1313 @@
+//! Interactive 2D embedded egui viewer for M6 on-demand local terrain-adaptive city plans
+//! (`docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md`).
+//!
+//! All cartographic colors come strictly from [`crate::view::CITY_PLAN_PALETTE`] (SSOT),
+//! and hover readouts read directly from [`LocalCityPlan::sample_point`].
+
+use std::f32::consts::FRAC_PI_2;
+
+use egui::{
+    pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Shape,
+    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+};
+
+use crate::generators::human::{extract_city_boundary_conditions, generate_local_city_plan};
+use crate::ui::theme::{self, DomainAccent};
+use crate::view::CITY_PLAN_PALETTE;
+use crate::world::human::{
+    CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
+    CivilizationSnapshot, HabitatSnapshot, LocalCityPlan, SettlementId, SettlementRouteSnapshot,
+    ToponymySnapshot, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+};
+use crate::world::natural::AtlasTerrainSnapshot;
+use crate::world::spatial::UnitVector3;
+
+type TerrainTexKey = ([u8; 32], SettlementId, bool, bool, bool);
+
+/// Stateful single-slot cache and interactive 2D camera for the embedded M6 city-plan window.
+#[derive(Default)]
+pub(crate) struct CityPlanViewerState {
+    open: bool,
+    plan: Option<LocalCityPlan>,
+    last_error: Option<String>,
+    generation_ms: f32,
+    show_contours: bool,
+    show_unbuildable_slope: bool,
+    show_tensor_field: bool,
+    show_zones: bool,
+    show_buildings: bool,
+    zoom: f32,
+    pan_m: Vec2,
+    terrain_texture: Option<TextureHandle>,
+    terrain_texture_key: Option<TerrainTexKey>,
+}
+
+impl CityPlanViewerState {
+    /// Creates a new viewer with default cartographic layers enabled.
+    pub(crate) fn new() -> Self {
+        Self {
+            open: false,
+            plan: None,
+            last_error: None,
+            generation_ms: 0.0,
+            show_contours: true,
+            show_unbuildable_slope: false,
+            show_tensor_field: false,
+            show_zones: true,
+            show_buildings: true,
+            zoom: 1.0,
+            pan_m: Vec2::ZERO,
+            terrain_texture: None,
+            terrain_texture_key: None,
+        }
+    }
+
+    /// Returns `true` when the city-plan window is currently showing `settlement_id`
+    /// for the active world fingerprint.
+    pub(crate) fn is_showing(&self, world_fp: &[u8; 32], settlement_id: SettlementId) -> bool {
+        self.open
+            && self.plan.as_ref().is_some_and(|p| {
+                p.boundary.world_fingerprint == *world_fp
+                    && p.boundary.settlement_id == settlement_id
+            })
+    }
+
+    /// Opens the interactive city-plan window for `settlement_id`, reusing the cached
+    /// [`LocalCityPlan`] when `(world_fingerprint, settlement_id)` matches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_for_settlement(
+        &mut self,
+        atlas: &AtlasTerrainSnapshot,
+        habitat: &HabitatSnapshot,
+        civ: &CivilizationSnapshot,
+        sr: &SettlementRouteSnapshot,
+        names: &ToponymySnapshot,
+        settlement_id: SettlementId,
+        anchor_override: Option<UnitVector3>,
+    ) {
+        let world_fp = *atlas.fingerprint();
+        if self.plan.as_ref().is_some_and(|p| {
+            p.boundary.world_fingerprint == world_fp && p.boundary.settlement_id == settlement_id
+        }) {
+            self.open = true;
+            return;
+        }
+
+        let started = web_or_std_now_ms();
+        let Some(boundary) = extract_city_boundary_conditions(
+            atlas,
+            habitat,
+            civ,
+            sr,
+            names,
+            settlement_id,
+            anchor_override,
+        ) else {
+            self.last_error = Some(format!(
+                "无法为聚落 #{} 提取真值层 T 边界条件",
+                settlement_id.raw()
+            ));
+            self.plan = None;
+            self.open = true;
+            return;
+        };
+
+        match generate_local_city_plan(&boundary) {
+            Ok(plan) => {
+                self.generation_ms = (web_or_std_now_ms() - started).max(0.0) as f32;
+                self.plan = Some(plan);
+                self.last_error = None;
+                self.zoom = 1.0;
+                self.pan_m = Vec2::ZERO;
+                self.terrain_texture = None;
+                self.terrain_texture_key = None;
+                self.open = true;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                self.plan = None;
+                self.open = true;
+            }
+        }
+    }
+
+    /// Clears stale cached plans whenever a new world replaces the active document.
+    pub(crate) fn sync_world_fingerprint(&mut self, active_world_fp: Option<&[u8; 32]>) {
+        let stale = match (active_world_fp, &self.plan) {
+            (Some(fp), Some(plan)) => plan.boundary.world_fingerprint != *fp,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if stale {
+            self.open = false;
+            self.plan = None;
+            self.last_error = None;
+            self.terrain_texture = None;
+            self.terrain_texture_key = None;
+        }
+    }
+
+    /// Draws the floating interactive 2D city-plan window when open.
+    pub(crate) fn show_window(&mut self, ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+
+        let title = match &self.plan {
+            Some(p) => format!(
+                "局部地形城图 · {}（{}）",
+                p.boundary.name_zh, p.boundary.name_latin
+            ),
+            None => "局部地形城图（M6）".to_owned(),
+        };
+
+        let mut open = self.open;
+        egui::Window::new(title)
+            .id(egui::Id::new("sekai_m6_city_plan_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(920.0, 680.0))
+            .min_size(vec2(640.0, 480.0))
+            .show(ctx, |ui| {
+                self.show_window_contents(ctx, ui);
+            });
+        self.open = open;
+    }
+
+    fn show_window_contents(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let ui_palette = theme::palette(ui);
+
+        if let Some(err) = &self.last_error {
+            ui.colored_label(
+                theme::rgb(ui_palette.status_error),
+                format!("城图生成失败：{err}"),
+            );
+            return;
+        }
+        let Some(plan) = self.plan.clone() else {
+            ui.label("尚未选择聚落。请在地图上点击任意聚落后再打开局部城图。");
+            return;
+        };
+
+        // 1. Morphology badge, causal tag ribbon & scale honesty notice.
+        ui.horizontal_wrapped(|ui| {
+            theme::status_pill(ui, plan.boundary.morphology.label_zh(), DomainAccent::Warn);
+            for &tag in &plan.boundary.tags {
+                theme::status_pill(ui, tag.label_zh(), DomainAccent::Terrain);
+            }
+            if let Some(arch) = plan.boundary.culture_archetype {
+                theme::status_pill(ui, arch.label_zh(), DomainAccent::Biome);
+            }
+            if let Some(polity) = &plan.boundary.polity_label {
+                theme::status_pill(ui, polity, DomainAccent::Primary);
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "· {:.1}×{:.1} km · {} 栋建筑 · {:.0} ms",
+                    plan.boundary.window_width_m / 1000.0,
+                    plan.boundary.window_height_m / 1000.0,
+                    plan.buildings.len(),
+                    self.generation_ms
+                ))
+                .size(11.5)
+                .color(theme::rgb(ui_palette.ink_muted)),
+            );
+        });
+
+        ui.add_space(4.0);
+
+        // 2. Layer toggles & view controls.
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.show_contours, "等高线 & 山影");
+            ui.checkbox(&mut self.show_unbuildable_slope, "坡度禁建区(>20.5°)");
+            ui.checkbox(&mut self.show_tensor_field, "张量引导场");
+            ui.checkbox(&mut self.show_zones, "城区 & 农垦");
+            ui.checkbox(&mut self.show_buildings, "建筑轮廓");
+            ui.separator();
+            if ui.button("重置视图").clicked() {
+                self.zoom = 1.0;
+                self.pan_m = Vec2::ZERO;
+            }
+            ui.label(
+                egui::RichText::new("左键拖拽平移 · 滚轮缩放 · 按需局部推演（真值层 T 边界）")
+                    .size(11.0)
+                    .color(theme::rgb(ui_palette.ink_muted)),
+            );
+        });
+
+        ui.add_space(4.0);
+
+        // 3. Ensure cached terrain hillshade raster texture is up to date.
+        let tex_key: TerrainTexKey = (
+            plan.boundary.world_fingerprint,
+            plan.boundary.settlement_id,
+            self.show_contours,
+            self.show_unbuildable_slope,
+            self.show_zones,
+        );
+        if self.terrain_texture.is_none() || self.terrain_texture_key != Some(tex_key) {
+            let image = rasterize_terrain_image(
+                &plan,
+                self.show_contours,
+                self.show_unbuildable_slope,
+                self.show_zones,
+            );
+            self.terrain_texture =
+                Some(ctx.load_texture("sekai_m6_city_plan_terrain", image, TextureOptions::LINEAR));
+            self.terrain_texture_key = Some(tex_key);
+        }
+
+        // 4. Interactive pan/zoom canvas.
+        let avail = ui.available_size();
+        let canvas_h = (avail.y - 34.0).max(320.0);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(avail.x.max(400.0), canvas_h), Sense::click_and_drag());
+
+        let world_w = plan.boundary.window_width_m;
+        let world_h = plan.boundary.window_height_m;
+        let fit_scale = (rect.width() / world_w).min(rect.height() / world_h);
+        let mut scale = fit_scale * self.zoom;
+
+        // Scroll-wheel zoom anchored on pointer.
+        if response.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.1 {
+                let factor = (1.0 + scroll_y * 0.0022).clamp(0.7, 1.45);
+                let new_zoom = (self.zoom * factor).clamp(0.75, 4.5);
+                if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                    let center = rect.center();
+                    let world_before = Vec2::new(
+                        (pointer.x - center.x) / scale + world_w * 0.5 + self.pan_m.x,
+                        (pointer.y - center.y) / scale + world_h * 0.5 + self.pan_m.y,
+                    );
+                    self.zoom = new_zoom;
+                    scale = fit_scale * self.zoom;
+                    let world_after = Vec2::new(
+                        (pointer.x - center.x) / scale + world_w * 0.5 + self.pan_m.x,
+                        (pointer.y - center.y) / scale + world_h * 0.5 + self.pan_m.y,
+                    );
+                    self.pan_m += world_before - world_after;
+                } else {
+                    self.zoom = new_zoom;
+                    scale = fit_scale * self.zoom;
+                }
+            }
+        }
+        if response.dragged() {
+            let delta = response.drag_delta();
+            self.pan_m.x -= delta.x / scale;
+            self.pan_m.y -= delta.y / scale;
+        }
+        let max_pan_x = world_w * 0.55;
+        let max_pan_y = world_h * 0.55;
+        self.pan_m.x = self.pan_m.x.clamp(-max_pan_x, max_pan_x);
+        self.pan_m.y = self.pan_m.y.clamp(-max_pan_y, max_pan_y);
+
+        let world_to_screen = |pt: CityPoint2| -> Pos2 {
+            let c = rect.center();
+            pos2(
+                c.x + (pt.x_m - world_w * 0.5 - self.pan_m.x) * scale,
+                c.y + (pt.y_m - world_h * 0.5 - self.pan_m.y) * scale,
+            )
+        };
+        let screen_to_world = |p: Pos2| -> CityPoint2 {
+            let c = rect.center();
+            CityPoint2::new(
+                (p.x - c.x) / scale + world_w * 0.5 + self.pan_m.x,
+                (p.y - c.y) / scale + world_h * 0.5 + self.pan_m.y,
+            )
+        };
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            rgb(CITY_PLAN_PALETTE.land_high),
+        );
+
+        // 4a. Terrain raster image.
+        if let Some(tex) = &self.terrain_texture {
+            let top_left = world_to_screen(CityPoint2::new(0.0, 0.0));
+            let bottom_right = world_to_screen(CityPoint2::new(world_w, world_h));
+            let img_rect = Rect::from_min_max(top_left, bottom_right);
+            painter.image(
+                tex.id(),
+                img_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        // 4b. Contours & shoreline ink.
+        if self.show_contours {
+            paint_contours(&painter, &plan, &world_to_screen);
+        }
+        paint_shoreline_ink(&painter, &plan, &world_to_screen);
+
+        // 4c. Contour-aligned extramural farms.
+        if self.show_zones {
+            paint_farms(&painter, &plan, scale, &world_to_screen);
+        }
+
+        // 4d. Optional Chen (2008) tensor guidance cross-field.
+        if self.show_tensor_field {
+            paint_tensor_field(&painter, &plan, &world_to_screen);
+        }
+
+        // 4e. Outer highways, bridges, piers, parks & plaza.
+        paint_roads_and_bridges(&painter, &plan, scale, &world_to_screen);
+        paint_harbor_piers(&painter, &plan, scale, &world_to_screen);
+        paint_parks(&painter, &plan, scale, &world_to_screen);
+        paint_plaza(&painter, &plan, scale, &world_to_screen);
+
+        // 4f. Strictly terrain-clipped buildings (with Watabou double-stroke compound fusion).
+        if self.show_buildings {
+            paint_buildings(&painter, &plan, scale, &world_to_screen);
+        }
+
+        // 4g. Citadel keep, Cathedral basilica, Curtain Walls, Towers & Gatehouses.
+        paint_upper_landmarks(&painter, &plan, scale, &world_to_screen);
+        paint_walls_and_gates(&painter, &plan, scale, &world_to_screen);
+
+        // 4i. Badges, scale bar & north arrow.
+        paint_labels_and_hud(&painter, rect, &plan, scale, &world_to_screen);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, theme::rgb(ui_palette.border_strong)),
+            egui::StrokeKind::Inside,
+        );
+
+        // 5. Same-source live hover readout bar.
+        ui.add_space(4.0);
+        let readout = response
+            .hover_pos()
+            .filter(|&p| rect.contains(p))
+            .map(|p| {
+                let w = screen_to_world(p);
+                let r = plan.sample_point(w.x_m, w.y_m);
+                let surf = if r.is_unbuildable_slope {
+                    "陡坡禁建区"
+                } else {
+                    r.surface.label_zh()
+                };
+                format!(
+                    "坐标 ({:.0} m, {:.0} m) ｜ 高程 {:.1} m ｜ 坡度 {:.1}° ｜ {} ｜ {}",
+                    r.position.x_m.clamp(0.0, world_w),
+                    r.position.y_m.clamp(0.0, world_h),
+                    r.elevation_m,
+                    r.slope_deg,
+                    surf,
+                    r.zone_label_zh
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "悬停查看局部高程 / 坡度 / 水体 / 城区读数 · 基准海拔 {:.0} m · 入境干道 {} 条 · 桥梁 {} 座 · 码头 {} 处",
+                    plan.boundary.base_elevation_m,
+                    plan.roads
+                        .iter()
+                        .filter(|r| r.kind == CityRoadKind::MajorArterial)
+                        .count(),
+                    plan.bridges.len(),
+                    plan.piers.len()
+                )
+            });
+        ui.label(
+            egui::RichText::new(readout)
+                .monospace()
+                .size(11.5)
+                .color(theme::rgb(ui_palette.ink_secondary)),
+        );
+    }
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn rgba(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * t,
+        f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * t,
+        f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * t,
+    ]
+}
+
+fn rasterize_terrain_image(
+    plan: &LocalCityPlan,
+    show_hillshade: bool,
+    show_unbuildable_slope: bool,
+    show_zones: bool,
+) -> ColorImage {
+    let pal = &CITY_PLAN_PALETTE;
+    let gw = plan.grid_width;
+    let gh = plan.grid_height;
+    let mut pixels = Vec::with_capacity(gw * gh);
+
+    let (mut min_dry, mut max_dry) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (i, &s) in plan.surface.iter().enumerate() {
+        if s == CitySurfaceKind::DryLand {
+            let h = plan.elevation_m[i];
+            min_dry = min_dry.min(h);
+            max_dry = max_dry.max(h);
+        }
+    }
+    let dry_span = (max_dry - min_dry).max(30.0);
+
+    for idx in 0..gw * gh {
+        let surf = plan.surface[idx];
+        let h = plan.elevation_m[idx];
+        let sl = plan.slope_deg[idx];
+        let mut c = match surf {
+            CitySurfaceKind::Ocean => {
+                let depth = (-h / 26.0).clamp(0.0, 1.0);
+                let mut col = lerp_rgb(pal.ocean_shallow, pal.ocean_deep, depth);
+                // Delicate copperplate-atlas offshore ripple rings near the coastline.
+                if depth < 0.42 {
+                    let wave = ((depth * 24.0).sin()).abs();
+                    if wave < 0.24 {
+                        col[0] += 8.0;
+                        col[1] += 9.0;
+                        col[2] += 8.0;
+                    }
+                }
+                col
+            }
+            CitySurfaceKind::River => [
+                f32::from(pal.river_water[0]),
+                f32::from(pal.river_water[1]),
+                f32::from(pal.river_water[2]),
+            ],
+            CitySurfaceKind::Lake => [
+                f32::from(pal.lake_water[0]),
+                f32::from(pal.lake_water[1]),
+                f32::from(pal.lake_water[2]),
+            ],
+            CitySurfaceKind::DryLand => {
+                let t_elev = ((h - min_dry) / dry_span).clamp(0.0, 1.0);
+                let mut rgb_f = lerp_rgb(pal.land_low, pal.land_high, t_elev);
+
+                if plan.dist_water_m[idx] < 130.0 && sl < 8.5 {
+                    rgb_f[0] -= 7.0;
+                    rgb_f[1] += 4.0;
+                    rgb_f[2] -= 7.0;
+                }
+                if show_zones
+                    && plan.urban_dist_m[idx] <= plan.wall_radius_m
+                    && sl <= CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
+                {
+                    rgb_f[0] = rgb_f[0] * 0.85 + f32::from(pal.urban_tint[0]) * 0.15;
+                    rgb_f[1] = rgb_f[1] * 0.85 + f32::from(pal.urban_tint[1]) * 0.15;
+                    rgb_f[2] = rgb_f[2] * 0.85 + f32::from(pal.urban_tint[2]) * 0.15;
+                }
+                if show_hillshade {
+                    let nx = -plan.grad_x[idx];
+                    let ny = -plan.grad_y[idx];
+                    let nz = 1.0_f32;
+                    let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+                    let dot = (nx * -0.58 + ny * -0.58 + nz * 0.57) * inv;
+                    let shade = (0.76 + dot * 0.38).clamp(0.58, 1.12);
+                    rgb_f[0] *= shade;
+                    rgb_f[1] *= shade;
+                    rgb_f[2] *= shade;
+                }
+                if show_unbuildable_slope && sl > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
+                    rgb_f[0] = rgb_f[0] * 0.45 + f32::from(pal.unbuildable_slope_tint[0]) * 0.55;
+                    rgb_f[1] = rgb_f[1] * 0.45 + f32::from(pal.unbuildable_slope_tint[1]) * 0.55;
+                    rgb_f[2] = rgb_f[2] * 0.45 + f32::from(pal.unbuildable_slope_tint[2]) * 0.55;
+                }
+                rgb_f
+            }
+        };
+        c[0] = c[0].clamp(0.0, 255.0);
+        c[1] = c[1].clamp(0.0, 255.0);
+        c[2] = c[2].clamp(0.0, 255.0);
+        pixels.push(Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8));
+    }
+
+    ColorImage {
+        size: [gw, gh],
+        pixels,
+    }
+}
+
+fn paint_contours(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let gw = plan.grid_width;
+    let gh = plan.grid_height;
+    let cell_m = plan.cell_size_m;
+    let mut min_h = f32::INFINITY;
+    let mut max_h = f32::NEG_INFINITY;
+    for (i, &s) in plan.surface.iter().enumerate() {
+        if s == CitySurfaceKind::DryLand {
+            min_h = min_h.min(plan.elevation_m[i]);
+            max_h = max_h.max(plan.elevation_m[i]);
+        }
+    }
+    if !min_h.is_finite() || !max_h.is_finite() {
+        return;
+    }
+    let span = (max_h - min_h).max(12.0);
+    let raw_step = span / 11.0;
+    let interval = if raw_step > 40.0 {
+        50.0_f32
+    } else if raw_step > 20.0 {
+        25.0_f32
+    } else if raw_step > 12.0 {
+        15.0_f32
+    } else if raw_step > 7.5 {
+        10.0_f32
+    } else {
+        5.0_f32
+    };
+    let start_level = (min_h / interval).ceil() * interval;
+    let minor_stroke = Stroke::new(0.65_f32, rgba(CITY_PLAN_PALETTE.contour_minor));
+    let major_stroke = Stroke::new(1.05_f32, rgba(CITY_PLAN_PALETTE.contour_major));
+
+    let mut level = start_level;
+    let mut step_idx = 0usize;
+    while level < max_h && step_idx < 16 {
+        let stroke = if step_idx % 3 == 0 {
+            major_stroke
+        } else {
+            minor_stroke
+        };
+        for gy in 0..gh.saturating_sub(1) {
+            for gx in 0..gw.saturating_sub(1) {
+                let i00 = gy * gw + gx;
+                if plan.surface[i00].is_water() {
+                    continue;
+                }
+                let v00 = plan.elevation_m[i00];
+                let v10 = plan.elevation_m[i00 + 1];
+                let v01 = plan.elevation_m[i00 + gw];
+                let v11 = plan.elevation_m[i00 + gw + 1];
+                let mask = u8::from(v00 >= level)
+                    | (u8::from(v10 >= level) << 1)
+                    | (u8::from(v11 >= level) << 2)
+                    | (u8::from(v01 >= level) << 3);
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+                let ip = |a: f32, b: f32| {
+                    ((level - a) / (b - a).abs().max(1e-6) * (b - a).signum()).clamp(0.0, 1.0)
+                };
+                let t = CityPoint2::new(
+                    (gx as f32 + ip(v00, v10) + 0.5) * cell_m,
+                    (gy as f32 + 0.5) * cell_m,
+                );
+                let r = CityPoint2::new(
+                    (gx as f32 + 1.5) * cell_m,
+                    (gy as f32 + ip(v10, v11) + 0.5) * cell_m,
+                );
+                let b = CityPoint2::new(
+                    (gx as f32 + ip(v01, v11) + 0.5) * cell_m,
+                    (gy as f32 + 1.5) * cell_m,
+                );
+                let l = CityPoint2::new(
+                    (gx as f32 + 0.5) * cell_m,
+                    (gy as f32 + ip(v00, v01) + 0.5) * cell_m,
+                );
+                let seg = |p1: CityPoint2, p2: CityPoint2| {
+                    painter.line_segment([to_screen(p1), to_screen(p2)], stroke);
+                };
+                match mask {
+                    1 | 14 => seg(l, t),
+                    2 | 13 => seg(t, r),
+                    3 | 12 => seg(l, r),
+                    4 | 11 => seg(r, b),
+                    6 | 9 => seg(t, b),
+                    7 | 8 => seg(l, b),
+                    _ => {}
+                }
+            }
+        }
+        level += interval;
+        step_idx += 1;
+    }
+}
+
+fn paint_shoreline_ink(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let gw = plan.grid_width;
+    let gh = plan.grid_height;
+    let cell_m = plan.cell_size_m;
+    let stroke = Stroke::new(1.3_f32, rgba(CITY_PLAN_PALETTE.shoreline_ink));
+    for gy in 0..gh.saturating_sub(1) {
+        for gx in 0..gw.saturating_sub(1) {
+            let i00 = gy * gw + gx;
+            let w0 = plan.surface[i00].is_water();
+            let w1 = plan.surface[i00 + 1].is_water();
+            let w2 = plan.surface[i00 + gw].is_water();
+            if w0 != w1 {
+                let x = (gx + 1) as f32 * cell_m;
+                painter.line_segment(
+                    [
+                        to_screen(CityPoint2::new(x, gy as f32 * cell_m)),
+                        to_screen(CityPoint2::new(x, (gy + 1) as f32 * cell_m)),
+                    ],
+                    stroke,
+                );
+            }
+            if w0 != w2 {
+                let y = (gy + 1) as f32 * cell_m;
+                painter.line_segment(
+                    [
+                        to_screen(CityPoint2::new(gx as f32 * cell_m, y)),
+                        to_screen(CityPoint2::new((gx + 1) as f32 * cell_m, y)),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+}
+
+fn oriented_rect_points(center: Pos2, w_px: f32, h_px: f32, angle_rad: f32) -> Vec<Pos2> {
+    let cos = angle_rad.cos();
+    let sin = angle_rad.sin();
+    let hw = w_px * 0.5;
+    let hh = h_px * 0.5;
+    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+    corners
+        .into_iter()
+        .map(|(lx, ly)| {
+            pos2(
+                center.x + lx * cos - ly * sin,
+                center.y + lx * sin + ly * cos,
+            )
+        })
+        .collect()
+}
+
+fn paint_farms(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let furrow = Stroke::new(0.70_f32, rgba(pal.farm_border));
+    let spacing = (4.2 * scale).clamp(2.8, 6.5);
+
+    for f in &plan.farms {
+        if f.polygon.len() < 3 {
+            continue;
+        }
+        let poly: Vec<Pos2> = f.polygon.iter().map(|&p| to_screen(p)).collect();
+        let fill = if f.shade > 0.5 {
+            rgba(pal.farm_green)
+        } else {
+            rgba(pal.farm_ochre)
+        };
+        painter.add(Shape::convex_polygon(poly.clone(), fill, Stroke::NONE));
+
+        // Exact Watabou-style parallel hatched furrows clipped strictly inside each field polygon,
+        // oriented along Sekai's real terrain elevation contour!
+        let dx = f.angle_rad.cos();
+        let dy = f.angle_rad.sin();
+        let nx = -dy;
+        let ny = dx;
+        let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &p in &poly {
+            let v = p.x * nx + p.y * ny;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let mut cur_v = min_v + spacing * 0.65;
+        let n = poly.len();
+        while cur_v < max_v - spacing * 0.4 {
+            let mut hits = [0.0_f32; 4];
+            let mut h_count = 0usize;
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                let va = a.x * nx + a.y * ny - cur_v;
+                let vb = b.x * nx + b.y * ny - cur_v;
+                if (va <= 0.0 && vb > 0.0) || (vb <= 0.0 && va > 0.0) {
+                    let t = va / (va - vb);
+                    let ix = a.x + (b.x - a.x) * t;
+                    let iy = a.y + (b.y - a.y) * t;
+                    let u = ix * dx + iy * dy;
+                    if h_count < hits.len() {
+                        hits[h_count] = u;
+                        h_count += 1;
+                    }
+                }
+            }
+            if h_count >= 2 {
+                let u0 = hits[0].min(hits[1]);
+                let u1 = hits[0].max(hits[1]);
+                if u1 - u0 > 2.0 {
+                    let p1 = pos2(dx * u0 + nx * cur_v, dy * u0 + ny * cur_v);
+                    let p2 = pos2(dx * u1 + nx * cur_v, dy * u1 + ny * cur_v);
+                    painter.line_segment([p1, p2], furrow);
+                }
+            }
+            cur_v += spacing;
+        }
+    }
+}
+
+fn paint_tensor_field(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let primary = Stroke::new(1.1_f32, rgba(CITY_PLAN_PALETTE.tensor_primary));
+    let cross = Stroke::new(0.95_f32, rgba(CITY_PLAN_PALETTE.tensor_cross));
+    let len = 8.0_f32;
+    for s in &plan.tensor_samples {
+        let c = to_screen(s.position);
+        let dx = s.angle_rad.cos() * len;
+        let dy = s.angle_rad.sin() * len;
+        painter.line_segment(
+            [pos2(c.x - dx, c.y - dy), pos2(c.x + dx, c.y + dy)],
+            primary,
+        );
+        let cx = (s.angle_rad + FRAC_PI_2).cos() * (len * 0.65);
+        let cy = (s.angle_rad + FRAC_PI_2).sin() * (len * 0.65);
+        painter.line_segment([pos2(c.x - cx, c.y - cy), pos2(c.x + cx, c.y + cy)], cross);
+    }
+}
+
+fn paint_roads_and_bridges(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let zoom_w = (scale / 0.65).clamp(0.75, 2.2);
+
+    // Watabou negative-space street clarity: inner streets are carved by block insets, so we only
+    // lay a whisper-subtle warm parchment highlight along main inner avenues (zero dark lines!),
+    // while outer approach highways outside the walls are cleanly cased.
+    for road in &plan.roads {
+        if road.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Pos2> = road.points.iter().map(|&p| to_screen(p)).collect();
+        match road.kind {
+            CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach => {
+                painter.add(Shape::line(
+                    pts.clone(),
+                    Stroke::new(5.2 * zoom_w, rgba(pal.road_major_casing)),
+                ));
+                painter.add(Shape::line(
+                    pts,
+                    Stroke::new(3.4 * zoom_w, rgb(pal.road_major_core)),
+                ));
+            }
+            CityRoadKind::SecondaryInner => {
+                painter.add(Shape::line(
+                    pts,
+                    Stroke::new(3.2 * zoom_w, rgba(pal.road_inner_tint)),
+                ));
+            }
+            CityRoadKind::SecondarySuburb => {}
+        }
+    }
+
+    // Stone arched bridges over rivers.
+    for bridge in &plan.bridges {
+        if bridge.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Pos2> = bridge.points.iter().map(|&p| to_screen(p)).collect();
+        painter.add(Shape::line(
+            pts.clone(),
+            Stroke::new(7.4 * zoom_w, rgb(pal.bridge_casing)),
+        ));
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(4.2 * zoom_w, rgb(pal.bridge_deck)),
+        ));
+    }
+}
+
+fn paint_parks(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let bed_fill = rgb(pal.park_fill);
+    let bed_stroke = Stroke::new(0.75_f32, rgba(pal.park_border));
+    let tree_fill = rgba(pal.tree_canopy);
+    let tree_shadow = rgba(pal.roof_shadow);
+
+    for park in &plan.parks {
+        for bed in &park.beds {
+            if bed.len() < 3 {
+                continue;
+            }
+            let poly: Vec<Pos2> = bed.iter().map(|&p| to_screen(p)).collect();
+            painter.add(Shape::convex_polygon(poly, bed_fill, bed_stroke));
+        }
+        for &(center, radius_m) in &park.trees {
+            let c = to_screen(center);
+            let r = (radius_m * scale).clamp(2.2, 6.5);
+            painter.circle_filled(pos2(c.x + 1.1, c.y + 1.3), r, tree_shadow);
+            painter.circle(c, r, tree_fill, bed_stroke);
+        }
+    }
+}
+
+fn paint_harbor_piers(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let fill = rgb(pal.pier_fill);
+    let stroke = Stroke::new(0.85_f32, rgb(pal.pier_stroke));
+    for pier in &plan.piers {
+        let mid = CityPoint2::new(
+            pier.base.x_m + pier.angle_rad.cos() * pier.length_m * 0.5,
+            pier.base.y_m + pier.angle_rad.sin() * pier.length_m * 0.5,
+        );
+        let poly = oriented_rect_points(
+            to_screen(mid),
+            pier.length_m * scale,
+            (7.5 * scale).max(3.2),
+            pier.angle_rad,
+        );
+        painter.add(Shape::convex_polygon(poly, fill, stroke));
+    }
+}
+
+fn paint_plaza(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    _scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let shadow_fill = rgba(pal.roof_shadow);
+    let outline = Stroke::new(1.1_f32, rgba(pal.roof_outline));
+
+    for lm in &plan.landmarks {
+        if lm.kind != CityLandmarkKind::Plaza || lm.polygon.len() < 3 {
+            continue;
+        }
+        let poly: Vec<Pos2> = lm.polygon.iter().map(|&p| to_screen(p)).collect();
+        painter.add(Shape::convex_polygon(
+            poly,
+            rgb(pal.plaza_fill),
+            Stroke::new(0.85_f32, rgb(pal.quay_outer)),
+        ));
+        // Watabou `Market.hx` offset fountain / market hall inside the paved square.
+        for part in &lm.parts {
+            if part.len() < 3 {
+                continue;
+            }
+            let p_scr: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
+            let sh: Vec<Pos2> = p_scr.iter().map(|&p| pos2(p.x + 1.4, p.y + 1.6)).collect();
+            painter.add(Shape::convex_polygon(sh, shadow_fill, Stroke::NONE));
+            painter.add(Shape::convex_polygon(
+                p_scr,
+                rgb(pal.landmark_gold),
+                outline,
+            ));
+        }
+    }
+}
+
+fn roof_fill_for_building(zone: CityBuildingZone, tone: f32) -> Color32 {
+    let pal = &CITY_PLAN_PALETTE;
+    let base = match zone {
+        CityBuildingZone::Merchant => pal.roof_merchant,
+        CityBuildingZone::Craftsmen => {
+            if tone > 0.48 {
+                pal.roof_craftsmen_a
+            } else {
+                pal.roof_craftsmen_b
+            }
+        }
+        CityBuildingZone::Patriciate => pal.roof_patriciate,
+        CityBuildingZone::Administration => pal.roof_admin,
+        CityBuildingZone::Military => pal.roof_military,
+        CityBuildingZone::Slum => pal.roof_slum,
+        CityBuildingZone::Dockside => pal.roof_dock,
+        CityBuildingZone::Suburb => pal.roof_suburb,
+        CityBuildingZone::Farmstead => pal.roof_farmstead,
+        CityBuildingZone::NomadTent => pal.roof_nomad,
+    };
+    // Subtle deterministic tonal modulation (+/- 6%) for hand-inked architectural warmth.
+    let delta = ((tone - 0.5) * 14.0) as i16;
+    Color32::from_rgb(
+        (i16::from(base[0]) + delta).clamp(0, 255) as u8,
+        (i16::from(base[1]) + delta).clamp(0, 255) as u8,
+        (i16::from(base[2]) + delta).clamp(0, 255) as u8,
+    )
+}
+
+fn paint_buildings(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let outline_w = (0.70 * (scale / 0.65).clamp(0.85, 1.35)).clamp(0.60, 1.05);
+    let outline = Stroke::new(outline_w, rgba(pal.roof_outline));
+    let compound_outline = Stroke::new(outline_w * 2.1, rgba(pal.roof_outline));
+    let shadow_fill = rgba(pal.roof_shadow);
+    let sh_dx = (1.0 * (scale / 0.65)).clamp(0.8, 1.8);
+    let sh_dy = (1.2 * (scale / 0.65)).clamp(1.0, 2.0);
+
+    // 1. Cast shadows under all buildings first so adjacent roofs stay razor sharp.
+    for b in &plan.buildings {
+        if b.footprint.len() < 3 {
+            continue;
+        }
+        let shadow_poly: Vec<Pos2> = b
+            .footprint
+            .iter()
+            .map(|&p| {
+                let s = to_screen(p);
+                pos2(s.x + sh_dx, s.y + sh_dy)
+            })
+            .collect();
+        painter.add(Shape::convex_polygon(
+            shadow_poly,
+            shadow_fill,
+            Stroke::NONE,
+        ));
+    }
+
+    // 2. Standalone buildings (`compound_id == 0`).
+    let mut compound_indices: Vec<usize> = Vec::new();
+    for (idx, b) in plan.buildings.iter().enumerate() {
+        if b.footprint.len() < 3 {
+            continue;
+        }
+        if b.compound_id != 0 {
+            compound_indices.push(idx);
+            continue;
+        }
+        let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
+        let fill = roof_fill_for_building(b.zone, b.tone);
+        painter.add(Shape::convex_polygon(poly, fill, outline));
+    }
+
+    // 3. Compound buildings (`compound_id > 0`) rendered via Watabou's double-stroke union trick:
+    //    stroke all sub-rectangles first, then fill all sub-rectangles without stroke so internal
+    //    joints vanish into ONE seamless L/U/T-shaped manor or farmstead silhouette!
+    for &idx in &compound_indices {
+        let b = &plan.buildings[idx];
+        let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
+        painter.add(Shape::convex_polygon(
+            poly,
+            Color32::TRANSPARENT,
+            compound_outline,
+        ));
+    }
+    for &idx in &compound_indices {
+        let b = &plan.buildings[idx];
+        let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
+        let fill = roof_fill_for_building(b.zone, b.tone);
+        painter.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+    }
+}
+
+fn paint_upper_landmarks(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let zoom_w = (scale / 0.65).clamp(0.85, 1.8);
+    let compound_outline = Stroke::new(2.2 * zoom_w, rgb(pal.wall_outer));
+    let shadow_fill = rgba(pal.roof_shadow);
+
+    for lm in &plan.landmarks {
+        match lm.kind {
+            CityLandmarkKind::Temple | CityLandmarkKind::Citadel => {
+                // Draw paved precinct / bailey courtyard first.
+                if lm.polygon.len() >= 3 {
+                    let yard: Vec<Pos2> = lm.polygon.iter().map(|&p| to_screen(p)).collect();
+                    let yard_stroke = if lm.kind == CityLandmarkKind::Temple {
+                        Stroke::new(0.8_f32, rgb(pal.quay_outer))
+                    } else {
+                        Stroke::NONE
+                    };
+                    painter.add(Shape::convex_polygon(
+                        yard,
+                        rgb(pal.plaza_fill),
+                        yard_stroke,
+                    ));
+                }
+
+                // Watabou double-stroke silhouette fusion for multi-wing Castle Keep / Cathedral!
+                let fill = if lm.kind == CityLandmarkKind::Citadel {
+                    rgb(pal.landmark_stone)
+                } else {
+                    rgb(pal.landmark_gold)
+                };
+                for part in &lm.parts {
+                    if part.len() < 3 {
+                        continue;
+                    }
+                    let sh: Vec<Pos2> = part
+                        .iter()
+                        .map(|&p| {
+                            let s = to_screen(p);
+                            pos2(s.x + 2.0 * zoom_w, s.y + 2.3 * zoom_w)
+                        })
+                        .collect();
+                    painter.add(Shape::convex_polygon(sh, shadow_fill, Stroke::NONE));
+                }
+                for part in &lm.parts {
+                    if part.len() < 3 {
+                        continue;
+                    }
+                    let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
+                    painter.add(Shape::convex_polygon(
+                        poly,
+                        Color32::TRANSPARENT,
+                        compound_outline,
+                    ));
+                }
+                for part in &lm.parts {
+                    if part.len() < 3 {
+                        continue;
+                    }
+                    let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
+                    painter.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+                }
+            }
+            CityLandmarkKind::Plaza => {}
+        }
+    }
+}
+
+fn paint_walls_and_gates(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let zoom_w = (scale / 0.65).clamp(0.85, 2.0);
+    for chain in &plan.wall_chains {
+        for (i, pair) in chain.points.windows(2).enumerate() {
+            let p1 = to_screen(pair[0]);
+            let p2 = to_screen(pair[1]);
+            let is_wf = chain.waterfront_flags.get(i).copied().unwrap_or(false);
+            if is_wf {
+                painter.line_segment([p1, p2], Stroke::new(2.8 * zoom_w, rgb(pal.quay_outer)));
+                painter.line_segment([p1, p2], Stroke::new(1.1 * zoom_w, rgb(pal.quay_inner)));
+            } else {
+                painter.line_segment([p1, p2], Stroke::new(4.6 * zoom_w, rgb(pal.wall_outer)));
+                painter.line_segment([p1, p2], Stroke::new(1.6 * zoom_w, rgb(pal.wall_inner)));
+            }
+        }
+        for &tower in &chain.towers {
+            painter.circle(
+                to_screen(tower),
+                (3.8 * zoom_w).clamp(2.8, 5.8),
+                rgb(pal.tower_fill),
+                Stroke::new(1.1_f32, rgb(pal.wall_outer)),
+            );
+        }
+    }
+
+    for gate in &plan.gates {
+        let c = to_screen(gate.position);
+        let cos = gate.angle_rad.cos();
+        let sin = gate.angle_rad.sin();
+        let off = 5.4 * zoom_w;
+        for side in [-1.0_f32, 1.0_f32] {
+            let tc = pos2(c.x - sin * side * off, c.y + cos * side * off);
+            painter.circle(
+                tc,
+                (3.6 * zoom_w).clamp(2.8, 5.4),
+                rgb(pal.tower_fill),
+                Stroke::new(1.1_f32, rgb(pal.wall_outer)),
+            );
+        }
+    }
+}
+
+fn paint_labels_and_hud(
+    painter: &egui::Painter,
+    rect: Rect,
+    plan: &LocalCityPlan,
+    scale: f32,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let pal = &CITY_PLAN_PALETTE;
+    let draw_badge = |pos: Pos2, text: &str| {
+        if !rect.expand(-14.0).contains(pos) {
+            return;
+        }
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(11.0),
+            rgb(pal.badge_ink),
+        );
+        let pad = vec2(6.0, 2.5);
+        let bg = Rect::from_center_size(pos, galley.size() + pad * 2.0);
+        painter.rect(
+            bg,
+            CornerRadius::same(4),
+            rgba(pal.badge_bg),
+            Stroke::new(0.85_f32, rgba(pal.badge_border)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(bg.min + pad, galley, rgb(pal.badge_ink));
+    };
+
+    for lm in &plan.landmarks {
+        let (dy, label) = match lm.kind {
+            CityLandmarkKind::Citadel => (-22.0, "要塞高地"),
+            CityLandmarkKind::Plaza => (20.0, "集市广场"),
+            CityLandmarkKind::Temple => (-16.0, "圣殿"),
+        };
+        let p = to_screen(lm.center);
+        draw_badge(pos2(p.x, p.y + dy), label);
+    }
+
+    if !plan.piers.is_empty() {
+        let mid = plan.piers[plan.piers.len() / 2];
+        let p = to_screen(mid.base);
+        draw_badge(pos2(p.x + 18.0, p.y + 18.0), "港区码头");
+    }
+
+    for road in &plan.roads {
+        if let (Some(label), Some(&outer_pt)) = (&road.entry_label, road.points.last()) {
+            let p = to_screen(outer_pt);
+            let clamped = pos2(
+                p.x.clamp(rect.left() + 48.0, rect.right() - 48.0),
+                p.y.clamp(rect.top() + 20.0, rect.bottom() - 20.0),
+            );
+            draw_badge(clamped, &format!("→ {label}"));
+        }
+    }
+
+    // Dynamic metric scale bar + North arrow (bottom-left).
+    let bar_m = if scale * 400.0 > 180.0 {
+        200.0_f32
+    } else {
+        400.0_f32
+    };
+    let bar_px = bar_m * scale;
+    let hud_rect = Rect::from_min_size(
+        pos2(rect.left() + 12.0, rect.bottom() - 44.0),
+        vec2(bar_px + 64.0, 32.0),
+    );
+    painter.rect(
+        hud_rect,
+        CornerRadius::same(5),
+        rgba(pal.badge_bg),
+        Stroke::new(0.9_f32, rgba(pal.badge_border)),
+        egui::StrokeKind::Inside,
+    );
+    let b_min = pos2(hud_rect.left() + 10.0, hud_rect.bottom() - 10.0);
+    painter.rect_filled(
+        Rect::from_min_size(b_min, vec2(bar_px * 0.5, 4.0)),
+        CornerRadius::ZERO,
+        rgb(pal.badge_ink),
+    );
+    painter.rect(
+        Rect::from_min_size(
+            pos2(b_min.x + bar_px * 0.5, b_min.y),
+            vec2(bar_px * 0.5, 4.0),
+        ),
+        CornerRadius::ZERO,
+        Color32::from_rgb(250, 246, 238),
+        Stroke::new(0.8_f32, rgb(pal.badge_ink)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(b_min.x, b_min.y - 3.0),
+        Align2::LEFT_BOTTOM,
+        "0",
+        FontId::monospace(10.0),
+        rgb(pal.badge_ink),
+    );
+    painter.text(
+        pos2(b_min.x + bar_px, b_min.y - 3.0),
+        Align2::RIGHT_BOTTOM,
+        format!("{bar_m:.0}m"),
+        FontId::monospace(10.0),
+        rgb(pal.badge_ink),
+    );
+    // Classic 8-point cartographic Compass Rose (bottom-right).
+    let cx = rect.right() - 40.0;
+    let cy = rect.bottom() - 40.0;
+    let r_maj = 22.0_f32;
+    let r_min = 14.0_f32;
+    let r_in = 5.2_f32;
+    let ink = rgb(pal.badge_ink);
+    let light = Color32::from_rgb(248, 243, 232);
+    let rose_stroke = Stroke::new(0.8_f32, ink);
+    for (k, r_tip) in [
+        (0, r_maj),
+        (2, r_maj),
+        (4, r_maj),
+        (6, r_maj),
+        (1, r_min),
+        (3, r_min),
+        (5, r_min),
+        (7, r_min),
+    ] {
+        let a = (k as f32) * std::f32::consts::FRAC_PI_4 - FRAC_PI_2;
+        let a_l = a - std::f32::consts::FRAC_PI_4 * 0.5;
+        let a_r = a + std::f32::consts::FRAC_PI_4 * 0.5;
+        let tip = pos2(cx + a.cos() * r_tip, cy + a.sin() * r_tip);
+        let mid_l = pos2(cx + a_l.cos() * r_in, cy + a_l.sin() * r_in);
+        let mid_r = pos2(cx + a_r.cos() * r_in, cy + a_r.sin() * r_in);
+        let ctr = pos2(cx, cy);
+        painter.add(Shape::convex_polygon(
+            vec![ctr, tip, mid_r],
+            ink,
+            rose_stroke,
+        ));
+        painter.add(Shape::convex_polygon(
+            vec![ctr, mid_l, tip],
+            light,
+            rose_stroke,
+        ));
+    }
+    painter.text(
+        pos2(cx, cy - r_maj - 7.0),
+        Align2::CENTER_CENTER,
+        "N",
+        FontId::proportional(11.0),
+        ink,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn web_or_std_now_ms() -> f64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_or_std_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |perf| perf.now())
+}

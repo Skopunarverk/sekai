@@ -1,0 +1,772 @@
+//! Authoritative domain contracts and SSOT constants for M6 on-demand local
+//! terrain-adaptive city plans (`docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md`).
+//!
+//! Local city plans are pure, deterministic refinements derived on demand from
+//! published truth-layer-T snapshots (`AtlasTerrainSnapshot`, `HabitatSnapshot`,
+//! `CivilizationSnapshot`, `SettlementRouteSnapshot`, `ToponymySnapshot`). They
+//! do not mutate global world artifacts, fingerprints, or recipe versions.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use super::civilization::CultureArchetype;
+use super::routes::{PortKind, RouteTier, SettlementId, SettlementTier};
+use crate::world::CellId;
+
+/// Grid columns of the local tangent-plane terrain canvas (`160 * 112 = 17,920` cells).
+/// Chosen so single-city A*, Dijkstra isochrone, Marching Squares, and tensor tracing
+/// complete well under 40 ms on native and WASM builds while resolving ~11–15 m streets.
+pub const CITY_PLAN_GRID_WIDTH: usize = 160;
+
+/// Grid rows of the local tangent-plane terrain canvas (aspect ratio `10:7`).
+pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
+
+/// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
+/// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
+pub const CITY_PLAN_METROPOLIS_WIDTH_M: f32 = 1_240.0;
+
+/// Local tangent-plane window width in metres for a `SettlementTier::RegionalCenter`.
+pub const CITY_PLAN_REGIONAL_WIDTH_M: f32 = 980.0;
+
+/// Local tangent-plane window width in metres for a `SettlementTier::Town`.
+pub const CITY_PLAN_TOWN_WIDTH_M: f32 = 840.0;
+
+/// Maximum buildable terrain slope in degrees (`~37.4%` grade; Vanegas et al. 2012,
+/// *CGF* 31(2), 681-690, and hillside urban-planning grade limits).
+pub const CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG: f32 = 20.5;
+
+/// Maximum slope in degrees for extramural terraced farmland patches.
+pub const CITY_PLAN_MAX_ARABLE_SLOPE_DEG: f32 = 13.0;
+
+/// Maximum coastal bank slope in degrees eligible for harbor quays and wooden piers.
+pub const CITY_PLAN_MAX_HARBOR_SLOPE_DEG: f32 = 12.0;
+
+/// Nominal spacing in metres between masonry watchtowers along fortified land walls.
+pub const CITY_PLAN_WALL_TOWER_SPACING_M: f32 = 56.0;
+
+/// Causal urban morphology archetype selected from truth-layer-T geography, port status,
+/// and M4 ecological culture (replaces one-size-fits-all circular radial layouts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CityMorphology {
+    /// Rectilinear planned grid with axial boulevards and polygonal imperial walls (`Agrarian` / capitals).
+    PlannedGrid = 0,
+    /// Elongated waterfront-parallel tiers with perpendicular dock lanes (coastal/river ports).
+    WaterfrontSpine = 1,
+    /// Elongated valley/saddle ribbon spanning cliff-to-cliff across a pass (`is_pass_town` / `Highland`).
+    PassRibbon = 2,
+    /// Compact Lloyd-relaxed polygonal medieval wards with organic streets.
+    OrganicMarket = 3,
+    /// Unwalled concentric nomadic camp rings (`CultureArchetype::Nomadic`).
+    NomadicCamp = 4,
+}
+
+impl CityMorphology {
+    /// Returns the concise Chinese label shown in the city-plan HUD and legend.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::PlannedGrid => "方格礼制城",
+            Self::WaterfrontSpine => "滨水带状港城",
+            Self::PassRibbon => "关隘带状要塞",
+            Self::OrganicMarket => "有机街区商镇",
+            Self::NomadicCamp => "游牧营盘",
+        }
+    }
+}
+
+/// Causal urban feature tags derived deterministically from truth-layer-T geography,
+/// M3a waterways, and M4 civilization contracts (taxonomy inspired by Azgaar FMG
+/// `d28e477`, driven by physical/political causality rather than dice rolls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CityFeatureTag {
+    /// Sovereign capital of an M4 polity.
+    Capital,
+    /// Defensible high-ground keep or fortified citadel.
+    Citadel,
+    /// Enclosed by terrain-conforming defensive stone walls.
+    Walled,
+    /// Central paved market plaza at arterial crossroads.
+    Plaza,
+    /// Active maritime harbor with shoreline quays and piers.
+    SeaPort,
+    /// Active navigable river or lakefront port.
+    RiverPort,
+    /// Sheltered natural-harbor embayment (`is_natural_harbor`).
+    NaturalHarbor,
+    /// Strategic mountain-pass chokepoint fortress (`is_pass_town`).
+    PassFortress,
+    /// Frontier garrison sitting on a cross-border route or international edge.
+    BorderBastion,
+    /// Prominent sanctuary, cathedral, or cultural hearth temple.
+    Temple,
+    /// Dense extramural suburbs / shantytown overflowing outside the curtain wall.
+    Shantytown,
+    /// Unwalled nomadic pastoral camp ring (`CultureArchetype::Nomadic`).
+    NomadicCamp,
+}
+
+impl CityFeatureTag {
+    /// Returns the concise Chinese label displayed in inspector badges and the city-plan HUD.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Capital => "国家首都",
+            Self::Citadel => "高地要塞",
+            Self::Walled => "地形城墙",
+            Self::Plaza => "集市广场",
+            Self::SeaPort => "海港码头",
+            Self::RiverPort => "河湖港口",
+            Self::NaturalHarbor => "天然良港",
+            Self::PassFortress => "关隘要塞",
+            Self::BorderBastion => "边防重镇",
+            Self::Temple => "圣殿宗庙",
+            Self::Shantytown => "城外外郭",
+            Self::NomadicCamp => "游牧营盘",
+        }
+    }
+}
+
+/// Physical surface classification at each cell of the local city-plan terrain grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CitySurfaceKind {
+    /// Subaerial dry land.
+    DryLand = 0,
+    /// Connected marine ocean / bay water.
+    Ocean = 1,
+    /// Carved navigable or local river channel.
+    River = 2,
+    /// Connected freshwater or endorheic lake water.
+    Lake = 3,
+}
+
+impl CitySurfaceKind {
+    /// Returns `true` for any water body (`Ocean`, `River`, or `Lake`).
+    pub const fn is_water(self) -> bool {
+        !matches!(self, Self::DryLand)
+    }
+
+    /// Returns the localized Chinese terrain surface label.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::DryLand => "可建陆地",
+            Self::Ocean => "海洋港湾",
+            Self::River => "河道水体",
+            Self::Lake => "湖泊水体",
+        }
+    }
+}
+
+/// Functional urban ward archetype (Watabou `TownGeneratorOS` ward taxonomy + Sekai causal zones)
+/// used for distinct roof styling, compound silhouette fusion, and same-source hover inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CityBuildingZone {
+    /// Dense, regular commercial halls and merchant quarters near the plaza (`MerchantWard`).
+    Merchant = 0,
+    /// Classic organic medieval artisan blocks with crooked alleys (`CraftsmenWard`).
+    Craftsmen = 1,
+    /// Spacious noble villas and estates near parks (`PatriciateWard`).
+    Patriciate = 2,
+    /// Large civic guildhalls and administrative halls overlooking the plaza (`AdministrationWard`).
+    Administration = 3,
+    /// Regular military barracks bordering the citadel or curtain wall (`MilitaryWard`).
+    Military = 4,
+    /// Dense, small, chaotic outer perimeter lots (`Slum`).
+    Slum = 5,
+    /// Waterfront warehouse and dockside sheds along quays.
+    Dockside = 6,
+    /// Extramural ribbon suburb organically fading along approach roads (`GateWard`).
+    Suburb = 7,
+    /// Clustered countryside farmstead cottages (`Farm`).
+    Farmstead = 8,
+    /// Circular nomadic yurt/tent cluster (`CultureArchetype::Nomadic`).
+    NomadTent = 9,
+}
+
+impl CityBuildingZone {
+    /// Returns the concise Chinese label for hover inspection.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Merchant => "商肆街区",
+            Self::Craftsmen => "工坊街区",
+            Self::Patriciate => "贵族宅邸区",
+            Self::Administration => "官署公堂区",
+            Self::Military => "兵营防区",
+            Self::Slum => "外城民坊",
+            Self::Dockside => "港区货栈",
+            Self::Suburb => "城外外郭",
+            Self::Farmstead => "近郊农庄",
+            Self::NomadTent => "游牧营帐圈",
+        }
+    }
+}
+
+/// Hierarchical road classification inside a [`LocalCityPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CityRoadKind {
+    /// Terrain-cost A* arterial entering from a real truth-layer-T macro route bearing.
+    MajorArterial = 0,
+    /// Sloped defensive approach linking the central plaza to the citadel.
+    CitadelApproach = 1,
+    /// Tensor-field secondary street inside the urban core.
+    SecondaryInner = 2,
+    /// Tensor-field lane in extramural suburbs or bridgehead quarters.
+    SecondarySuburb = 3,
+}
+
+/// Landmark archetype placed by causal terrain and civic rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CityLandmarkKind {
+    /// Paved central market square.
+    Plaza = 0,
+    /// Fortified keep and bailey perched on local high ground.
+    Citadel = 1,
+    /// Major religious sanctuary or cultural hearth hall.
+    Temple = 2,
+}
+
+/// Two-dimensional metric coordinate on the local tangent plane (`x_m` East, `y_m` South
+/// in canvas orientation where `0..window_width_m` runs West->East and `0..window_height_m`
+/// runs North->South).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityPoint2 {
+    /// Eastward distance from the western window edge, in metres.
+    pub x_m: f32,
+    /// Southward distance from the northern window edge, in metres.
+    pub y_m: f32,
+}
+
+impl CityPoint2 {
+    /// Constructs a new local tangent-plane point in metres.
+    pub const fn new(x_m: f32, y_m: f32) -> Self {
+        Self { x_m, y_m }
+    }
+
+    /// Euclidean distance in metres to another point.
+    pub fn distance_to(self, other: Self) -> f32 {
+        (self.x_m - other.x_m).hypot(self.y_m - other.y_m)
+    }
+}
+
+/// One real incoming truth-layer-T overland road bearing mapped into the local tangent plane.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IncomingMacroRoad {
+    /// Compass angle in canvas coordinates (`0` = East, `+pi/2` = South, `-pi/2` = North).
+    pub bearing_rad: f32,
+    /// Published M2/M3a route tier.
+    pub tier: RouteTier,
+    /// True if the route crosses an M4 international or frontier border.
+    pub crosses_border: bool,
+}
+
+impl IncomingMacroRoad {
+    /// Returns a short Chinese directional label derived from `bearing_rad` and `tier`.
+    pub fn label_zh(self) -> &'static str {
+        let deg = self.bearing_rad.to_degrees().rem_euclid(360.0);
+        let dir = if !(22.5..337.5).contains(&deg) {
+            "东"
+        } else if deg < 67.5 {
+            "东南"
+        } else if deg < 112.5 {
+            "南"
+        } else if deg < 157.5 {
+            "西南"
+        } else if deg < 202.5 {
+            "西"
+        } else if deg < 247.5 {
+            "西北"
+        } else if deg < 292.5 {
+            "北"
+        } else {
+            "东北"
+        };
+        match (dir, self.tier) {
+            ("东", RouteTier::Trunk) => "东行御道",
+            ("东南", RouteTier::Trunk) => "东南干道",
+            ("南", RouteTier::Trunk) => "南行御道",
+            ("西南", RouteTier::Trunk) => "西南干道",
+            ("西", RouteTier::Trunk) => "西行御道",
+            ("西北", RouteTier::Trunk) => "西北干道",
+            ("北", RouteTier::Trunk) => "北上御道",
+            ("东北", RouteTier::Trunk) => "东北干道",
+            ("东", RouteTier::Regional) => "东向商道",
+            ("东南", RouteTier::Regional) => "东南商道",
+            ("南", RouteTier::Regional) => "南向商道",
+            ("西南", RouteTier::Regional) => "西南商道",
+            ("西", RouteTier::Regional) => "西向商道",
+            ("西北", RouteTier::Regional) => "西北商道",
+            ("北", RouteTier::Regional) => "北向商道",
+            ("东北", RouteTier::Regional) => "东北商道",
+            ("东", _) => "东郊支路",
+            ("东南", _) => "东南支路",
+            ("南", _) => "南郊支路",
+            ("西南", _) => "西南支路",
+            ("西", _) => "西郊支路",
+            ("西北", _) => "西北支路",
+            ("北", _) => "北郊支路",
+            _ => "东北支路",
+        }
+    }
+}
+
+/// Real truth-layer-T river reach boundary crossing or bordering a settlement cell.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityRiverBoundary {
+    /// Canvas-plane bearing toward the upstream inflow direction.
+    pub inflow_bearing_rad: f32,
+    /// Canvas-plane bearing toward the downstream outflow direction.
+    pub outflow_bearing_rad: f32,
+    /// Mean annual river discharge in `m³/s`.
+    pub discharge_m3_s: f64,
+    /// Leopold & Maddock (1953) channel width clamped to local plan bounds, in metres.
+    pub channel_width_m: f32,
+}
+
+/// Real truth-layer-T coastal or lakeshore boundary direction.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityCoastBoundary {
+    /// Canvas-plane bearing from the dry anchor toward the adjacent sea or lake.
+    pub sea_bearing_rad: f32,
+    /// True if the settlement sits on a sheltered natural-harbor embayment (`sea_n == 1`).
+    pub is_natural_harbor: bool,
+    /// True if the bordering water body is a freshwater/endorheic lake rather than ocean.
+    pub is_lake: bool,
+}
+
+/// Complete boundary conditions extracted from Sekai's published truth layer T for one settlement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityBoundaryConditions {
+    /// Published world terrain fingerprint binding cache identity.
+    pub world_fingerprint: [u8; 32],
+    /// Stable settlement identifier.
+    pub settlement_id: SettlementId,
+    /// Hosting truth-layer-T cell.
+    pub cell: CellId,
+    /// Deterministic 64-bit seed derived from `(world_fingerprint, settlement_id)`.
+    pub seed: u64,
+    /// Localized Chinese settlement name (M5 or fallback `#id`).
+    pub name_zh: String,
+    /// Romanized settlement name (M5 or fallback).
+    pub name_latin: String,
+    /// Published settlement tier.
+    pub tier: SettlementTier,
+    /// Dimensionless relative size index from M2/M3a/M4.
+    pub size_index: f32,
+    /// Active sea/river port classification.
+    pub port_kind: PortKind,
+    /// Ecological culture archetype in M4 civilization mode, if any.
+    pub culture_archetype: Option<CultureArchetype>,
+    /// Display name of the governing polity or tribal frontier.
+    pub polity_label: Option<String>,
+    /// Authoritative cell exposed elevation in metres.
+    pub base_elevation_m: f32,
+    /// Parent cell mean slope in `m/km` (0 when isolated).
+    pub mean_slope_m_per_km: f32,
+    /// True if this settlement is a sovereign capital.
+    pub is_capital: bool,
+    /// True if this settlement coincides with an M1 mountain pass.
+    pub is_pass_town: bool,
+    /// True if this settlement sits on a sheltered natural harbor.
+    pub is_natural_harbor: bool,
+    /// True if this settlement is at or adjacent to its culture's hearth cell.
+    pub is_culture_hearth: bool,
+    /// True if this settlement connects to a border-crossing route or foreign neighbor.
+    pub touches_border: bool,
+    /// Brandes gravity transit centrality.
+    pub traffic_centrality: f32,
+    /// Number of incident overland route segments.
+    pub land_connectivity: u16,
+    /// Adjacent sea or lake coast direction, if coastal or lakeside.
+    pub coast: Option<CityCoastBoundary>,
+    /// Adjacent or traversing river reach, if present.
+    pub river: Option<CityRiverBoundary>,
+    /// Real incoming overland macro route bearings on the local tangent plane.
+    pub incoming_roads: Vec<IncomingMacroRoad>,
+    /// Optional real Sekai fine-bed elevations sampled across `CITY_PLAN_GRID_WIDTH * HEIGHT`.
+    pub sampled_grid_elev_m: Option<Vec<f32>>,
+    /// Optional real Sekai fine-bed water classes sampled across `CITY_PLAN_GRID_WIDTH * HEIGHT`.
+    pub sampled_grid_water: Option<Vec<CitySurfaceKind>>,
+    /// Metric width of the local tangent-plane window.
+    pub window_width_m: f32,
+    /// Metric height of the local tangent-plane window.
+    pub window_height_m: f32,
+    /// Causal urban morphology archetype governing ward-seed geometry and growth metric.
+    pub morphology: CityMorphology,
+    /// Causal urban feature tags derived from the above truth-layer facts.
+    pub tags: Vec<CityFeatureTag>,
+}
+
+impl CityBoundaryConditions {
+    /// Returns the window dimensions `(width_m, height_m)` corresponding to a [`SettlementTier`].
+    pub const fn window_dimensions_for_tier(tier: SettlementTier) -> (f32, f32) {
+        let width_m = match tier {
+            SettlementTier::Metropolis => CITY_PLAN_METROPOLIS_WIDTH_M,
+            SettlementTier::RegionalCenter => CITY_PLAN_REGIONAL_WIDTH_M,
+            SettlementTier::Town => CITY_PLAN_TOWN_WIDTH_M,
+        };
+        let height_m = width_m * (CITY_PLAN_GRID_HEIGHT as f32 / CITY_PLAN_GRID_WIDTH as f32);
+        (width_m, height_m)
+    }
+
+    /// Returns `true` if `tag` is present in [`Self::tags`].
+    pub fn has_tag(&self, tag: CityFeatureTag) -> bool {
+        self.tags.contains(&tag)
+    }
+}
+
+/// One street or arterial road polyline inside a [`LocalCityPlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityRoadPolyline {
+    /// Road tier for width and cartographic styling.
+    pub kind: CityRoadKind,
+    /// Ordered centerline vertices in local window metres.
+    pub points: Vec<CityPoint2>,
+    /// Optional directional badge drawn near the window boundary entry.
+    pub entry_label: Option<String>,
+}
+
+/// Stone arched bridge segment where an arterial road crosses a river channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityBridgeSegment {
+    /// Bridge deck centerline vertices spanning bank-to-bank.
+    pub points: Vec<CityPoint2>,
+}
+
+/// Continuous Marching-Squares defensive wall or waterfront quay chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityWallChain {
+    /// Ordered polyline vertices in local window metres.
+    pub points: Vec<CityPoint2>,
+    /// Per-segment flag (`len == points.len().saturating_sub(1)`): `true` = waterfront stone quay,
+    /// `false` = heavy land curtain wall.
+    pub waterfront_flags: Vec<bool>,
+    /// Masonry watchtower centers distributed along fortified land segments.
+    pub towers: Vec<CityPoint2>,
+}
+
+/// Fortified gatehouse positioned where a major arterial pierces the curtain wall.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityGatehouse {
+    /// Gate center in local window metres.
+    pub position: CityPoint2,
+    /// Road tangent angle at the gate crossing, in radians.
+    pub angle_rad: f32,
+}
+
+/// Non-overlapping convex polygonal building footprint subdivided from a closed urban ward
+/// (Watabou `Ward.createAlleys` / `Ward.createOrthoBuilding`) and clipped to dry buildable land.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityBuildingFootprint {
+    /// Ordered convex polygon vertices in local window metres (`len >= 3`).
+    pub footprint: Vec<CityPoint2>,
+    /// Centroid of `footprint` in local window metres.
+    pub center: CityPoint2,
+    /// Functional urban ward archetype controlling roof palette and hover readout.
+    pub zone: CityBuildingZone,
+    /// Deterministic shade factor in `0.0..1.0`.
+    pub tone: f32,
+    /// Non-zero when this sub-rectangle belongs to a merged multi-wing ortho compound
+    /// (rendered with Watabou's double-stroke union trick so internal seams disappear).
+    pub compound_id: u32,
+}
+
+/// Major civic, military, or religious landmark occupying a dedicated ward polygon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityLandmark {
+    /// Landmark type (`Plaza`, `Citadel`, or `Temple`).
+    pub kind: CityLandmarkKind,
+    /// Dedicated ward polygon vertices in local window metres.
+    pub polygon: Vec<CityPoint2>,
+    /// Architectural compound sub-polygons (Castle keep wings, Cathedral nave/cloister,
+    /// or Plaza fountain/market hall) rendered via double-stroke silhouette fusion.
+    pub parts: Vec<Vec<CityPoint2>>,
+    /// Landmark centroid in local window metres.
+    pub center: CityPoint2,
+    /// Local orientation angle in radians.
+    pub angle_rad: f32,
+    /// Effective half-extent in metres.
+    pub radius_m: f32,
+}
+
+/// Civic park or noble garden ward subdivided via Watabou `Park` (`Cutter.radial` / `semiRadial`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityParkPatch {
+    /// Inset green garden bed polygons in local window metres.
+    pub beds: Vec<Vec<CityPoint2>>,
+    /// Deterministic leafy tree canopies `(center, radius_m)` placed inside the garden beds.
+    pub trees: Vec<(CityPoint2, f32)>,
+}
+
+/// Wooden/stone harbor jetty extending perpendicularly from gentle sheltered shoreline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityHarborPier {
+    /// Shoreline root coordinate in local window metres.
+    pub base: CityPoint2,
+    /// Outward water direction in radians.
+    pub angle_rad: f32,
+    /// Pier length into the harbor in metres.
+    pub length_m: f32,
+}
+
+/// Polygonal extramural agricultural field ward striped along its local terrain contour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityFarmPatch {
+    /// Inset convex polygon vertices of the farmland ward in local window metres.
+    pub polygon: Vec<CityPoint2>,
+    /// Field centroid in local window metres.
+    pub center: CityPoint2,
+    /// Local contour orientation angle in radians for furrow rendering.
+    pub angle_rad: f32,
+    /// Deterministic hue variation in `0.0..1.0`.
+    pub shade: f32,
+}
+
+/// Subsampled Chen (2008) 4-fold cross-field orientation glyph for optional UI overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CityTensorSample {
+    /// Sample point on dry land in local window metres.
+    pub position: CityPoint2,
+    /// Dominant tensor direction angle in radians.
+    pub angle_rad: f32,
+}
+
+/// Same-source hover inspection reading at an arbitrary `(x_m, y_m)` point in a [`LocalCityPlan`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CityPointReading {
+    /// Queried metric coordinate.
+    pub position: CityPoint2,
+    /// Local terrain elevation in metres.
+    pub elevation_m: f32,
+    /// Terrain slope angle in degrees.
+    pub slope_deg: f32,
+    /// Surface water/land class.
+    pub surface: CitySurfaceKind,
+    /// True if slope exceeds [`CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG`].
+    pub is_unbuildable_slope: bool,
+    /// Localized Chinese urban/rural zone label.
+    pub zone_label_zh: &'static str,
+}
+
+/// Validation failures for [`LocalCityPlan`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CityPlanValidationError {
+    /// One of the terrain scalar grids does not match `grid_width * grid_height`.
+    #[error("city-plan grid array length mismatch: expected {expected}, found {actual}")]
+    GridLengthMismatch { expected: usize, actual: usize },
+    /// A numeric coordinate, elevation, or slope is non-finite.
+    #[error("non-finite value detected in city plan: {context}")]
+    NonFiniteValue { context: &'static str },
+    /// A building footprint violates the dry-land or max-buildable-slope invariant.
+    #[error("building {index} violates terrain constraint: {reason}")]
+    BuildingTerrainViolation { index: usize, reason: &'static str },
+}
+
+/// Complete on-demand local terrain-adaptive city layout for a single Sekai settlement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalCityPlan {
+    /// Boundary conditions extracted from Sekai's published truth layer T.
+    pub boundary: CityBoundaryConditions,
+    /// Raster grid columns.
+    pub grid_width: usize,
+    /// Raster grid rows.
+    pub grid_height: usize,
+    /// Metric cell spacing (`window_width_m / grid_width`).
+    pub cell_size_m: f32,
+    /// Local terrain elevation grid in metres (`row-major`, length `grid_width * grid_height`).
+    pub elevation_m: Vec<f32>,
+    /// Central-difference terrain slope in degrees (`0..90`).
+    pub slope_deg: Vec<f32>,
+    /// Central-difference elevation gradients `(dz/dx, dz/dy)` for hillshade rendering.
+    pub grad_x: Vec<f32>,
+    /// Central-difference elevation gradients `(dz/dx, dz/dy)` for hillshade rendering.
+    pub grad_y: Vec<f32>,
+    /// Physical surface classification grid.
+    pub surface: Vec<CitySurfaceKind>,
+    /// Multi-source BFS distance to nearest water cell in metres.
+    pub dist_water_m: Vec<f32>,
+    /// Terrain-weighted urban expansion isochrone distance from the civic core, in metres.
+    pub urban_dist_m: Vec<f32>,
+    /// Wall cutoff radius in metres used to extract fortified perimeters.
+    pub wall_radius_m: f32,
+    /// Major A* arterials, citadel approach, and tensor-field secondary streets.
+    pub roads: Vec<CityRoadPolyline>,
+    /// Stone arched bridges where arterials cross rivers.
+    pub bridges: Vec<CityBridgeSegment>,
+    /// Defensive stone walls and waterfront embankments (empty when unwalled).
+    pub wall_chains: Vec<CityWallChain>,
+    /// Fortified gatehouses where arterials cross the curtain wall.
+    pub gates: Vec<CityGatehouse>,
+    /// Civic, defensive, and religious landmarks.
+    pub landmarks: Vec<CityLandmark>,
+    /// Harbor piers along sheltered coastal strips.
+    pub piers: Vec<CityHarborPier>,
+    /// Strictly terrain-clipped, non-overlapping building footprints.
+    pub buildings: Vec<CityBuildingFootprint>,
+    /// Civic parks and radial green garden wards inside the city.
+    pub parks: Vec<CityParkPatch>,
+    /// Subtle extramural agricultural field pockets on gentle slopes.
+    pub farms: Vec<CityFarmPatch>,
+    /// Subsampled Chen (2008) tensor guidance orientations for optional overlay inspection.
+    pub tensor_samples: Vec<CityTensorSample>,
+}
+
+impl LocalCityPlan {
+    /// Converts a metric window coordinate `(x_m, y_m)` to its clamped row-major grid index.
+    pub fn grid_index_at(&self, x_m: f32, y_m: f32) -> usize {
+        let gx = ((x_m / self.cell_size_m).floor() as isize)
+            .clamp(0, self.grid_width.saturating_sub(1) as isize) as usize;
+        let gy = ((y_m / self.cell_size_m).floor() as isize)
+            .clamp(0, self.grid_height.saturating_sub(1) as isize) as usize;
+        gy * self.grid_width + gx
+    }
+
+    /// Returns the same-source point inspection reading at `(x_m, y_m)` for the interactive HUD.
+    pub fn sample_point(&self, x_m: f32, y_m: f32) -> CityPointReading {
+        let idx = self.grid_index_at(x_m, y_m);
+        let elevation_m = self.elevation_m[idx];
+        let slope_deg = self.slope_deg[idx];
+        let surface = self.surface[idx];
+        let ud = self.urban_dist_m[idx];
+        let is_unbuildable_slope =
+            surface == CitySurfaceKind::DryLand && slope_deg > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG;
+        let pt = CityPoint2::new(x_m, y_m);
+
+        let zone_label_zh = if surface.is_water() {
+            surface.label_zh()
+        } else if self.landmarks.iter().any(|lm| {
+            lm.kind == CityLandmarkKind::Citadel && lm.center.distance_to(pt) <= lm.radius_m
+        }) {
+            "要塞高地"
+        } else if self.landmarks.iter().any(|lm| {
+            lm.kind == CityLandmarkKind::Temple && lm.center.distance_to(pt) <= lm.radius_m
+        }) {
+            "圣殿区"
+        } else if self.landmarks.iter().any(|lm| {
+            lm.kind == CityLandmarkKind::Plaza && lm.center.distance_to(pt) <= lm.radius_m
+        }) {
+            "中心集市"
+        } else if self.parks.iter().any(|park| {
+            park.beds
+                .iter()
+                .any(|bed| point_in_convex_or_simple_poly(pt, bed))
+        }) {
+            "城内园林"
+        } else if let Some(b) = self.buildings.iter().find(|b| {
+            b.center.distance_to(pt) <= 18.0 && point_in_convex_or_simple_poly(pt, &b.footprint)
+        }) {
+            b.zone.label_zh()
+        } else if is_unbuildable_slope {
+            "陡坡禁建区"
+        } else if self.boundary.has_tag(CityFeatureTag::NomadicCamp) && ud <= self.wall_radius_m {
+            "游牧营帐圈"
+        } else if ud <= self.wall_radius_m {
+            if self.boundary.has_tag(CityFeatureTag::Walled) {
+                "城墙内城区"
+            } else {
+                "核心聚落区"
+            }
+        } else if ud <= self.wall_radius_m * 1.48 {
+            "城外外郭／郊区"
+        } else if slope_deg <= CITY_PLAN_MAX_ARABLE_SLOPE_DEG {
+            "近郊农垦带"
+        } else {
+            "山丘／林地"
+        };
+
+        CityPointReading {
+            position: pt,
+            elevation_m,
+            slope_deg,
+            surface,
+            is_unbuildable_slope,
+            zone_label_zh,
+        }
+    }
+
+    /// Validates all structural, finiteness, and terrain-clipping invariants of the plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CityPlanValidationError`] if any grid length mismatches, any float is
+    /// non-finite, or any building footprint falls on water or exceeds
+    /// [`CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG`].
+    pub fn validate(&self) -> Result<(), CityPlanValidationError> {
+        let expected = self.grid_width * self.grid_height;
+        for actual in [
+            self.elevation_m.len(),
+            self.slope_deg.len(),
+            self.grad_x.len(),
+            self.grad_y.len(),
+            self.surface.len(),
+            self.dist_water_m.len(),
+            self.urban_dist_m.len(),
+        ] {
+            if actual != expected {
+                return Err(CityPlanValidationError::GridLengthMismatch { expected, actual });
+            }
+        }
+        if !self.cell_size_m.is_finite() || self.cell_size_m <= 0.0 {
+            return Err(CityPlanValidationError::NonFiniteValue {
+                context: "cell_size_m",
+            });
+        }
+        if self.elevation_m.iter().any(|v| !v.is_finite())
+            || self.slope_deg.iter().any(|v| !v.is_finite())
+        {
+            return Err(CityPlanValidationError::NonFiniteValue {
+                context: "elevation_m or slope_deg",
+            });
+        }
+        for (index, b) in self.buildings.iter().enumerate() {
+            if b.footprint.len() < 3
+                || !b.center.x_m.is_finite()
+                || !b.center.y_m.is_finite()
+                || b.footprint
+                    .iter()
+                    .any(|p| !p.x_m.is_finite() || !p.y_m.is_finite())
+            {
+                return Err(CityPlanValidationError::NonFiniteValue {
+                    context: "building footprint",
+                });
+            }
+            let idx = self.grid_index_at(b.center.x_m, b.center.y_m);
+            if self.surface[idx].is_water() {
+                return Err(CityPlanValidationError::BuildingTerrainViolation {
+                    index,
+                    reason: "building centroid lies on water",
+                });
+            }
+            if self.slope_deg[idx] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
+                return Err(CityPlanValidationError::BuildingTerrainViolation {
+                    index,
+                    reason: "building centroid exceeds max buildable slope",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn point_in_convex_or_simple_poly(p: CityPoint2, poly: &[CityPoint2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[j];
+        let crosses = (a.y_m > p.y_m) != (b.y_m > p.y_m);
+        if crosses {
+            let denom = (b.y_m - a.y_m).max(1e-6).copysign(b.y_m - a.y_m);
+            let x_int = a.x_m + (p.y_m - a.y_m) * (b.x_m - a.x_m) / denom;
+            if p.x_m < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}

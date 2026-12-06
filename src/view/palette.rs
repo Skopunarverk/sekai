@@ -82,10 +82,10 @@ pub const FROST_ISOLINE_LINEAR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
 /// Linear-space color for 1,500 m / 3,000 m highland elevation contours (subtle warm sepia).
 pub const ELEVATION_CONTOUR_LINEAR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
 
-/// Linear-space fill color for M1 mountain-pass diamond markers (warm amber-gold, high legibility).
-pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];
-/// Linear-space outline color for M1 mountain-pass diamond markers (deep charcoal ink).
-pub const PASS_MARKER_OUTLINE_LINEAR: [f32; 4] = [0.06, 0.05, 0.04, 0.96];
+/// Linear-space fill color for M1 mountain-pass flat diamond markers (neutral warm stone).
+pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.76, 0.72, 0.64, 0.92];
+/// Linear-space outline color for M1 mountain-pass flat diamond markers (dark slate ink).
+pub const PASS_MARKER_OUTLINE_LINEAR: [f32; 4] = [0.055, 0.055, 0.072, 0.90];
 
 /// Linear-space casing color for M2 `Trunk` macro highways (deep espresso-ink).
 pub const ROAD_TRUNK_CASING_LINEAR: [f32; 4] = [0.07, 0.04, 0.02, 1.0];
@@ -109,23 +109,24 @@ pub const WATERWAY_RIVER_CASING_LINEAR: [f32; 4] = [0.01, 0.09, 0.13, 0.88];
 /// Linear-space stroke color for M3a `River` navigable inland river/lake waterways (luminous aqua-teal).
 pub const WATERWAY_RIVER_LINEAR: [f32; 4] = [0.24, 0.96, 0.88, 1.00];
 
-/// Linear-space fill color for M2 `Metropolis` double-ring markers (luminous ivory-gold).
-pub const SETTLEMENT_METRO_FILL_LINEAR: [f32; 4] = [0.98, 0.84, 0.36, 0.98];
-/// Linear-space outline color for M2 `Metropolis` markers (deep cartographic ink).
-pub const SETTLEMENT_METRO_OUTLINE_LINEAR: [f32; 4] = [0.05, 0.04, 0.03, 0.98];
-/// Linear-space fill color for M2 `RegionalCenter` solid markers (warm parchment ivory).
-pub const SETTLEMENT_REGIONAL_FILL_LINEAR: [f32; 4] = [0.95, 0.88, 0.72, 0.96];
-/// Linear-space outline color for M2 `RegionalCenter` markers.
-pub const SETTLEMENT_REGIONAL_OUTLINE_LINEAR: [f32; 4] = [0.08, 0.06, 0.05, 0.96];
-/// Linear-space fill color for M2 `Town` soft markers (muted limestone ivory).
-pub const SETTLEMENT_TOWN_FILL_LINEAR: [f32; 4] = [0.85, 0.80, 0.70, 0.88];
-/// Linear-space outline color for M2 `Town` markers.
-pub const SETTLEMENT_TOWN_OUTLINE_LINEAR: [f32; 4] = [0.12, 0.10, 0.08, 0.82];
+/// Linear-space fill color for M2 `Metropolis` flat circle markers (clean warm paper-ivory).
+pub const SETTLEMENT_METRO_FILL_LINEAR: [f32; 4] = [0.90, 0.88, 0.83, 0.96];
+/// Linear-space outline color for M2 `Metropolis` flat markers (dark slate ink).
+pub const SETTLEMENT_METRO_OUTLINE_LINEAR: [f32; 4] = [0.055, 0.055, 0.072, 0.92];
+/// Linear-space fill color for M2 `RegionalCenter` flat dot markers (soft alabaster).
+pub const SETTLEMENT_REGIONAL_FILL_LINEAR: [f32; 4] = [0.80, 0.78, 0.73, 0.90];
+/// Linear-space outline color for M2 `RegionalCenter` flat markers.
+pub const SETTLEMENT_REGIONAL_OUTLINE_LINEAR: [f32; 4] = [0.075, 0.075, 0.095, 0.84];
+/// Linear-space fill color for M2 `Town` flat pinpoint markers (muted stone-ivory).
+pub const SETTLEMENT_TOWN_FILL_LINEAR: [f32; 4] = [0.70, 0.68, 0.64, 0.82];
+/// Linear-space outline color for M2 `Town` flat markers.
+pub const SETTLEMENT_TOWN_OUTLINE_LINEAR: [f32; 4] = [0.095, 0.095, 0.115, 0.72];
 
-/// Linear-space medallion fill color for M4 sovereign `Capital` star emblems (classic cartographic crimson).
-pub const SETTLEMENT_CAPITAL_FILL_LINEAR: [f32; 4] = [0.76, 0.11, 0.10, 0.99];
-/// Linear-space outline & rim color for M4 `Capital` emblems (deep editorial ink).
-pub const SETTLEMENT_CAPITAL_OUTLINE_LINEAR: [f32; 4] = [0.05, 0.02, 0.02, 0.99];
+/// Linear-space fill color for M4 sovereign `Capital` flat circled-dot markers (crisp warm ivory,
+/// following Azgaar FMG / Swisstopo flat monochrome-ink cartographic symbol conventions).
+pub const SETTLEMENT_CAPITAL_FILL_LINEAR: [f32; 4] = [0.94, 0.92, 0.87, 0.98];
+/// Linear-space rim & center-dot color for M4 `Capital` flat markers (dark slate ink).
+pub const SETTLEMENT_CAPITAL_OUTLINE_LINEAR: [f32; 4] = [0.050, 0.050, 0.068, 0.95];
 
 /// Linear-space outer halo casing for M4 international political borders (crisp warm parchment lift).
 pub const POLITY_BORDER_CASING_LINEAR: [f32; 4] = [0.97, 0.94, 0.86, 0.74];
@@ -159,6 +160,116 @@ pub const POLITY_ATLAS_PALETTE: [[f32; 3]; 16] = [
 /// Subtle warm parchment-stone tint (linear light) marking settled stateless tribal frontiers
 /// inside the M4 `Polities` composite overlay so tribal lands read distinctly from uninhabited wilderness.
 pub const POLITY_TRIBAL_FRONTIER_TINT_LINEAR: [f32; 3] = [0.68, 0.62, 0.52];
+
+/// Single-source-of-truth sRGB cartographic palette for the M6 on-demand local city-plan canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CityPlanPalette {
+    pub(crate) ocean_shallow: [u8; 3],
+    pub(crate) ocean_deep: [u8; 3],
+    pub(crate) river_water: [u8; 3],
+    pub(crate) lake_water: [u8; 3],
+    pub(crate) shoreline_ink: [u8; 4],
+    pub(crate) land_low: [u8; 3],
+    pub(crate) land_high: [u8; 3],
+    pub(crate) urban_tint: [u8; 3],
+    pub(crate) unbuildable_slope_tint: [u8; 3],
+    pub(crate) contour_minor: [u8; 4],
+    pub(crate) contour_major: [u8; 4],
+    pub(crate) park_fill: [u8; 3],
+    pub(crate) park_border: [u8; 4],
+    pub(crate) tree_canopy: [u8; 4],
+    pub(crate) farm_green: [u8; 4],
+    pub(crate) farm_ochre: [u8; 4],
+    pub(crate) farm_border: [u8; 4],
+    pub(crate) tensor_primary: [u8; 4],
+    pub(crate) tensor_cross: [u8; 4],
+    pub(crate) road_major_casing: [u8; 4],
+    pub(crate) road_major_core: [u8; 3],
+    pub(crate) road_inner_tint: [u8; 4],
+    pub(crate) bridge_casing: [u8; 3],
+    pub(crate) bridge_deck: [u8; 3],
+    pub(crate) pier_fill: [u8; 3],
+    pub(crate) pier_stroke: [u8; 3],
+    pub(crate) roof_merchant: [u8; 3],
+    pub(crate) roof_craftsmen_a: [u8; 3],
+    pub(crate) roof_craftsmen_b: [u8; 3],
+    pub(crate) roof_patriciate: [u8; 3],
+    pub(crate) roof_admin: [u8; 3],
+    pub(crate) roof_military: [u8; 3],
+    pub(crate) roof_slum: [u8; 3],
+    pub(crate) roof_dock: [u8; 3],
+    pub(crate) roof_suburb: [u8; 3],
+    pub(crate) roof_farmstead: [u8; 3],
+    pub(crate) roof_nomad: [u8; 3],
+    pub(crate) roof_outline: [u8; 4],
+    pub(crate) roof_shadow: [u8; 4],
+    pub(crate) wall_outer: [u8; 3],
+    pub(crate) wall_inner: [u8; 3],
+    pub(crate) quay_outer: [u8; 3],
+    pub(crate) quay_inner: [u8; 3],
+    pub(crate) tower_fill: [u8; 3],
+    pub(crate) landmark_stone: [u8; 3],
+    pub(crate) landmark_gold: [u8; 3],
+    pub(crate) plaza_fill: [u8; 3],
+    pub(crate) badge_bg: [u8; 4],
+    pub(crate) badge_border: [u8; 4],
+    pub(crate) badge_ink: [u8; 3],
+}
+
+/// Editorial parchment-atlas cartographic palette for the M6 local city-plan viewer
+/// (harmonized with Watabou `Palette.hx` tonal restraint + Sekai topographic relief).
+pub(crate) const CITY_PLAN_PALETTE: CityPlanPalette = CityPlanPalette {
+    ocean_shallow: [164, 193, 200],
+    ocean_deep: [126, 162, 178],
+    river_water: [152, 185, 194],
+    lake_water: [146, 182, 194],
+    shoreline_ink: [74, 102, 114, 190],
+    land_low: [239, 232, 214],
+    land_high: [215, 204, 181],
+    urban_tint: [233, 223, 200],
+    unbuildable_slope_tint: [196, 72, 64],
+    contour_minor: [136, 122, 98, 46],
+    contour_major: [112, 96, 74, 92],
+    park_fill: [173, 191, 146],
+    park_border: [112, 130, 92, 150],
+    tree_canopy: [134, 158, 108, 215],
+    farm_green: [196, 204, 166, 44],
+    farm_ochre: [218, 206, 166, 40],
+    farm_border: [134, 126, 98, 72],
+    tensor_primary: [18, 118, 122, 168],
+    tensor_cross: [186, 118, 34, 110],
+    road_major_casing: [98, 86, 70, 155],
+    road_major_core: [244, 237, 220],
+    road_inner_tint: [244, 237, 220, 115],
+    bridge_casing: [56, 48, 40],
+    bridge_deck: [226, 216, 194],
+    pier_fill: [128, 102, 76],
+    pier_stroke: [58, 44, 32],
+    roof_merchant: [198, 144, 98],
+    roof_craftsmen_a: [186, 116, 84],
+    roof_craftsmen_b: [172, 108, 78],
+    roof_patriciate: [204, 178, 138],
+    roof_admin: [174, 150, 118],
+    roof_military: [158, 140, 120],
+    roof_slum: [168, 146, 116],
+    roof_dock: [148, 136, 122],
+    roof_suburb: [176, 148, 114],
+    roof_farmstead: [180, 150, 114],
+    roof_nomad: [224, 210, 180],
+    roof_outline: [44, 36, 30, 225],
+    roof_shadow: [46, 38, 30, 42],
+    wall_outer: [38, 34, 30],
+    wall_inner: [172, 163, 148],
+    quay_outer: [86, 78, 68],
+    quay_inner: [188, 178, 160],
+    tower_fill: [54, 48, 42],
+    landmark_stone: [112, 104, 94],
+    landmark_gold: [164, 140, 96],
+    plaza_fill: [236, 228, 208],
+    badge_bg: [250, 245, 234, 224],
+    badge_border: [84, 72, 58, 138],
+    badge_ink: [44, 36, 29],
+};
 
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,
 /// and semantic domain accents.
@@ -1410,33 +1521,88 @@ pub const MINERAL_LABEL_SHADOW_RGBA: [u8; 4] = [5, 7, 11, 240];
 pub const MINERAL_LEGEND_STROKE_DARK_RGBA: [u8; 4] = [0, 0, 0, 150];
 pub const MINERAL_LEGEND_STROKE_LIGHT_RGBA: [u8; 4] = [18, 22, 28, 125];
 
-/// M5 place-name lettering (sRGB for egui). Labels sit on shaded terrain in both UI themes,
-/// so they use dark ink on a light parchment halo, the standard atlas lettering treatment.
-pub const PLACE_LABEL_HALO_RGBA: [u8; 4] = [250, 246, 236, 215];
-const PLACE_LABEL_POLITY_INK_RGBA: [u8; 4] = [62, 44, 78, 190];
-const PLACE_LABEL_CULTURE_INK_RGBA: [u8; 4] = [104, 66, 32, 210];
-const PLACE_LABEL_CAPITAL_INK_RGBA: [u8; 4] = [120, 20, 18, 255];
-const PLACE_LABEL_SETTLEMENT_INK_RGBA: [u8; 4] = [28, 24, 22, 250];
-const PLACE_LABEL_SEA_INK_RGBA: [u8; 4] = [34, 88, 148, 205];
-const PLACE_LABEL_OCEAN_INK_RGBA: [u8; 4] = [30, 74, 132, 175];
-const PLACE_LABEL_RIVER_INK_RGBA: [u8; 4] = [22, 92, 166, 240];
-const PLACE_LABEL_RANGE_INK_RGBA: [u8; 4] = [98, 62, 32, 225];
+/// Ink, soft micro-halo, and drop-shadow sRGBA colors for one M5 cartographic label class.
+///
+/// Sekai's shaded relief and deep bathymetry form a rich mid-to-dark canvas in both UI
+/// themes, so atlas lettering uses luminous parchment/ivory and mist-cerulean inks with
+/// subtle translucent dark espresso/abyssal micro-halos rather than opaque bright halos
+/// (Brewer 2016 figure-ground harmony; National Geographic dark-relief lettering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaceLabelColors {
+    pub(crate) ink: [u8; 4],
+    pub(crate) halo: [u8; 4],
+    pub(crate) shadow: [u8; 4],
+}
 
-/// Returns the ink of a place-name label: translucent violet-slate for polities, sepia
-/// for cultures, crimson for capitals (the capital emblem family), blue for hydrography
-/// (atlas convention), umber for relief, near-black for other settlements.
-pub const fn place_label_ink_rgba(style: MapLabelStyle) -> [u8; 4] {
+/// Subtle translucent dark parchment-ink plate behind a transient hovered settlement label.
+pub(crate) const PLACE_LABEL_HOVER_PLATE_RGBA: [u8; 4] = [14, 18, 26, 205];
+/// Hairline warm-gold rim on the hovered settlement label plate.
+pub(crate) const PLACE_LABEL_HOVER_BORDER_RGBA: [u8; 4] = [212, 192, 148, 120];
+
+const PLACE_LABEL_POLITY_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [250, 242, 220, 238],
+    halo: [14, 10, 12, 110],
+    shadow: [8, 6, 8, 158],
+};
+const PLACE_LABEL_CULTURE_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [248, 228, 186, 238],
+    halo: [18, 12, 7, 112],
+    shadow: [10, 6, 4, 158],
+};
+const PLACE_LABEL_CAPITAL_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [255, 240, 200, 252],
+    halo: [14, 8, 6, 128],
+    shadow: [8, 4, 3, 170],
+};
+const PLACE_LABEL_METROPOLIS_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [248, 244, 235, 244],
+    halo: [14, 12, 10, 118],
+    shadow: [8, 6, 5, 156],
+};
+const PLACE_LABEL_REGIONAL_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [232, 228, 218, 224],
+    halo: [14, 12, 10, 100],
+    shadow: [8, 7, 6, 136],
+};
+const PLACE_LABEL_TOWN_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [216, 212, 202, 200],
+    halo: [14, 12, 10, 88],
+    shadow: [8, 7, 6, 120],
+};
+const PLACE_LABEL_OCEAN_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [168, 206, 232, 178],
+    halo: [5, 12, 22, 64],
+    shadow: [4, 10, 18, 104],
+};
+const PLACE_LABEL_SEA_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [190, 222, 242, 206],
+    halo: [6, 15, 26, 86],
+    shadow: [4, 11, 20, 126],
+};
+const PLACE_LABEL_RIVER_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [182, 228, 250, 230],
+    halo: [8, 20, 32, 112],
+    shadow: [5, 14, 24, 148],
+};
+const PLACE_LABEL_RANGE_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [238, 228, 206, 220],
+    halo: [18, 13, 10, 112],
+    shadow: [10, 7, 5, 152],
+};
+
+/// Returns the sRGBA ink, micro-halo, and drop-shadow colors for a place-name style.
+pub(crate) const fn place_label_colors(style: MapLabelStyle) -> PlaceLabelColors {
     match style {
-        MapLabelStyle::Polity => PLACE_LABEL_POLITY_INK_RGBA,
-        MapLabelStyle::Culture => PLACE_LABEL_CULTURE_INK_RGBA,
-        MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_INK_RGBA,
-        MapLabelStyle::Sea => PLACE_LABEL_SEA_INK_RGBA,
-        MapLabelStyle::Ocean => PLACE_LABEL_OCEAN_INK_RGBA,
-        MapLabelStyle::River => PLACE_LABEL_RIVER_INK_RGBA,
-        MapLabelStyle::Range => PLACE_LABEL_RANGE_INK_RGBA,
-        MapLabelStyle::Metropolis | MapLabelStyle::RegionalCenter | MapLabelStyle::Town => {
-            PLACE_LABEL_SETTLEMENT_INK_RGBA
-        }
+        MapLabelStyle::Polity => PLACE_LABEL_POLITY_COLORS,
+        MapLabelStyle::Culture => PLACE_LABEL_CULTURE_COLORS,
+        MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_COLORS,
+        MapLabelStyle::Metropolis => PLACE_LABEL_METROPOLIS_COLORS,
+        MapLabelStyle::RegionalCenter => PLACE_LABEL_REGIONAL_COLORS,
+        MapLabelStyle::Town => PLACE_LABEL_TOWN_COLORS,
+        MapLabelStyle::Sea => PLACE_LABEL_SEA_COLORS,
+        MapLabelStyle::Ocean => PLACE_LABEL_OCEAN_COLORS,
+        MapLabelStyle::River => PLACE_LABEL_RIVER_COLORS,
+        MapLabelStyle::Range => PLACE_LABEL_RANGE_COLORS,
     }
 }
 

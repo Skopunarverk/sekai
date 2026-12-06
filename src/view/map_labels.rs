@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use super::human_overlay::{
     anchored_spherical_chaikin, resolve_dry_anchors, settlement_marker_radius_px,
-    PreparedHumanGlobeGeometry,
+    PreparedHumanGlobeGeometry, ROAD_LOCAL_FADE_START_PX_PER_RAD,
 };
 use crate::world::human::{
     CivilizationSnapshot, CultureId, PlaceName, PolityId, SettlementId, SettlementRouteSnapshot,
@@ -17,33 +17,55 @@ use crate::world::spatial::{boundary_distance_m, SphericalSurfaceSnapshot, UnitV
 use crate::world::CellId;
 
 /// Area-label font size as a fraction of the area's on-screen equivalent diameter.
-const AREA_LABEL_FONT_FRACTION: f64 = 0.15;
-/// Smallest and largest area-label font sizes (logical px). The minimum is not below the
+const AREA_LABEL_FONT_FRACTION: f64 = 0.115;
+/// Smallest and largest territory-label font sizes (logical px). The minimum matches the
 /// capital label size so territory names never rank under city names (Imhof 1975 hierarchy).
-const AREA_LABEL_MIN_FONT_PX: f64 = 14.0;
-const AREA_LABEL_MAX_FONT_PX: f64 = 30.0;
+const AREA_LABEL_MIN_FONT_PX: f64 = 9.8;
+const AREA_LABEL_MAX_FONT_PX: f64 = 16.5;
+/// Smallest and largest sea-label font sizes (logical px).
+const SEA_LABEL_MIN_FONT_PX: f64 = 9.2;
+const SEA_LABEL_MAX_FONT_PX: f64 = 12.5;
+/// Smallest and largest ocean-label font sizes (logical px).
+const OCEAN_LABEL_MIN_FONT_PX: f64 = 10.2;
+const OCEAN_LABEL_MAX_FONT_PX: f64 = 15.8;
 /// Factor applied to an area label's font size when no layout fits at the current size.
-const AREA_LABEL_FONT_STEP: f64 = 0.8;
+const AREA_LABEL_FONT_STEP: f64 = 0.85;
 /// Point-label font sizes (logical px) by settlement rank.
-const CAPITAL_LABEL_FONT_PX: f64 = 14.0;
-const METROPOLIS_LABEL_FONT_PX: f64 = 13.0;
-const REGIONAL_LABEL_FONT_PX: f64 = 11.5;
-const TOWN_LABEL_FONT_PX: f64 = 10.5;
-/// Line-label font sizes (logical px).
-const RANGE_LABEL_FONT_PX: f64 = 13.0;
-const RIVER_LABEL_FONT_PX: f64 = 12.0;
-/// Label box height per font size; CJK glyphs are 1 em wide (Noto Sans SC advance = 1 em).
-const LABEL_LINE_HEIGHT_EM: f64 = 1.2;
+const CAPITAL_LABEL_FONT_PX: f64 = 9.8;
+const METROPOLIS_LABEL_FONT_PX: f64 = 9.0;
+const REGIONAL_LABEL_FONT_PX: f64 = 8.5;
+const TOWN_LABEL_FONT_PX: f64 = 8.0;
+/// Line-label font sizes (logical px). EB Garamond Italic has a smaller x-height than
+/// Source Serif / Cinzel, so rivers sit slightly larger in nominal px for optical parity.
+const RANGE_LABEL_FONT_PX: f64 = 8.8;
+const RIVER_LABEL_FONT_PX: f64 = 9.4;
+/// Label box height per font size; glyph widths come from the caller's font metrics.
+const LABEL_LINE_HEIGHT_EM: f64 = 1.16;
+/// Line-to-line center spacing (em) for two-line stacked ocean/sea names.
+const STACKED_LINE_STEP_EM: f64 = 1.08;
+/// Cartographic whitespace margin (logical px) inflated around collision boxes so placed
+/// labels breathe cleanly without touching; picking stays tight to the unpadded glyph boxes.
+const COLLISION_PADDING_PX: f64 = 1.8;
+/// Physical screen scale (pixels per radian) from which regional-center names are placed:
+/// the same detail level at which `Local` feeder roads start fading in, so the regional
+/// network and its node names appear together. Capitals and metropolises are always placed;
+/// towns follow `TOWN_MARKER_FULL_OPACITY_PX_PER_RAD`.
+pub const REGIONAL_LABEL_MIN_PX_PER_RAD: f64 = ROAD_LOCAL_FADE_START_PX_PER_RAD;
 /// Gap between a settlement marker and its label (logical px).
-const POINT_LABEL_GAP_PX: f64 = 2.5;
+const POINT_LABEL_GAP_PX: f64 = 2.6;
 /// Fraction of the label height that dips below (NE/NW) or rises above (SE/SW) the anchor.
-const POINT_LABEL_OVERHANG: f64 = 0.25;
+const POINT_LABEL_OVERHANG: f64 = 0.22;
 /// Line labels may use at most this fraction of the visible line length.
 const LINE_LABEL_MAX_SPAN_FRACTION: f64 = 0.9;
 /// Candidate label centers along a line, as fractions of its visible length.
-const LINE_LABEL_CENTERS: [f64; 3] = [0.5, 0.3, 0.7];
+const LINE_LABEL_CENTERS: [f64; 5] = [0.5, 0.35, 0.65, 0.22, 0.78];
+/// Maximum angle change (radians) between adjacent curved glyphs (Imhof 1975 / Mapbox GL
+/// curved-label bend guard, ~35 deg) so river names avoid sharp hairpin kinks.
+const LINE_LABEL_MAX_TURN_RAD: f64 = 35.0 * std::f64::consts::PI / 180.0;
+/// Maximum absolute glyph rotation (radians) from horizontal so curved labels stay upright.
+const LINE_LABEL_MAX_TILT_RAD: f64 = 75.0 * std::f64::consts::PI / 180.0;
 /// River names sit beside the channel, offset by this many em from the centerline.
-const RIVER_LABEL_OFFSET_EM: f64 = 0.85;
+const RIVER_LABEL_OFFSET_EM: f64 = 0.82;
 /// Anchored spherical Chaikin passes smoothing a river label path (Chaikin 1974).
 const RIVER_LABEL_SMOOTHING_PASSES: usize = 2;
 /// Points sampled along a mountain-range label axis.
@@ -51,7 +73,8 @@ const RANGE_AXIS_SAMPLES: usize = 24;
 /// Uniform collision-grid cell size (logical px).
 const COLLISION_GRID_CELL_PX: f64 = 64.0;
 
-/// Generic term (通名, translated) appended to a published specific name (M5 spec §2.5).
+/// Generic term (通名, translated) attached to a published specific name (M5 spec §2.5): the
+/// Chinese term for inspector rows, the English term for map lettering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenericTerm {
     /// Ethnonym suffix `人`.
@@ -85,9 +108,27 @@ impl GenericTerm {
         }
     }
 
+    const fn en(self) -> Option<&'static str> {
+        match self {
+            Self::Culture => None,
+            Self::River => Some("River"),
+            Self::Range => Some("Mountains"),
+            Self::Sea => Some("Sea"),
+            Self::Ocean => Some("Ocean"),
+        }
+    }
+
     /// Returns the displayed Chinese name, e.g. `瓦嫩人`, `诺苏尼尔河`.
     pub fn apply(self, name: &PlaceName) -> String {
         format!("{}{}", name.zh, self.zh())
+    }
+
+    /// Returns the displayed map name, e.g. `Vanen`, `Nosunil River`.
+    pub fn apply_latin(self, name: &PlaceName) -> String {
+        match self.en() {
+            Some(term) => format!("{} {term}", name.latin),
+            None => name.latin.clone(),
+        }
     }
 }
 
@@ -108,7 +149,44 @@ pub enum MapLabelTarget {
     River(usize),
 }
 
-/// Typographic class of a label (drives font size, tracking, and palette).
+/// Cartographic typeface role of a map label (Imhof 1975; Brewer 2016).
+///
+/// Renderer-neutral discriminator mapped to embedded SIL OFL 1.1 fonts in `app::setup_fonts`
+/// so map lettering has classical serif/italic voice differentiation while UI chrome keeps
+/// its CJK sans-serif.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapLabelFont {
+    /// Engraved Roman uppercase display serif (`Cinzel Regular`): polities, cultures, ranges.
+    DisplaySerif,
+    /// Classical Renaissance italic serif (`EB Garamond Italic`): oceans, seas, rivers.
+    ItalicSerif,
+    /// Editorial optical serif (`Source Serif 4 Medium`): polity capitals.
+    SerifMedium,
+    /// Editorial optical serif (`Source Serif 4 Regular`): metropolises, regional centers, towns.
+    Serif,
+}
+
+impl MapLabelFont {
+    /// Every cartographic font role, in registration order.
+    pub const ALL: [Self; 4] = [
+        Self::DisplaySerif,
+        Self::ItalicSerif,
+        Self::SerifMedium,
+        Self::Serif,
+    ];
+
+    /// Stable named font-family identifier shared by font registration and label painting.
+    pub const fn family_name(self) -> &'static str {
+        match self {
+            Self::DisplaySerif => "carto_display_serif",
+            Self::ItalicSerif => "carto_italic_serif",
+            Self::SerifMedium => "carto_serif_medium",
+            Self::Serif => "carto_serif",
+        }
+    }
+}
+
+/// Typographic class of a label (drives typeface, font size, tracking, and palette).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapLabelStyle {
     /// Polity name across its territory.
@@ -134,6 +212,16 @@ pub enum MapLabelStyle {
 }
 
 impl MapLabelStyle {
+    /// Returns the cartographic typeface role for this feature class.
+    pub const fn font(self) -> MapLabelFont {
+        match self {
+            Self::Polity | Self::Culture | Self::Range => MapLabelFont::DisplaySerif,
+            Self::Ocean | Self::Sea | Self::River => MapLabelFont::ItalicSerif,
+            Self::Capital => MapLabelFont::SerifMedium,
+            Self::Metropolis | Self::RegionalCenter | Self::Town => MapLabelFont::Serif,
+        }
+    }
+
     const fn point_font_px(self) -> f64 {
         match self {
             Self::Capital => CAPITAL_LABEL_FONT_PX,
@@ -147,15 +235,41 @@ impl MapLabelStyle {
         }
     }
 
-    /// Extra space between glyphs in em: territories and water bodies are widely tracked
-    /// (oceans widest), line labels are spaced along their course.
-    const fn tracking_em(self) -> f64 {
+    const fn area_font_bounds(self) -> (f64, f64) {
         match self {
-            Self::Ocean => 0.9,
-            Self::Polity | Self::Culture | Self::Sea => 0.35,
-            Self::Range | Self::River => 0.6,
-            Self::Capital | Self::Metropolis | Self::RegionalCenter | Self::Town => 0.0,
+            Self::Ocean => (OCEAN_LABEL_MIN_FONT_PX, OCEAN_LABEL_MAX_FONT_PX),
+            Self::Sea => (SEA_LABEL_MIN_FONT_PX, SEA_LABEL_MAX_FONT_PX),
+            Self::Polity
+            | Self::Culture
+            | Self::Range
+            | Self::River
+            | Self::Capital
+            | Self::Metropolis
+            | Self::RegionalCenter
+            | Self::Town => (AREA_LABEL_MIN_FONT_PX, AREA_LABEL_MAX_FONT_PX),
         }
+    }
+
+    /// Extra space between glyphs in em: territories and oceans are widely tracked
+    /// (atlas convention), ranges and seas lightly spaced, capitals subtly airy.
+    pub const fn tracking_em(self) -> f64 {
+        match self {
+            Self::Ocean => 0.34,
+            Self::Polity | Self::Culture => 0.24,
+            Self::Range => 0.18,
+            Self::Sea => 0.12,
+            Self::River => 0.06,
+            Self::Capital => 0.03,
+            Self::Metropolis | Self::RegionalCenter | Self::Town => 0.0,
+        }
+    }
+
+    /// Whether the name is set in capitals (territories, oceans, and mountain ranges).
+    const fn is_uppercase(self) -> bool {
+        matches!(
+            self,
+            Self::Polity | Self::Culture | Self::Ocean | Self::Range
+        )
     }
 }
 
@@ -175,10 +289,8 @@ pub struct MapLabelCandidate {
     pub target: MapLabelTarget,
     /// Typographic class.
     pub style: MapLabelStyle,
-    /// Displayed Chinese text (specific name plus generic term where applicable).
+    /// Displayed map text (Latin specific name plus English generic term where applicable).
     pub text: String,
-    /// Number of CJK glyphs in `text`.
-    pub glyphs: usize,
     /// Truth-layer cell selected when the label is clicked (settlement labels select the
     /// settlement instead).
     pub anchor_cell: CellId,
@@ -270,7 +382,7 @@ impl PreparedMapLabels {
             polities.push(area_candidate(
                 MapLabelTarget::Polity(polity.id),
                 MapLabelStyle::Polity,
-                name.zh.clone(),
+                name.latin.clone(),
                 (cell, direction),
                 extent_rad(polity.area_km2),
             ));
@@ -287,7 +399,7 @@ impl PreparedMapLabels {
             cultures.push(area_candidate(
                 MapLabelTarget::Culture(culture.id),
                 MapLabelStyle::Culture,
-                GenericTerm::Culture.apply(name),
+                GenericTerm::Culture.apply_latin(name),
                 (cell, direction),
                 extent_rad(culture.area_km2),
             ));
@@ -308,7 +420,7 @@ impl PreparedMapLabels {
                 area_candidate(
                     MapLabelTarget::WaterBody(i),
                     style,
-                    GenericTerm::water_body(body.kind).apply(&body.name),
+                    GenericTerm::water_body(body.kind).apply_latin(&body.name),
                     (body.pole_cell, site(body.pole_cell)),
                     extent_rad(body.area_km2),
                 )
@@ -325,7 +437,7 @@ impl PreparedMapLabels {
                 Some(line_candidate(
                     MapLabelTarget::Range(i),
                     MapLabelStyle::Range,
-                    GenericTerm::Range.apply(&range.name),
+                    GenericTerm::Range.apply_latin(&range.name),
                     anchor_cell,
                     path,
                 ))
@@ -346,7 +458,7 @@ impl PreparedMapLabels {
                 Some(line_candidate(
                     MapLabelTarget::River(i),
                     MapLabelStyle::River,
-                    GenericTerm::River.apply(&river.name),
+                    GenericTerm::River.apply_latin(&river.name),
                     *river.cells.get(river.cells.len() / 2)?,
                     path,
                 ))
@@ -370,7 +482,7 @@ impl PreparedMapLabels {
                 let mut candidate = area_candidate(
                     MapLabelTarget::Settlement(anchor.id),
                     style,
-                    name.zh.clone(),
+                    name.latin.clone(),
                     (anchor.cell, anchor.direction),
                     0.0,
                 );
@@ -421,6 +533,26 @@ impl PreparedMapLabels {
         }
     }
 
+    /// Returns whether `cell` belongs to a different territory of the same kind as the one
+    /// a territory label names (a name must never intrude into a neighbor).
+    fn area_conflicts(&self, target: MapLabelTarget, cell: CellId) -> bool {
+        let other = |table: &[Option<u32>], id: u32| {
+            table
+                .get(cell.raw() as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|owner| owner != id)
+        };
+        match target {
+            MapLabelTarget::Polity(id) => other(&self.cell_polity, id.raw()),
+            MapLabelTarget::Culture(id) => other(&self.cell_culture, id.raw()),
+            MapLabelTarget::WaterBody(_)
+            | MapLabelTarget::Settlement(_)
+            | MapLabelTarget::Range(_)
+            | MapLabelTarget::River(_) => false,
+        }
+    }
+
     /// Concatenates groups in the order polities, cultures, water bodies, ranges,
     /// settlements, rivers.
     fn from_groups(groups: [Vec<MapLabelCandidate>; 6]) -> Self {
@@ -450,6 +582,12 @@ impl PreparedMapLabels {
     pub fn candidate(&self, index: usize) -> Option<&MapLabelCandidate> {
         self.candidates.get(index)
     }
+
+    fn settlement_candidate(&self, id: SettlementId) -> Option<usize> {
+        self.settlements
+            .clone()
+            .find(|&i| self.candidates[i].target == MapLabelTarget::Settlement(id))
+    }
 }
 
 fn area_candidate(
@@ -462,8 +600,11 @@ fn area_candidate(
     MapLabelCandidate {
         target,
         style,
-        glyphs: text.chars().count(),
-        text,
+        text: if style.is_uppercase() {
+            text.to_uppercase()
+        } else {
+            text
+        },
         anchor_cell,
         direction,
         extent_rad,
@@ -601,15 +742,62 @@ pub struct LabelPlacementRequest {
     pub pixels_per_point: f64,
     /// Territory names to show.
     pub area_layer: AreaLabelLayer,
-    /// Whether settlement names are shown.
+    /// Whether settlement names are shown at all (settlement layer visible).
     pub settlements: bool,
+    /// Whether regional-center names are shown (zoom at or above
+    /// [`REGIONAL_LABEL_MIN_PX_PER_RAD`]).
+    pub regional_centers: bool,
     /// Whether town names are shown (towns at full marker opacity).
     pub towns: bool,
     /// Whether river names are shown (river layer visible).
     pub rivers: bool,
 }
 
-/// One placed label; its glyph centers live in [`PlacedMapLabels::glyph_centers`].
+/// One placed glyph in canvas-local logical px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedGlyph {
+    /// Glyph box center.
+    pub center: [f64; 2],
+    /// Clockwise rotation in radians (screen y grows downward); zero for horizontal text.
+    pub angle: f64,
+    /// Horizontal advance of the unrotated glyph.
+    pub advance: f64,
+}
+
+impl PlacedGlyph {
+    /// Tight axis-aligned bounds of the rotated glyph box, used for canvas clipping and picking.
+    fn bounds(&self, font_px: f64) -> [f64; 4] {
+        let height = font_px * LABEL_LINE_HEIGHT_EM;
+        let (sin, cos) = self.angle.sin_cos();
+        let half_w = 0.5 * (cos.abs() * self.advance + sin.abs() * height);
+        let half_h = 0.5 * (sin.abs() * self.advance + cos.abs() * height);
+        let [x, y] = self.center;
+        [x - half_w, y - half_h, x + half_w, y + half_h]
+    }
+
+    /// Collision bounds inflated by [`COLLISION_PADDING_PX`] for editorial breathing room.
+    fn collision_bounds(&self, font_px: f64) -> [f64; 4] {
+        let [x0, y0, x1, y1] = self.bounds(font_px);
+        [
+            x0 - COLLISION_PADDING_PX,
+            y0 - COLLISION_PADDING_PX,
+            x1 + COLLISION_PADDING_PX,
+            y1 + COLLISION_PADDING_PX,
+        ]
+    }
+}
+
+/// One horizontal line of a placed label, painted as a single kerned text run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedTextLine {
+    /// Byte slice inside [`MapLabelCandidate::text`].
+    pub text_range: Range<usize>,
+    /// Visual center of the line in canvas-local logical px.
+    pub center: [f64; 2],
+}
+
+/// One placed label; its glyphs live in [`PlacedMapLabels::glyphs`] and any horizontal
+/// whole-line runs live in [`PlacedMapLabels::lines`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedMapLabel {
     /// Index of the placed candidate in its [`PreparedMapLabels`].
@@ -622,8 +810,11 @@ pub struct PlacedMapLabel {
     pub style: MapLabelStyle,
     /// Font size (logical px).
     pub font_px: f64,
-    /// Range of this label's glyphs in [`PlacedMapLabels::glyph_centers`].
+    /// Range of this label's glyphs in [`PlacedMapLabels::glyphs`].
     pub glyphs: Range<usize>,
+    /// Range of this label's horizontal text lines in [`PlacedMapLabels::lines`].
+    /// Empty for curved line labels (rivers and mountain ranges), which paint glyph by glyph.
+    pub lines: Range<usize>,
 }
 
 /// Labels placed in one frame, in canvas-local logical px.
@@ -631,34 +822,46 @@ pub struct PlacedMapLabel {
 pub struct PlacedMapLabels {
     /// Placed labels in placement order.
     pub labels: Vec<PlacedMapLabel>,
-    /// Glyph centers of every placed label (upright glyphs, one per CJK character).
-    pub glyph_centers: Vec<[f64; 2]>,
+    /// Glyphs of every placed label.
+    pub glyphs: Vec<PlacedGlyph>,
+    /// Horizontal text lines of area and point labels (painted with native kerning).
+    pub lines: Vec<PlacedTextLine>,
 }
 
 impl PlacedMapLabels {
     /// Returns the label whose glyph box contains `point` (canvas-local logical px).
     pub fn hit(&self, point: [f64; 2]) -> Option<&PlacedMapLabel> {
         self.labels.iter().find(|label| {
-            let (hw, hh) = glyph_half_extent(label.font_px);
-            self.glyph_centers[label.glyphs.clone()]
-                .iter()
-                .any(|c| (point[0] - c[0]).abs() <= hw && (point[1] - c[1]).abs() <= hh)
+            self.glyphs[label.glyphs.clone()].iter().any(|glyph| {
+                let b = glyph.bounds(label.font_px);
+                point[0] >= b[0] && point[0] <= b[2] && point[1] >= b[1] && point[1] <= b[3]
+            })
         })
     }
-}
 
-const fn glyph_half_extent(font_px: f64) -> (f64, f64) {
-    (0.5 * font_px, 0.5 * font_px * LABEL_LINE_HEIGHT_EM)
-}
-
-fn glyph_box(center: [f64; 2], font_px: f64) -> [f64; 4] {
-    let (hw, hh) = glyph_half_extent(font_px);
-    [
-        center[0] - hw,
-        center[1] - hh,
-        center[0] + hw,
-        center[1] + hh,
-    ]
+    fn push(
+        &mut self,
+        candidate: usize,
+        labels: &PreparedMapLabels,
+        font_px: f64,
+        glyphs: Vec<PlacedGlyph>,
+        lines: Vec<PlacedTextLine>,
+    ) {
+        let c = &labels.candidates[candidate];
+        let glyph_start = self.glyphs.len();
+        self.glyphs.extend(glyphs);
+        let line_start = self.lines.len();
+        self.lines.extend(lines);
+        self.labels.push(PlacedMapLabel {
+            candidate,
+            target: c.target,
+            anchor_cell: c.anchor_cell,
+            style: c.style,
+            font_px,
+            glyphs: glyph_start..self.glyphs.len(),
+            lines: line_start..self.lines.len(),
+        });
+    }
 }
 
 /// Uniform-grid collision index over axis-aligned boxes (Mapbox GL `GridIndex` method).
@@ -716,75 +919,255 @@ impl CollisionGrid {
     }
 }
 
+/// How strictly an area label must sit inside its area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AreaFit {
+    /// Every glyph over the named area (Imhof 1975).
+    Inside,
+    /// Fallback for territories too small for their name at map scale: the middle glyph and
+    /// at least half of the glyphs over the territory, the rest over sea, wilderness, or
+    /// stateless land, never over a neighboring territory.
+    Overflow,
+}
+
+/// Measures the horizontal advance (logical px) of a character in a cartographic font role
+/// at a given font size.
+type GlyphAdvance<'a> = &'a dyn Fn(MapLabelFont, char, f64) -> f64;
+
+/// Candidate placement of one label: collision/picking glyphs plus optional horizontal lines.
+type LayoutAttempt = (Vec<PlacedGlyph>, Vec<PlacedTextLine>);
+
 /// Per-frame placement state shared by the label kinds.
-struct Placer<'a, C> {
+struct Placer<'a> {
     labels: &'a PreparedMapLabels,
     canvas_size: [f64; 2],
-    cell_at: C,
+    cell_at: &'a dyn Fn([f64; 2]) -> Option<CellId>,
+    advance: GlyphAdvance<'a>,
     grid: CollisionGrid,
     out: PlacedMapLabels,
 }
 
-impl<C: Fn([f64; 2]) -> Option<CellId>> Placer<'_, C> {
+impl Placer<'_> {
     fn inside(&self, r: [f64; 4]) -> bool {
         r[0] >= 0.0 && r[1] >= 0.0 && r[2] <= self.canvas_size[0] && r[3] <= self.canvas_size[1]
     }
 
-    /// Accepts the first glyph layout whose boxes are all on canvas and collision-free, and
-    /// whose glyph centers all lie on the visible surface (and, for area names, inside the
-    /// named area: Imhof 1975).
+    /// Character advances of a string slice in `font` at `font_px`.
+    fn slice_advances(&self, font: MapLabelFont, text: &str, font_px: f64) -> Vec<f64> {
+        text.chars()
+            .map(|c| (self.advance)(font, c, font_px))
+            .collect()
+    }
+
+    /// Character advances of a candidate's text at `font_px`.
+    fn advances(&self, index: usize, font_px: f64) -> Vec<f64> {
+        let candidate = &self.labels.candidates[index];
+        self.slice_advances(candidate.style.font(), &candidate.text, font_px)
+    }
+
+    /// Accepts the first glyph layout whose boxes are all on canvas and collision-free, whose
+    /// glyph centers all lie on the visible surface, and which satisfies `fit` for area names.
     fn try_layouts(
         &mut self,
         index: usize,
         font_px: f64,
-        layouts: impl IntoIterator<Item = Vec<[f64; 2]>>,
+        fit: AreaFit,
+        layouts: impl IntoIterator<Item = LayoutAttempt>,
     ) -> bool {
         let target = self.labels.candidates[index].target;
-        let Some(centers) = layouts.into_iter().find(|centers| {
-            centers.iter().all(|&c| {
-                let b = glyph_box(c, font_px);
-                self.inside(b)
-                    && !self.grid.collides(b)
-                    && (self.cell_at)(c).is_some_and(|cell| self.labels.area_owns(target, cell))
-            })
-        }) else {
+        let accepts = |(glyphs, _): &LayoutAttempt| {
+            let mut owned = 0;
+            for g in glyphs {
+                let tight = g.bounds(font_px);
+                if !self.inside(tight) || self.grid.collides(g.collision_bounds(font_px)) {
+                    return false;
+                }
+                let Some(cell) = (self.cell_at)(g.center) else {
+                    return false;
+                };
+                if self.labels.area_owns(target, cell) {
+                    if fit == AreaFit::Inside
+                        && matches!(
+                            target,
+                            MapLabelTarget::Polity(_)
+                                | MapLabelTarget::Culture(_)
+                                | MapLabelTarget::WaterBody(_)
+                        )
+                    {
+                        let edge_ok = |x: f64| {
+                            (self.cell_at)([x, g.center[1]])
+                                .is_some_and(|edge_cell| self.labels.area_owns(target, edge_cell))
+                        };
+                        if !edge_ok(tight[0]) || !edge_ok(tight[2]) {
+                            return false;
+                        }
+                    }
+                    owned += 1;
+                } else if fit == AreaFit::Inside || self.labels.area_conflicts(target, cell) {
+                    return false;
+                }
+            }
+            let middle_owned = || {
+                glyphs.get(glyphs.len() / 2).is_some_and(|g| {
+                    (self.cell_at)(g.center).is_some_and(|cell| self.labels.area_owns(target, cell))
+                })
+            };
+            2 * owned >= glyphs.len() && middle_owned()
+        };
+        let Some((glyphs, lines)) = layouts.into_iter().find(accepts) else {
             return false;
         };
-        for &c in &centers {
-            self.grid.insert(glyph_box(c, font_px));
+        for g in &glyphs {
+            self.grid.insert(g.collision_bounds(font_px));
         }
-        let candidate = &self.labels.candidates[index];
-        let start = self.out.glyph_centers.len();
-        self.out.glyph_centers.extend(centers);
-        self.out.labels.push(PlacedMapLabel {
-            candidate: index,
-            target: candidate.target,
-            anchor_cell: candidate.anchor_cell,
-            style: candidate.style,
-            font_px,
-            glyphs: start..self.out.glyph_centers.len(),
-        });
+        self.out.push(index, self.labels, font_px, glyphs, lines);
         true
     }
 }
 
-/// Glyph centers of a horizontal run of `glyphs` starting at `left`, vertically centered.
-fn horizontal_run(
-    left: f64,
-    center_y: f64,
-    glyphs: usize,
-    font_px: f64,
-    pitch: f64,
-) -> Vec<[f64; 2]> {
-    (0..glyphs)
-        .map(|i| [left + 0.5 * font_px + i as f64 * pitch, center_y])
+/// Width of a horizontal run of `advances` separated by `tracking` px.
+fn run_width(advances: &[f64], tracking: f64) -> f64 {
+    advances.iter().sum::<f64>() + tracking * advances.len().saturating_sub(1) as f64
+}
+
+/// Horizontal glyph run starting at `left`, vertically centered on `center_y`.
+fn horizontal_run(left: f64, center_y: f64, advances: &[f64], tracking: f64) -> Vec<PlacedGlyph> {
+    let mut x = left;
+    advances
+        .iter()
+        .map(|&advance| {
+            let glyph = PlacedGlyph {
+                center: [x + 0.5 * advance, center_y],
+                angle: 0.0,
+                advance,
+            };
+            x += advance + tracking;
+            glyph
+        })
         .collect()
+}
+
+/// Four-position corner layouts of a point label beside a marker of radius `r` at `p`, in
+/// Imhof order NE, SE, NW, SW (Christensen, Marks & Shieber 1995).
+fn point_layouts(
+    p: [f64; 2],
+    r: f64,
+    text_len: usize,
+    advances: &[f64],
+    font_px: f64,
+    tracking: f64,
+) -> [LayoutAttempt; 4] {
+    let w = run_width(advances, tracking);
+    let h = font_px * LABEL_LINE_HEIGHT_EM;
+    let d = r + POINT_LABEL_GAP_PX;
+    let lift = 0.5 * h - POINT_LABEL_OVERHANG * h;
+    [
+        (p[0] + d, p[1] - lift),
+        (p[0] + d, p[1] + lift),
+        (p[0] - d - w, p[1] - lift),
+        (p[0] - d - w, p[1] + lift),
+    ]
+    .map(|(left, cy)| {
+        let glyphs = horizontal_run(left, cy, advances, tracking);
+        let lines = vec![PlacedTextLine {
+            text_range: 0..text_len,
+            center: [left + 0.5 * w, cy],
+        }];
+        (glyphs, lines)
+    })
+}
+
+/// Builds candidate single-line (and for multi-word water bodies, two-line stacked) horizontal
+/// layouts around `center` at `font_px` (Imhof 1975; Mapbox `text-variable-anchor`).
+fn area_layouts(
+    placer: &Placer<'_>,
+    index: usize,
+    center: [f64; 2],
+    font_px: f64,
+    extent_px: f64,
+    allow_overflow_extent: bool,
+) -> Vec<LayoutAttempt> {
+    let candidate = &placer.labels.candidates[index];
+    let tracking = font_px * candidate.style.tracking_em();
+    let line_step = font_px * LABEL_LINE_HEIGHT_EM;
+    let anchors = [
+        (0.0, 0.0),
+        (0.0, -line_step),
+        (0.0, line_step),
+        (-0.25, 0.0),
+        (0.25, 0.0),
+    ];
+    let mut attempts = Vec::with_capacity(10);
+
+    let full_adv = placer.advances(index, font_px);
+    let full_w = run_width(&full_adv, tracking);
+    if allow_overflow_extent || full_w <= extent_px {
+        for (fx, dy) in anchors {
+            let cx = center[0] + fx * full_w;
+            let cy = center[1] + dy;
+            attempts.push((
+                horizontal_run(cx - 0.5 * full_w, cy, &full_adv, tracking),
+                vec![PlacedTextLine {
+                    text_range: 0..candidate.text.len(),
+                    center: [cx, cy],
+                }],
+            ));
+        }
+    }
+
+    // Multi-word water bodies ("Tuha Ocean", "Pilil Sea") fall back to two centered lines when
+    // one line is wider than the basin (standard atlas convention).
+    if matches!(candidate.style, MapLabelStyle::Ocean | MapLabelStyle::Sea) {
+        if let Some(split) = candidate.text.find(' ') {
+            let r1 = 0..split;
+            let r2 = (split + 1)..candidate.text.len();
+            if !r1.is_empty() && !r2.is_empty() {
+                let font = candidate.style.font();
+                let adv1 = placer.slice_advances(font, &candidate.text[r1.clone()], font_px);
+                let adv2 = placer.slice_advances(font, &candidate.text[r2.clone()], font_px);
+                let w1 = run_width(&adv1, tracking);
+                let w2 = run_width(&adv2, tracking);
+                let max_w = w1.max(w2);
+                if allow_overflow_extent || max_w <= extent_px {
+                    let half_step = 0.5 * font_px * STACKED_LINE_STEP_EM;
+                    for (fx, dy) in anchors {
+                        let cx = center[0] + fx * max_w;
+                        let cy = center[1] + dy;
+                        let mut glyphs =
+                            horizontal_run(cx - 0.5 * w1, cy - half_step, &adv1, tracking);
+                        glyphs.extend(horizontal_run(
+                            cx - 0.5 * w2,
+                            cy + half_step,
+                            &adv2,
+                            tracking,
+                        ));
+                        attempts.push((
+                            glyphs,
+                            vec![
+                                PlacedTextLine {
+                                    text_range: r1.clone(),
+                                    center: [cx, cy - half_step],
+                                },
+                                PlacedTextLine {
+                                    text_range: r2.clone(),
+                                    center: [cx, cy + half_step],
+                                },
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    attempts
 }
 
 /// Places labels greedily in priority order without overlap (M5 spec §4.2, §7).
 ///
 /// Order: capital/metropolis markers (obstacles) → territory names → seas and oceans →
-/// ranges → remaining markers (obstacles) → settlement names → river names.
+/// ranges → remaining markers (obstacles) → settlement names → river names. Settlement names
+/// are tiered by zoom: capitals and metropolises always, regional centers and towns only when
+/// `request` enables them.
 ///
 /// # Arguments
 ///
@@ -792,15 +1175,17 @@ fn horizontal_run(
 /// * `request` - Canvas size, scale, and visible label layers
 /// * `project` - Maps a direction to canvas-local logical px, `None` when not visible
 /// * `cell_at` - Truth-layer cell under a canvas-local point, `None` off the visible surface
+/// * `advance` - Horizontal advance (logical px) of a character in a cartographic font role
 ///
 /// # Returns
 ///
-/// Placed labels with their glyph centers.
+/// Placed labels with their glyphs and horizontal text lines.
 pub fn place_map_labels(
     labels: &PreparedMapLabels,
     request: &LabelPlacementRequest,
     project: impl Fn(UnitVector3) -> Option<[f64; 2]>,
     cell_at: impl Fn([f64; 2]) -> Option<CellId>,
+    advance: impl Fn(MapLabelFont, char, f64) -> f64,
 ) -> PlacedMapLabels {
     let [width, height] = request.canvas_size;
     if !(width > 0.0 && height > 0.0 && request.logical_px_per_rad > 0.0) {
@@ -809,14 +1194,16 @@ pub fn place_map_labels(
     let mut placer = Placer {
         labels,
         canvas_size: request.canvas_size,
-        cell_at,
+        cell_at: &cell_at,
+        advance: &advance,
         grid: CollisionGrid::new(request.canvas_size),
         out: PlacedMapLabels::default(),
     };
 
-    // Visible settlement symbols are obstacles. Area and line names may overprint minor dots
-    // but not capital or metropolis emblems; settlement and river names avoid every marker.
-    let visible: Vec<(usize, [f64; 2], f64)> = if request.settlements {
+    // Visible settlement symbols are obstacles (towns only once fully opaque). Area and line
+    // names may overprint minor dots but not capital or metropolis emblems; settlement and
+    // river names avoid every marker.
+    let markers: Vec<(usize, [f64; 2], f64)> = if request.settlements {
         labels
             .settlements
             .clone()
@@ -841,7 +1228,7 @@ pub fn place_map_labels(
         )
     };
     let marker_box = |p: [f64; 2], r: f64| [p[0] - r, p[1] - r, p[0] + r, p[1] + r];
-    for &(i, p, r) in &visible {
+    for &(i, p, r) in &markers {
         if is_major(i) {
             placer.grid.insert(marker_box(p, r));
         }
@@ -851,47 +1238,32 @@ pub fn place_map_labels(
         AreaLabelLayer::Polities => labels.polities.clone(),
         AreaLabelLayer::Cultures => labels.cultures.clone(),
     };
-    for index in territories.chain(labels.water_bodies.clone()) {
+    let territories: Vec<usize> = territories.collect();
+    for index in territories
+        .iter()
+        .copied()
+        .chain(labels.water_bodies.clone())
+    {
         let candidate = &labels.candidates[index];
         let Some(center) = project(candidate.direction) else {
             continue;
         };
         let extent_px = candidate.extent_rad * request.logical_px_per_rad;
-        // Largest size first; irregular areas fall back to smaller type.
-        let mut font_px = (extent_px * AREA_LABEL_FONT_FRACTION)
-            .clamp(AREA_LABEL_MIN_FONT_PX, AREA_LABEL_MAX_FONT_PX);
-        loop {
-            let pitch = font_px * (1.0 + candidate.style.tracking_em());
-            let text_w = pitch * candidate.glyphs as f64 - (pitch - font_px);
-            let line = font_px * LABEL_LINE_HEIGHT_EM;
-            // Imhof (1975): an area name must fit inside its area; every glyph is also checked
-            // against the area's own cells. Anchors: center, top, bottom, left, right (Mapbox
-            // `text-variable-anchor`).
-            let placed = text_w <= extent_px
-                && placer.try_layouts(
-                    index,
-                    font_px,
-                    [
-                        (0.0, 0.0),
-                        (0.0, -line),
-                        (0.0, line),
-                        (-0.25, 0.0),
-                        (0.25, 0.0),
-                    ]
-                    .map(|(fx, dy)| {
-                        horizontal_run(
-                            center[0] + (fx - 0.5) * text_w,
-                            center[1] + dy,
-                            candidate.glyphs,
-                            font_px,
-                            pitch,
-                        )
-                    }),
-                );
-            if placed || font_px <= AREA_LABEL_MIN_FONT_PX {
-                break;
+        let (min_font_px, max_font_px) = candidate.style.area_font_bounds();
+        // Largest size first; irregular areas fall back to smaller type (and two-line stacking
+        // for water bodies). Imhof (1975): an area name must fit inside its area.
+        let mut font_px = (extent_px * AREA_LABEL_FONT_FRACTION).clamp(min_font_px, max_font_px);
+        let placed = loop {
+            let runs = area_layouts(&placer, index, center, font_px, extent_px, false);
+            let placed = placer.try_layouts(index, font_px, AreaFit::Inside, runs);
+            if placed || font_px <= min_font_px {
+                break placed;
             }
-            font_px = (font_px * AREA_LABEL_FONT_STEP).max(AREA_LABEL_MIN_FONT_PX);
+            font_px = (font_px * AREA_LABEL_FONT_STEP).max(min_font_px);
+        };
+        if !placed && territories.contains(&index) {
+            let runs = area_layouts(&placer, index, center, min_font_px, extent_px, true);
+            placer.try_layouts(index, min_font_px, AreaFit::Overflow, runs);
         }
     }
 
@@ -899,27 +1271,26 @@ pub fn place_map_labels(
         place_line_label(&mut placer, index, 0.0, &project);
     }
 
-    for &(i, p, r) in &visible {
+    for &(i, p, r) in &markers {
         if !is_major(i) {
             placer.grid.insert(marker_box(p, r));
         }
     }
-    for &(index, p, r) in &visible {
+    for &(index, p, r) in &markers {
         let candidate = &labels.candidates[index];
-        let font_px = candidate.style.point_font_px();
-        let w = font_px * candidate.glyphs as f64;
-        let h = font_px * LABEL_LINE_HEIGHT_EM;
-        let d = r + POINT_LABEL_GAP_PX;
-        let lift = 0.5 * h - POINT_LABEL_OVERHANG * h;
-        // Four-position corner model (Christensen et al. 1995), Imhof order NE, SE, NW, SW.
-        let layouts = [
-            (p[0] + d, p[1] - lift),
-            (p[0] + d, p[1] + lift),
-            (p[0] - d - w, p[1] - lift),
-            (p[0] - d - w, p[1] + lift),
-        ]
-        .map(|(left, cy)| horizontal_run(left, cy, candidate.glyphs, font_px, font_px));
-        placer.try_layouts(index, font_px, layouts);
+        let style = candidate.style;
+        if style == MapLabelStyle::RegionalCenter && !request.regional_centers {
+            continue;
+        }
+        let font_px = style.point_font_px();
+        let tracking = font_px * style.tracking_em();
+        let advances = placer.advances(index, font_px);
+        placer.try_layouts(
+            index,
+            font_px,
+            AreaFit::Inside,
+            point_layouts(p, r, candidate.text.len(), &advances, font_px, tracking),
+        );
     }
 
     if request.rivers {
@@ -931,25 +1302,88 @@ pub fn place_map_labels(
     placer.out
 }
 
-/// Places upright glyphs along a projected path (屈曲字列, GB/T 20257 linear-feature
-/// lettering), reading left to right (top to bottom when steep), offset `offset_px` to the
-/// upper side of the line, at the first free candidate center.
-fn place_line_label<C: Fn([f64; 2]) -> Option<CellId>>(
-    placer: &mut Placer<'_, C>,
+/// Lays out the name of one hovered settlement beside its marker, ignoring collisions (a
+/// transient on-demand label drawn above the placed ones). Returns nothing when the marker
+/// is off screen or the settlement has no label candidate.
+///
+/// # Arguments
+///
+/// * `labels` - Candidates of the published world
+/// * `settlement` - Hovered settlement
+/// * `request` - Canvas size and pixel density of the frame
+/// * `project` - Maps a direction to canvas-local logical px
+/// * `advance` - Horizontal advance (logical px) of a character in a cartographic font role
+pub fn place_hover_label(
+    labels: &PreparedMapLabels,
+    settlement: SettlementId,
+    request: &LabelPlacementRequest,
+    project: impl Fn(UnitVector3) -> Option<[f64; 2]>,
+    advance: impl Fn(MapLabelFont, char, f64) -> f64,
+) -> PlacedMapLabels {
+    let mut out = PlacedMapLabels::default();
+    let Some(index) = labels.settlement_candidate(settlement) else {
+        return out;
+    };
+    let candidate = &labels.candidates[index];
+    let Some(p) = project(candidate.direction) else {
+        return out;
+    };
+    let font = candidate.style.font();
+    let font_px = candidate.style.point_font_px();
+    let tracking = font_px * candidate.style.tracking_em();
+    let advances: Vec<f64> = candidate
+        .text
+        .chars()
+        .map(|c| advance(font, c, font_px))
+        .collect();
+    let r = f64::from(candidate.marker_radius_px) / request.pixels_per_point;
+    let [width, height] = request.canvas_size;
+    let fits = |(glyphs, _): &LayoutAttempt| {
+        glyphs.iter().all(|g| {
+            let b = g.bounds(font_px);
+            b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= width && b[3] <= height
+        })
+    };
+    let layouts = point_layouts(p, r, candidate.text.len(), &advances, font_px, tracking);
+    let Some((glyphs, lines)) = layouts.iter().find(|l| fits(l)).or(layouts.first()) else {
+        return out;
+    };
+    out.push(index, labels, font_px, glyphs.clone(), lines.clone());
+    out
+}
+
+/// Shortest signed angular difference wrapped to `[-pi, pi]`.
+fn wrap_angle_delta(a: f64, b: f64) -> f64 {
+    let mut d = b - a;
+    while d > std::f64::consts::PI {
+        d -= std::f64::consts::TAU;
+    }
+    while d < -std::f64::consts::PI {
+        d += std::f64::consts::TAU;
+    }
+    d
+}
+
+/// Places glyphs along a projected path, each rotated to a chord-smoothed local tangent
+/// (curved lettering of linear features, Imhof 1975 / GB/T 20257), reading left to right,
+/// offset `offset_px` to the upper side of the line, at the first smooth, collision-free reach.
+fn place_line_label(
+    placer: &mut Placer<'_>,
     index: usize,
     offset_px: f64,
     project: &impl Fn(UnitVector3) -> Option<[f64; 2]>,
 ) {
     let candidate = &placer.labels.candidates[index];
     let font_px = candidate.style.point_font_px();
-    let pitch = font_px * (1.0 + candidate.style.tracking_em());
-    let span = pitch * candidate.glyphs as f64 - (pitch - font_px);
+    let tracking = font_px * candidate.style.tracking_em();
+    let advances = placer.advances(index, font_px);
+    let span = run_width(&advances, tracking);
     let mut run = longest_visible_run(&candidate.path, project, placer.canvas_size[0]);
     let Some((&first, &last)) = run.first().zip(run.last()) else {
         return;
     };
-    let (dx, dy) = (last[0] - first[0], last[1] - first[1]);
-    if (dx.abs() >= dy.abs() && dx < 0.0) || (dx.abs() < dy.abs() && dy < 0.0) {
+    // Keep the text upright: the path runs left to right.
+    if last[0] < first[0] {
         run.reverse();
     }
     let cumulative: Vec<f64> = std::iter::once(0.0)
@@ -962,42 +1396,60 @@ fn place_line_label<C: Fn([f64; 2]) -> Option<CellId>>(
     if span > LINE_LABEL_MAX_SPAN_FRACTION * total {
         return;
     }
-    let point_at = |s: f64| -> ([f64; 2], [f64; 2]) {
+    let pos_at = |s: f64| -> [f64; 2] {
+        let s = s.clamp(0.0, total);
         let k = cumulative
             .partition_point(|&c| c < s)
             .clamp(1, run.len() - 1);
         let (a, b) = (run[k - 1], run[k]);
         let seg = (cumulative[k] - cumulative[k - 1]).max(f64::EPSILON);
         let t = ((s - cumulative[k - 1]) / seg).clamp(0.0, 1.0);
-        let tangent = [(b[0] - a[0]) / seg, (b[1] - a[1]) / seg];
-        (
-            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
-            tangent,
-        )
+        [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
     };
-    let layouts = LINE_LABEL_CENTERS.map(|fraction| {
+    let layouts = LINE_LABEL_CENTERS.into_iter().filter_map(|fraction| {
         let start = fraction * total - 0.5 * span;
         if start < 0.0 || start + span > total {
-            return Vec::new();
+            return None;
         }
-        (0..candidate.glyphs)
-            .map(|i| {
-                let (p, t) = point_at(start + 0.5 * font_px + i as f64 * pitch);
-                // Screen y grows downward: pick the normal pointing up.
-                let n = if t[0] >= 0.0 {
-                    [t[1], -t[0]]
-                } else {
-                    [-t[1], t[0]]
-                };
-                [p[0] + offset_px * n[0], p[1] + offset_px * n[1]]
-            })
-            .collect()
+        let mut s = start;
+        let mut prev_angle: Option<f64> = None;
+        let mut glyphs = Vec::with_capacity(advances.len());
+        for &advance in &advances {
+            let mid = s + 0.5 * advance;
+            let p = pos_at(mid);
+            // Chord tangent across the glyph footprint avoids abrupt angle snaps at vertices.
+            let half_chord = (0.65 * advance).max(0.35 * font_px);
+            let p_lo = pos_at(mid - half_chord);
+            let p_hi = pos_at(mid + half_chord);
+            let dx = p_hi[0] - p_lo[0];
+            let dy = p_hi[1] - p_lo[1];
+            let len = dx.hypot(dy);
+            if len <= f64::EPSILON {
+                return None;
+            }
+            let t = [dx / len, dy / len];
+            let angle = t[1].atan2(t[0]);
+            if angle.abs() > LINE_LABEL_MAX_TILT_RAD {
+                return None;
+            }
+            if let Some(prev) = prev_angle {
+                if wrap_angle_delta(prev, angle).abs() > LINE_LABEL_MAX_TURN_RAD {
+                    return None;
+                }
+            }
+            prev_angle = Some(angle);
+            s += advance + tracking;
+            // Screen y grows downward: the left normal of a rightward tangent points up.
+            let n = [t[1], -t[0]];
+            glyphs.push(PlacedGlyph {
+                center: [p[0] + offset_px * n[0], p[1] + offset_px * n[1]],
+                angle,
+                advance,
+            });
+        }
+        Some((glyphs, Vec::new()))
     });
-    placer.try_layouts(
-        index,
-        font_px,
-        layouts.into_iter().filter(|l| !l.is_empty()),
-    );
+    placer.try_layouts(index, font_px, AreaFit::Inside, layouts);
 }
 
 /// Projects a path and returns its longest run of consecutive visible points, breaking where
@@ -1057,7 +1509,7 @@ mod tests {
         let mut c = area_candidate(
             MapLabelTarget::Settlement(SettlementId::new(id)),
             style,
-            "卡尔图罗".to_owned(),
+            "Kalturo".to_owned(),
             (CellId::from_raw(id), d),
             0.0,
         );
@@ -1087,6 +1539,11 @@ mod tests {
         Some(CellId::from_raw(0))
     }
 
+    /// Proportional test font: every character advances 0.6 em.
+    fn advance(_: MapLabelFont, _: char, font_px: f64) -> f64 {
+        0.6 * font_px
+    }
+
     fn request() -> LabelPlacementRequest {
         LabelPlacementRequest {
             canvas_size: [800.0, 600.0],
@@ -1094,19 +1551,22 @@ mod tests {
             pixels_per_point: 1.0,
             area_layer: AreaLabelLayer::Polities,
             settlements: true,
+            regional_centers: true,
             towns: false,
             rivers: true,
         }
     }
 
-    fn boxes(placed: &PlacedMapLabels) -> Vec<[f64; 4]> {
+    /// Glyph boxes tagged with their label index (glyphs of one label may touch).
+    fn boxes(placed: &PlacedMapLabels) -> Vec<(usize, [f64; 4])> {
         placed
             .labels
             .iter()
-            .flat_map(|l| {
-                placed.glyph_centers[l.glyphs.clone()]
+            .enumerate()
+            .flat_map(|(k, l)| {
+                placed.glyphs[l.glyphs.clone()]
                     .iter()
-                    .map(move |&c| glyph_box(c, l.font_px))
+                    .map(move |g| (k, g.bounds(l.font_px)))
             })
             .collect()
     }
@@ -1132,6 +1592,7 @@ mod tests {
             &request(),
             project,
             cell_at,
+            advance,
         );
         assert_eq!(
             placed.labels.first().map(|p| p.target),
@@ -1142,32 +1603,58 @@ mod tests {
             "cluster must force drops"
         );
         let glyphs = boxes(&placed);
-        for (i, a) in glyphs.iter().enumerate() {
-            for b in &glyphs[i + 1..] {
-                assert!(!overlaps(*a, *b));
+        for (i, &(ka, a)) in glyphs.iter().enumerate() {
+            for &(kb, b) in &glyphs[i + 1..] {
+                assert!(ka == kb || !overlaps(a, b));
             }
             for s in &settlements {
                 let p = project(s.direction).expect("visible");
                 let r = f64::from(s.marker_radius_px);
-                assert!(!overlaps(*a, [p[0] - r, p[1] - r, p[0] + r, p[1] + r]));
+                assert!(!overlaps(a, [p[0] - r, p[1] - r, p[0] + r, p[1] + r]));
             }
         }
         // Clicking the first glyph hits the capital label.
-        let first = placed.glyph_centers[placed.labels[0].glyphs.start];
+        let first = placed.glyphs[placed.labels[0].glyphs.start].center;
         assert_eq!(
             placed.hit(first).map(|l| l.target),
             Some(MapLabelTarget::Settlement(SettlementId::new(0)))
         );
+        // Hovering a dropped settlement still lays out its name beside its marker.
+        let prepared = labels(Vec::new(), settlements.clone(), Vec::new());
+        let dropped = (1..12)
+            .map(SettlementId::new)
+            .find(|id| {
+                placed
+                    .labels
+                    .iter()
+                    .all(|l| l.target != MapLabelTarget::Settlement(*id))
+            })
+            .expect("a dropped settlement");
+        let hover = place_hover_label(&prepared, dropped, &request(), project, advance);
+        assert_eq!(
+            hover.labels.first().map(|l| l.target),
+            Some(MapLabelTarget::Settlement(dropped))
+        );
+        // Below the regional zoom tier only the capital is named.
+        let global = LabelPlacementRequest {
+            regional_centers: false,
+            ..request()
+        };
+        let placed = place_map_labels(&prepared, &global, project, cell_at, advance);
+        assert!(placed
+            .labels
+            .iter()
+            .all(|l| l.style == MapLabelStyle::Capital));
     }
 
     #[test]
-    fn area_label_shows_only_when_it_fits_inside_its_area_and_towns_follow_their_gate() {
+    fn large_area_label_is_placed_and_towns_follow_their_gate() {
         let area = |extent_deg: f64| {
             labels(
                 vec![area_candidate(
                     MapLabelTarget::Polity(PolityId::new(0)),
                     MapLabelStyle::Polity,
-                    "卡尔图罗".to_owned(),
+                    "Kalturo".to_owned(),
                     (CellId::from_raw(0), dir(0.0, 0.0)),
                     extent_deg.to_radians(),
                 )],
@@ -1178,22 +1665,21 @@ mod tests {
         let styles = |placed: &PlacedMapLabels| -> Vec<MapLabelStyle> {
             placed.labels.iter().map(|l| l.style).collect()
         };
-        // 4 glyphs at the minimum font need ~71 px; a 4-degree (40 px) country is too small.
-        assert!(
-            !styles(&place_map_labels(&area(4.0), &request(), project, cell_at))
-                .contains(&MapLabelStyle::Polity)
-        );
-        let placed = place_map_labels(&area(30.0), &request(), project, cell_at);
+        let placed = place_map_labels(&area(30.0), &request(), project, cell_at, advance);
         assert!(styles(&placed).contains(&MapLabelStyle::Polity));
         assert!(!styles(&placed).contains(&MapLabelStyle::Town));
         let towns = LabelPlacementRequest {
             towns: true,
             ..request()
         };
-        assert!(
-            styles(&place_map_labels(&area(30.0), &towns, project, cell_at))
-                .contains(&MapLabelStyle::Town)
-        );
+        assert!(styles(&place_map_labels(
+            &area(30.0),
+            &towns,
+            project,
+            cell_at,
+            advance
+        ))
+        .contains(&MapLabelStyle::Town));
     }
 
     #[test]
@@ -1202,22 +1688,62 @@ mod tests {
             vec![area_candidate(
                 MapLabelTarget::Polity(PolityId::new(0)),
                 MapLabelStyle::Polity,
-                "卡尔图罗".to_owned(),
+                "Kalturo".to_owned(),
                 (CellId::from_raw(0), dir(0.0, 0.0)),
                 30.0_f64.to_radians(),
             )],
             Vec::new(),
             Vec::new(),
         );
-        // The polity owns only a 40 px strip: no size or anchor fits four glyphs inside it,
+        // The polity owns only a 40 px strip: no size or anchor fits the name inside it,
         // although the extent heuristic alone would accept the name.
         let split = |p: [f64; 2]| Some(CellId::from_raw(u32::from((p[0] - 400.0).abs() > 20.0)));
-        assert!(place_map_labels(&prepared, &request(), project, split)
-            .labels
-            .is_empty());
+        let mut prepared = prepared;
+        // Outside the strip lies a neighboring polity, so overflow cannot rescue the name.
+        prepared.cell_polity = vec![Some(0), Some(1)];
+        assert!(
+            place_map_labels(&prepared, &request(), project, split, advance)
+                .labels
+                .is_empty()
+        );
         let off_surface = |_: [f64; 2]| None;
         assert!(
-            place_map_labels(&prepared, &request(), project, off_surface)
+            place_map_labels(&prepared, &request(), project, off_surface, advance)
+                .labels
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn small_territory_name_may_overflow_onto_sea_but_never_into_a_neighbor() {
+        // A 4-degree (40 px) polity is too small for KALTURO (~68 px) under the strict rule.
+        let prepared = labels(
+            vec![area_candidate(
+                MapLabelTarget::Polity(PolityId::new(0)),
+                MapLabelStyle::Polity,
+                "Kalturo".to_owned(),
+                (CellId::from_raw(0), dir(0.0, 0.0)),
+                4.0_f64.to_radians(),
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut with_neighbor = prepared.clone();
+        with_neighbor.cell_polity = vec![Some(0), None, Some(1)];
+        // Cell 0 = polity 0 within 20 px of x = 400; outside it is sea (cell 1) or, in the
+        // second world, the neighboring polity (cell 2).
+        let sea = |p: [f64; 2]| Some(CellId::from_raw(u32::from((p[0] - 400.0).abs() > 20.0)));
+        let neighbor =
+            |p: [f64; 2]| Some(CellId::from_raw(2 * u32::from((p[0] - 400.0).abs() > 20.0)));
+        let mut coastal = prepared;
+        coastal.cell_polity = vec![Some(0), None];
+        let placed = place_map_labels(&coastal, &request(), project, sea, advance);
+        assert_eq!(
+            placed.labels.first().map(|l| l.target),
+            Some(MapLabelTarget::Polity(PolityId::new(0)))
+        );
+        assert!(
+            place_map_labels(&with_neighbor, &request(), project, neighbor, advance)
                 .labels
                 .is_empty()
         );
@@ -1241,37 +1767,72 @@ mod tests {
                 vec![line_candidate(
                     MapLabelTarget::River(0),
                     MapLabelStyle::River,
-                    "诺苏尼尔河".to_owned(),
+                    "Nosunil River".to_owned(),
                     CellId::from_raw(0),
                     path,
                 )],
             )
         };
-        let placed = place_map_labels(&river(40.0), &request(), project, cell_at);
+        let placed = place_map_labels(&river(40.0), &request(), project, cell_at, advance);
         let label = placed.labels.first().expect("long river labelled");
-        let xs: Vec<f64> = placed.glyph_centers[label.glyphs.clone()]
-            .iter()
-            .map(|c| c[0])
-            .collect();
+        let glyphs = &placed.glyphs[label.glyphs.clone()];
+        let xs: Vec<f64> = glyphs.iter().map(|g| g.center[0]).collect();
         assert!(
             xs.windows(2).all(|w| w[0] < w[1]),
             "reads left to right: {xs:?}"
         );
-        // Offset to the upper side of a horizontal line (screen y = 300).
-        assert!(placed.glyph_centers[label.glyphs.clone()]
+        // Upright along a horizontal line, offset to its upper side (screen y = 300).
+        assert!(glyphs
             .iter()
-            .all(|c| c[1] < 300.0));
-        // Five 12 px glyphs at 0.6 em tracking need ~96 px; a 5-degree (50 px) river is too short.
-        assert!(place_map_labels(&river(5.0), &request(), project, cell_at)
-            .labels
-            .is_empty());
+            .all(|g| g.center[1] < 300.0 && g.angle.abs() < 1.0e-6));
+        // "Nosunil River" at 10.5 px needs ~92 px; a 5-degree (50 px) river is too short.
+        assert!(
+            place_map_labels(&river(5.0), &request(), project, cell_at, advance)
+                .labels
+                .is_empty()
+        );
         let hidden = LabelPlacementRequest {
             rivers: false,
             ..request()
         };
-        assert!(place_map_labels(&river(40.0), &hidden, project, cell_at)
-            .labels
-            .is_empty());
+        assert!(
+            place_map_labels(&river(40.0), &hidden, project, cell_at, advance)
+                .labels
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn water_body_name_stacks_onto_two_lines_when_single_line_is_too_wide() {
+        let mut prepared = PreparedMapLabels::from_groups([
+            Vec::new(),
+            Vec::new(),
+            vec![area_candidate(
+                MapLabelTarget::WaterBody(0),
+                MapLabelStyle::Ocean,
+                "Tuha Ocean".to_owned(),
+                (CellId::from_raw(0), dir(0.0, 0.0)),
+                9.0_f64.to_radians(),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ]);
+        prepared.cell_water_body = vec![Some(0), None];
+        // Basin is 90 px wide around x = 400: single-line "TUHA OCEAN" at 11.5 px + 0.34 em
+        // tracking is ~104 px wide (too wide), while stacked "TUHA" / "OCEAN" is ~50 px wide.
+        let basin = |p: [f64; 2]| {
+            let inside = (p[0] - 400.0).abs() <= 45.0 && (p[1] - 300.0).abs() <= 45.0;
+            Some(CellId::from_raw(u32::from(!inside)))
+        };
+        let placed = place_map_labels(&prepared, &request(), project, basin, advance);
+        let label = placed.labels.first().expect("ocean fits stacked");
+        let lines = &placed.lines[label.lines.clone()];
+        assert_eq!(lines.len(), 2);
+        let cand = prepared.candidate(label.candidate).expect("candidate");
+        assert_eq!(&cand.text[lines[0].text_range.clone()], "TUHA");
+        assert_eq!(&cand.text[lines[1].text_range.clone()], "OCEAN");
+        assert!(lines[0].center[1] < lines[1].center[1]);
     }
 
     #[test]

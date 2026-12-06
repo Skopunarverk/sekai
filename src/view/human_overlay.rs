@@ -29,16 +29,16 @@ use crate::world::natural::{AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKin
 use crate::world::spatial::{central_angle, UnitVector3};
 use crate::world::{CellId, EdgeId};
 
-/// Screen-space logical radius of a mountain-pass diamond marker.
-const PASS_MARKER_RADIUS_PX: f32 = 6.5;
-/// Screen-space logical radius of an M4 sovereign capital star medallion.
-const CAPITAL_MARKER_RADIUS_PX: f32 = 7.6;
-/// Screen-space logical radius of a Metropolis double-ring emblem.
-const METRO_MARKER_RADIUS_PX: f32 = 6.2;
-/// Screen-space logical radius of a RegionalCenter solid dot.
-const REGIONAL_MARKER_RADIUS_PX: f32 = 4.2;
-/// Screen-space logical radius of a Town soft dot.
-const TOWN_MARKER_RADIUS_PX: f32 = 2.6;
+/// Screen-space logical radius of a mountain-pass flat diamond marker.
+const PASS_MARKER_RADIUS_PX: f32 = 3.2;
+/// Screen-space logical radius of an M4 sovereign capital flat circled-dot marker.
+const CAPITAL_MARKER_RADIUS_PX: f32 = 4.2;
+/// Screen-space logical radius of a Metropolis flat circle marker.
+const METRO_MARKER_RADIUS_PX: f32 = 3.1;
+/// Screen-space logical radius of a RegionalCenter flat dot marker.
+const REGIONAL_MARKER_RADIUS_PX: f32 = 2.1;
+/// Screen-space logical radius of a Town flat pinpoint marker.
+const TOWN_MARKER_RADIUS_PX: f32 = 1.5;
 
 /// Base visual line widths (pixels at 1x global scale) for M2 roads, M3a waterways, and M4 borders.
 /// The GPU road shader smoothly widens tiers with zoom (`view_px_per_rad`).
@@ -137,7 +137,7 @@ pub enum HumanMarkerShape {
     RegionalCenterDot = 2,
     /// Local town soft dot with shader-side zoom fade (M2).
     TownDot = 3,
-    /// Sovereign polity capital 5-pointed star inside crimson medallion (M4).
+    /// Sovereign polity capital flat circled-dot emblem (M4, Azgaar FMG style).
     CapitalStar = 4,
 }
 
