@@ -764,19 +764,16 @@ impl AtlasTerrainSnapshot {
             .0
     }
 
-    /// Returns the marine reachability and optional connected lake level at a fine-bed
+    /// Returns the marine reachability and optional connected lake ID at a fine-bed
     /// sample's chart coordinates, independently of the bed height used for display.
     pub(crate) fn display_water_candidates(
         &self,
         sample: &LocatedSurfaceSample,
-    ) -> (bool, Option<f64>) {
+    ) -> (bool, Option<usize>) {
         let water = &self.site_water;
         let marine = water.coast.is_marine(sample.source_face, sample.weights);
-        let lake_surface = water
-            .lakes
-            .lake_at(sample.source_face, sample.weights)
-            .map(|lake| water.lake_surfaces[lake]);
-        (marine, lake_surface)
+        let lake = water.lakes.lake_at(sample.source_face, sample.weights);
+        (marine, lake)
     }
 
     fn bind_surface_sample(

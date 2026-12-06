@@ -18,6 +18,7 @@ use crate::view::{
     FROST_ISOLINE_LINEAR, FROST_ISOLINE_WIDTH_PX, HYPSOMETRIC_DISPLAY_RADIUS_M, LAKE_WATER_COLOR,
 };
 use crate::world::fields::FieldId;
+use crate::world::natural::biome::{whittaker_lut_packed, WHITTAKER_LUT_VEC4_COUNT};
 use crate::world::natural::{self, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M};
 
 const MIN_BUFFER_BYTES: u64 = 16;
@@ -3138,12 +3139,16 @@ fn combined_palette(
         ELEVATION_CONTOUR_WIDTH_PX,
         FROST_ISOLINE_WIDTH_PX,
     ]);
+    combined.extend_from_slice(whittaker_lut_packed());
     Ok(combined)
 }
 
 fn combined_palette_len(base_len: usize) -> Option<usize> {
     base_len.checked_add(
-        3 + built_in_palette(PaletteId::Hypsometric).len() + ATLAS_PALETTE_SWATCHES.len() + 1,
+        3 + built_in_palette(PaletteId::Hypsometric).len()
+            + ATLAS_PALETTE_SWATCHES.len()
+            + 1
+            + WHITTAKER_LUT_VEC4_COUNT,
     )
 }
 
@@ -3426,8 +3431,8 @@ fn create_amplified_pipeline(
         bind_group_layouts: &[bind_group_layout],
         push_constant_ranges: &[],
     });
-    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32, 9 => Uint32x3, 10 => Float32x3];
-    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32];
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32, 9 => Uint32x3, 10 => Float32x3];
+    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32];
     let (label, array_stride, attributes, cull_mode, vertex_entry) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Amplified Map Pipeline",
@@ -3829,8 +3834,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuGlobeVertex>(), 16);
         assert_eq!(std::mem::size_of::<GpuMapOverlayInstance>(), 48);
         assert_eq!(std::mem::size_of::<GpuGlobeOverlayInstance>(), 64);
-        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 96);
-        assert_eq!(std::mem::size_of::<super::GpuAmplifiedGlobeVertex>(), 76);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 100);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedGlobeVertex>(), 80);
         assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 208);
     }
 

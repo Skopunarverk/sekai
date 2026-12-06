@@ -3,10 +3,11 @@
 use civ_atlas_terrain::LocatedSurfaceSample;
 use noise::{NoiseFn, Perlin};
 
+use crate::view::AtlasDisplayVertex;
 use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::spatial::dot;
 
-const LAMBDA_START_M: f64 = 8_000.0;
+const LAMBDA_START_M: f64 = 14_000.0;
 const LAMBDA_LAKE_START_M: f64 = 20_000.0;
 const DEEP_OCEAN_M: f64 = -500.0;
 
@@ -39,6 +40,76 @@ impl AtlasMicroDetail {
             noise: Perlin::new(terrain.params().seed),
             radius_m: snapshot.surface().radius().get(),
         }
+    }
+
+    /// The flat lake plane and its display coverage at a source-chart point.
+    pub(super) fn lake_mask(
+        &self,
+        snapshot: &AtlasTerrainSnapshot,
+        direction: [f64; 3],
+        (located, sites): (&LocatedSurfaceSample, [usize; 3]),
+        leaf_edge_m: f64,
+        (ocean, connected_lake): (bool, Option<usize>),
+    ) -> (f32, f32) {
+        let surface_m = |id: usize| snapshot.lakes()[id].surface_elevation_m();
+        let connected = connected_lake.map_or((0.0, 0.0), |id| (1.0, surface_m(id) as f32));
+        if ocean || snapshot.lakes().is_empty() {
+            return connected;
+        }
+        let site_lakes = sites.map(|site| snapshot.cell_lake_id(site));
+        let Some(lake) = connected_lake.or_else(|| {
+            site_lakes
+                .into_iter()
+                .zip(located.weights)
+                .filter_map(|(id, weight)| Some((id?, weight)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        }) else {
+            return connected;
+        };
+        if !site_lakes.contains(&Some(lake)) {
+            return connected;
+        }
+        let level = surface_m(lake);
+        let coarse_beds = snapshot.fine_terrain().coarse_terrain().bed_elevation_m();
+        let mut w_lake = 0.0;
+        let mut w_downstream = 0.0;
+        for ((site, site_lake), weight) in sites.into_iter().zip(site_lakes).zip(located.weights) {
+            if site_lake == Some(lake) {
+                w_lake += weight;
+            } else if f64::from(coarse_beds[site]) < level {
+                w_downstream += weight;
+            }
+        }
+        if w_downstream <= 0.0 {
+            return connected;
+        }
+        let mask = self.spillway_mask(direction, 2.0 * leaf_edge_m, [w_lake, w_downstream]);
+        (mask, if mask > 0.0 { level as f32 } else { 0.0 })
+    }
+
+    fn spillway_mask(
+        &self,
+        direction: [f64; 3],
+        nyquist_m: f64,
+        [lake, downstream]: [f64; 2],
+    ) -> f32 {
+        let s = (lake - downstream) / (lake + downstream);
+        let mut wavelength = LAMBDA_LAKE_START_M;
+        let mut gain = 0.5;
+        let mut noise = 0.0;
+        while wavelength > nyquist_m {
+            let frequency = self.radius_m / wavelength;
+            noise += gain
+                * smoothstep(wavelength / nyquist_m - 1.0)
+                * self
+                    .noise
+                    .get(direction.map(|component| component * frequency));
+            wavelength *= 0.5;
+            gain *= 0.5;
+        }
+        let wobble = 0.35 * (1.0 - s * s) * noise;
+        (0.5 + 1.5 * (s + wobble)).clamp(0.0, 1.0) as f32
     }
 
     pub(super) fn display_bed_elevation_m(
@@ -153,6 +224,97 @@ impl AtlasMicroDetail {
     }
 }
 
+/// Repairs connectivity on the shared Atlas vertices before flat lake planes are bound.
+pub(super) fn repair_water_masks(vertices: &mut [AtlasDisplayVertex], triangles: &[u32]) {
+    if !vertices.iter().any(|v| v.marine > 0.5 || v.lake > 0.5)
+        || !vertices.iter().any(|v| v.marine <= 0.5 && v.lake <= 0.5)
+    {
+        return;
+    }
+    // Compressed adjacency. Interior edges occur twice in the incident triangles.
+    let mut offsets = vec![0; vertices.len() + 1];
+    for &index in triangles {
+        offsets[index as usize + 1] += 2;
+    }
+    for index in 1..offsets.len() {
+        offsets[index] += offsets[index - 1];
+    }
+    let mut adjacent = vec![0; offsets[vertices.len()]];
+    let mut cursors = offsets[..vertices.len()].to_vec();
+    for triangle in triangles.chunks_exact(3) {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|v| v as usize);
+        for (vertex, neighbors) in [(a, [b, c]), (b, [c, a]), (c, [a, b])] {
+            let start = cursors[vertex];
+            adjacent[start..start + 2].copy_from_slice(&neighbors);
+            cursors[vertex] += 2;
+        }
+    }
+    let neighbors = |index: usize| &adjacent[offsets[index]..offsets[index + 1]];
+
+    let mut queue: Vec<usize> = vertices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| (v.marine > 0.5 && v.bed_m < 0.0).then_some(i))
+        .collect();
+    let mut head = 0;
+    while head < queue.len() {
+        for &neighbor in neighbors(queue[head]) {
+            let vertex = &mut vertices[neighbor];
+            if vertex.bed_m < 0.0 && vertex.marine <= 0.5 && vertex.lake <= 0.5 {
+                vertex.marine = 1.0;
+                queue.push(neighbor);
+            }
+        }
+        head += 1;
+    }
+
+    // Evaluate each dry shore against the flooded masks before promoting any other shore vertex.
+    queue.clear();
+    queue.extend(vertices.iter().enumerate().filter_map(|(index, vertex)| {
+        if vertex.bed_m < 0.0 || vertex.marine > 0.5 {
+            return None;
+        }
+        let mut touches_marine = false;
+        for &neighbor in neighbors(index) {
+            let candidate = &vertices[neighbor];
+            if candidate.marine <= 0.5 && candidate.bed_m < 0.0 {
+                return None;
+            }
+            touches_marine |= candidate.marine > 0.5;
+        }
+        touches_marine.then_some(index)
+    }));
+    for index in queue {
+        vertices[index].marine = 1.0;
+    }
+
+    let promotions: Vec<_> = vertices
+        .iter()
+        .enumerate()
+        .filter_map(|(index, vertex)| {
+            if vertex.lake > 0.0 || vertex.marine > 0.5 {
+                return None;
+            }
+            let neighbors = neighbors(index);
+            let level = neighbors
+                .iter()
+                .map(|&i| &vertices[i])
+                .filter(|v| v.lake > 0.5 && vertex.bed_m >= v.lake_surface_m)
+                .map(|v| v.lake_surface_m)
+                .find(|&level| {
+                    neighbors
+                        .iter()
+                        .all(|&i| vertices[i].lake > 0.5 || vertices[i].bed_m >= level)
+                })?;
+            Some((index, level))
+        })
+        .collect();
+    for (index, level) in promotions {
+        vertices[index].lake = 1.0;
+        vertices[index].lake_surface_m = level;
+    }
+}
+
 fn smoothstep(value: f64) -> f64 {
     let t = value.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -161,6 +323,43 @@ fn smoothstep(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spillway_and_marine_masks_preserve_their_shore_boundaries() {
+        let detail = AtlasMicroDetail {
+            relief: vec![],
+            noise: Perlin::new(7),
+            radius_m: 6_371_000.0,
+        };
+        let mask = |weights| detail.spillway_mask([0.6, 0.8, 0.0], LAMBDA_LAKE_START_M, weights);
+        assert_eq!(mask([1.0, 0.0]), 1.0);
+        assert_eq!(mask([0.0, 1.0]), 0.0);
+        assert!(mask([0.49, 0.51]) < 0.5 && mask([0.51, 0.49]) > 0.5);
+
+        let mut vertices = [
+            (-40.0, 1.0),
+            (-30.0, 0.0),
+            (5.0, 0.0),
+            (12.0, 0.0),
+            (-20.0, 0.0),
+            (6.0, 0.0),
+        ]
+        .map(|(bed_m, marine)| AtlasDisplayVertex {
+            bed_m,
+            marine,
+            ..AtlasDisplayVertex::default()
+        });
+        repair_water_masks(&mut vertices, &[0, 1, 2, 1, 2, 3, 2, 3, 4, 0, 1, 5]);
+        assert_eq!(vertices[1].marine, 1.0, "the bay connects to a marine seed");
+        assert_eq!(
+            vertices[5].marine, 1.0,
+            "the normal dry shore uses the bed contour"
+        );
+        assert_eq!(
+            vertices[4].marine, 0.0,
+            "the depression is behind a dry ridge"
+        );
+    }
 
     #[test]
     fn spectrum_respects_land_cutoff_and_restores_lake_shore() {

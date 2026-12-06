@@ -208,6 +208,52 @@ pub(crate) fn classify_whittaker(x: f64, annual_mm: f64) -> (u32, bool) {
     (category, true)
 }
 
+const WHITTAKER_LUT_SIZE: usize = 128;
+const WHITTAKER_LUT_TEMP_MIN_C: f32 = -15.0;
+const WHITTAKER_LUT_TEMP_MAX_C: f32 = 35.0;
+const WHITTAKER_LUT_PRECIP_MAX_MM: f32 = 4500.0;
+pub(crate) const WHITTAKER_LUT_VEC4_COUNT: usize = WHITTAKER_LUT_SIZE * WHITTAKER_LUT_SIZE / 16;
+
+static WHITTAKER_LUT: LazyLock<[[f32; 4]; WHITTAKER_LUT_VEC4_COUNT]> = LazyLock::new(|| {
+    let size = WHITTAKER_LUT_SIZE as f32;
+    std::array::from_fn(|group| {
+        std::array::from_fn(|component| {
+            let mut packed = 0_u16;
+            for nibble in 0..4 {
+                let bin = group * 16 + component * 4 + nibble;
+                let temp_c = WHITTAKER_LUT_TEMP_MIN_C
+                    + ((bin % WHITTAKER_LUT_SIZE) as f32 + 0.5) / size
+                        * (WHITTAKER_LUT_TEMP_MAX_C - WHITTAKER_LUT_TEMP_MIN_C);
+                let precip_mm =
+                    ((bin / WHITTAKER_LUT_SIZE) as f32 + 0.5) / size * WHITTAKER_LUT_PRECIP_MAX_MM;
+                let (biome, _) = classify_whittaker(f64::from(temp_c), f64::from(precip_mm));
+                packed |= (biome as u16) << (4 * nibble);
+            }
+            f32::from(packed)
+        })
+    })
+});
+
+/// Returns the temperature-fastest Whittaker chart with four lossless nibbles per component.
+pub(crate) fn whittaker_lut_packed() -> &'static [[f32; 4]] {
+    &*WHITTAKER_LUT
+}
+
+/// Reads the same clamped climate bin as the Atlas fragment shader.
+pub(crate) fn classify_whittaker_lut(temp_c: f32, precip_mm: f32) -> u32 {
+    let bin = |fraction: f32| {
+        ((fraction.clamp(0.0, 1.0) * WHITTAKER_LUT_SIZE as f32) as usize)
+            .min(WHITTAKER_LUT_SIZE - 1)
+    };
+    let temp =
+        bin((temp_c - WHITTAKER_LUT_TEMP_MIN_C)
+            / (WHITTAKER_LUT_TEMP_MAX_C - WHITTAKER_LUT_TEMP_MIN_C));
+    let rain = bin(precip_mm / WHITTAKER_LUT_PRECIP_MAX_MM);
+    let index = rain * WHITTAKER_LUT_SIZE + temp;
+    let word = whittaker_lut_packed()[index / 16][index / 4 % 4] as u32;
+    (word >> (4 * (index % 4))) & 15
+}
+
 /// One candidate per source cell; only a dry fine-bed sample realizes the candidate.
 #[derive(Debug, Serialize)]
 pub(crate) struct PotentialVegetation {
@@ -239,6 +285,17 @@ impl PotentialVegetation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whittaker_lut_preserves_interior_reference_classes() {
+        assert_eq!(whittaker_lut_packed().len(), 1024);
+        for (temp, rain) in [(-10.0, 200.0), (0.0, 800.0), (10.0, 1200.0), (25.0, 3500.0)] {
+            assert_eq!(
+                classify_whittaker_lut(temp, rain),
+                classify_whittaker(f64::from(temp), f64::from(rain)).0
+            );
+        }
+    }
 
     #[test]
     fn reference_chart_interiors_and_nearest_extrapolation() {

@@ -74,10 +74,10 @@ pub enum HumanRoadLodTier {
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
 /// beside river centerlines when sharing a canonical edge (spec §5.1 #2).
 const RIVER_ROAD_OFFSET_RAD: f64 = 8_000.0 / 6_371_000.0;
-/// Refine each source hop to at most four terrain-cost segments before rounding.
-const ROAD_REFINEMENT_LEVELS: usize = 2;
+/// Refine source hops before rounding the selected route.
+const ROAD_REFINEMENT_LEVELS: usize = 3;
 /// Half-width of the presentation corridor as a fraction of the local arc.
-const ROAD_CORRIDOR_FRACTION: f64 = 0.18;
+const ROAD_CORRIDOR_FRACTION: f64 = 0.25;
 /// Bisection steps for exact `±π` central-meridian seam splitting.
 const SEAM_BISECTION_STEPS: usize = 40;
 
@@ -350,8 +350,12 @@ impl PreparedHumanGlobeGeometry {
                         }
                     })
                     .collect();
-                let controls = refine_road_controls(anchors, radius_km, &mut dry_bed);
-                let points = anchored_chaikin_pass(&controls, |point| dry_bed(point).is_some());
+                let mut points = refine_road_controls(anchors, radius_km, &mut dry_bed);
+                for _ in 0..2 {
+                    points = anchored_chaikin_pass(&points, |prev, cut| {
+                        dry_bed(cut).is_some() && dry_bed(normalize3(add3(prev, cut))).is_some()
+                    });
+                }
                 PreparedHumanRoutePolyline {
                     id: route.id,
                     tier: route.tier,
@@ -657,6 +661,8 @@ fn refine_road_controls(
     dry_bed: &mut impl FnMut([f64; 3]) -> Option<f64>,
 ) -> Vec<[f64; 3]> {
     const CANDIDATES: [f64; 5] = [0.0, -0.5, 0.5, -1.0, 1.0];
+    const DETOUR_CANDIDATES: [f64; 4] = [-1.5, 1.5, -2.0, 2.0];
+    const WET_LEG_COST_KM: f64 = 10_000.0;
     let last = *controls.last().expect("a route has an end anchor");
     let mut next = Vec::new();
     for _ in 0..ROAD_REFINEMENT_LEVELS {
@@ -672,26 +678,41 @@ fn refine_road_controls(
             let mid = normalize3(add3(a.direction, b.direction));
             let normal = normalize3(cross3(a.direction, b.direction));
             let corridor = ROAD_CORRIDOR_FRACTION * arc;
-            let best = CANDIDATES
+            let mut score_candidate = |fraction| {
+                let direction = normalize3(add3(mid, scale3(normal, corridor * fraction)));
+                let bed_m = dry_bed(direction)?;
+                let wet_legs = [a.direction, b.direction]
+                    .into_iter()
+                    .filter(|&end| dry_bed(normalize3(add3(end, direction))).is_none())
+                    .count();
+                // Both legs have the same length on the perpendicular bisector.
+                let half_km = dot(a.direction, direction).clamp(-1.0, 1.0).acos() * radius_km;
+                let cost = land_route_terrain_cost_km(half_km, a.bed_m.unwrap_or(bed_m), bed_m)
+                    + land_route_terrain_cost_km(half_km, bed_m, b.bed_m.unwrap_or(bed_m))
+                    + wet_legs as f64 * WET_LEG_COST_KM;
+                Some((
+                    wet_legs != 0,
+                    cost,
+                    RoadControl {
+                        direction,
+                        bed_m: Some(bed_m),
+                    },
+                ))
+            };
+            let rank = |a: &(bool, f64, RoadControl), b: &(bool, f64, RoadControl)| {
+                a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+            };
+            let mut best = CANDIDATES
                 .into_iter()
-                .filter_map(|fraction| {
-                    let direction = normalize3(add3(mid, scale3(normal, corridor * fraction)));
-                    let bed_m = dry_bed(direction)?;
-                    // The candidates lie on the arc's perpendicular bisector, so both legs have the same length.
-                    let half_km = dot(a.direction, direction).clamp(-1.0, 1.0).acos() * radius_km;
-                    let score =
-                        land_route_terrain_cost_km(half_km, a.bed_m.unwrap_or(bed_m), bed_m)
-                            + land_route_terrain_cost_km(half_km, bed_m, b.bed_m.unwrap_or(bed_m));
-                    Some((
-                        score,
-                        RoadControl {
-                            direction,
-                            bed_m: Some(bed_m),
-                        },
-                    ))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, control)) = best {
+                .filter_map(&mut score_candidate)
+                .min_by(rank);
+            if best.is_none_or(|(wet, _, _)| wet) {
+                best = best
+                    .into_iter()
+                    .chain(DETOUR_CANDIDATES.into_iter().filter_map(score_candidate))
+                    .min_by(rank);
+            }
+            if let Some((_, _, control)) = best {
                 next.push(control);
             }
         }
@@ -709,14 +730,14 @@ pub fn anchored_spherical_chaikin(points: &[[f64; 3]], iterations: usize) -> Vec
     }
     let mut output = points.to_vec();
     for _ in 0..iterations {
-        output = anchored_chaikin_pass(&output, |_| true);
+        output = anchored_chaikin_pass(&output, |_, _| true);
     }
     output
 }
 
 fn anchored_chaikin_pass(
     points: &[[f64; 3]],
-    mut keep: impl FnMut([f64; 3]) -> bool,
+    mut keep: impl FnMut([f64; 3], [f64; 3]) -> bool,
 ) -> Vec<[f64; 3]> {
     if points.len() <= 2 {
         return points.to_vec();
@@ -726,7 +747,11 @@ fn anchored_chaikin_pass(
     for pair in points.windows(2) {
         for (anchor, adjacent) in [(pair[0], pair[1]), (pair[1], pair[0])] {
             let cut = normalize3(add3(scale3(anchor, 0.75), scale3(adjacent, 0.25)));
-            let point = if keep(cut) { cut } else { anchor };
+            let point = if keep(output[output.len() - 1], cut) {
+                cut
+            } else {
+                anchor
+            };
             if output.last() != Some(&point) {
                 output.push(point);
             }
@@ -891,6 +916,27 @@ mod tests {
     use crate::view::SphericalProjectionKind;
 
     #[test]
+    fn road_refinement_widens_the_detour_when_quarter_points_hit_a_bay() {
+        let ends = [-0.1_f64, 0.1].map(|a| [a.cos(), a.sin(), 0.0]);
+        let mut dry = |[_, y, z]: [f64; 3]| {
+            (!(0.02..0.08).contains(&y.abs()) || z.abs() >= 0.035).then_some(0.0)
+        };
+        let controls = ends.map(|direction| RoadControl {
+            direction,
+            bed_m: Some(0.0),
+        });
+        let refined = refine_road_controls(controls.to_vec(), 6_371.0, &mut dry);
+        let detour = *refined
+            .iter()
+            .max_by(|a, b| a[2].abs().total_cmp(&b[2].abs()))
+            .unwrap();
+        assert!(detour[2].abs() > ROAD_CORRIDOR_FRACTION * 0.2);
+        assert!(ends
+            .into_iter()
+            .all(|end| dry(normalize3(add3(end, detour))).is_some()));
+    }
+
+    #[test]
     fn antimeridian_seam_split_emits_two_clean_half_segments_at_low_and_high_latitude() {
         let proj = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
         for lat_deg in [10.0_f64, 65.0_f64] {
@@ -934,7 +980,7 @@ mod tests {
         let b = normalize3([0.5, 0.8, 0.3]);
         let wet_cut = normalize3(add3(scale3(a, 0.25), scale3(bend, 0.75)));
         let dry_cut = normalize3(add3(scale3(bend, 0.75), scale3(b, 0.25)));
-        let points = anchored_chaikin_pass(&[a, bend, b], |p| p != wet_cut);
+        let points = anchored_chaikin_pass(&[a, bend, b], |_, p| p != wet_cut);
         assert!(!points.contains(&wet_cut));
         assert!(points.contains(&bend));
         assert!(points.contains(&dry_cut));

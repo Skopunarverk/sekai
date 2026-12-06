@@ -11,7 +11,7 @@ use crate::view::{
 };
 use crate::world::natural::{
     atlas_terrain::source_corners,
-    biome::{classify_koppen_peel_2007, classify_whittaker},
+    biome::{classify_koppen_peel_2007, classify_whittaker_lut},
     climatological_annual_total_mm, climatological_monthly_mean, AtlasTerrainSnapshot,
     CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
 };
@@ -31,7 +31,10 @@ mod climate_tests {
         let summit = climate.at([0; 3], [1.0, 0.0], 1_000.0, 0.2, &rain);
         assert_eq!(lowland.annual_temp_c - summit.annual_temp_c, 6.5);
         assert_eq!(summit.elev_delta_m, 1_000.0);
-        assert_ne!(lowland.categories.biome(), summit.categories.biome());
+        let biome = |sample: AtlasDisplayVertex| {
+            classify_whittaker_lut(sample.annual_temp_c, sample.annual_precip_mm)
+        };
+        assert_ne!(biome(lowland), biome(summit));
         assert_eq!(lowland.categories.koppen(), 1);
         assert_eq!(summit.categories.koppen(), 9);
     }
@@ -91,8 +94,13 @@ impl DetailReading {
             },
             water,
             initialized_water_m: level.map(|surface| (surface, surface - f64::from(sample.bed_m))),
-            display_climate: (water == SurfaceWaterKind::DryLand)
-                .then_some((sample.categories, sample.annual_temp_c)),
+            display_climate: (water == SurfaceWaterKind::DryLand).then(|| {
+                let biome = classify_whittaker_lut(sample.annual_temp_c, sample.annual_precip_mm);
+                (
+                    AtlasDisplayCategories::new(biome, sample.categories.koppen()),
+                    sample.annual_temp_c,
+                )
+            }),
         }
     }
 }
@@ -113,10 +121,24 @@ fn atlas_display_bed(
     direction: [f64; 3],
     chart: (&LocatedSurfaceSample, [usize; 3]),
     edge_m: f64,
-) -> (f32, bool, Option<f32>) {
-    let water = snapshot.display_water_candidates(chart.0);
-    let bed_m = micro_detail.display_bed_elevation_m(snapshot, direction, chart, edge_m, water);
-    (bed_m as f32, water.0, water.1.map(|level| level as f32))
+) -> (f32, bool, f32, f32) {
+    let (marine, lake_id) = snapshot.display_water_candidates(chart.0);
+    let lake_surface_m = lake_id.map(|id| snapshot.lakes()[id].surface_elevation_m());
+    let bed_m = micro_detail.display_bed_elevation_m(
+        snapshot,
+        direction,
+        chart,
+        edge_m,
+        (marine, lake_surface_m),
+    ) as f32;
+    let (lake, lake_surface_m) = micro_detail.lake_mask(
+        snapshot,
+        direction,
+        chart,
+        edge_m,
+        (marine && bed_m < 0.0, lake_id),
+    );
+    (bed_m, marine, lake, lake_surface_m)
 }
 
 impl From<crate::generators::natural::DerivedReading> for DetailReading {
@@ -180,10 +202,6 @@ impl AtlasDisplayClimate {
         });
         let rain = std::array::from_fn(|month| interpolate(rain.map(|site| site[month])));
         let annual_temp_c = climatological_monthly_mean(&temperature);
-        let (biome, _) = classify_whittaker(
-            f64::from(annual_temp_c),
-            climatological_annual_total_mm(&rain),
-        );
         let koppen = classify_koppen_peel_2007(false, latitude_rad, &temperature, &rain);
         AtlasDisplayVertex {
             bed_m,
@@ -193,7 +211,8 @@ impl AtlasDisplayClimate {
             },
             elev_delta_m: dry_elev_m - interpolate(sites.map(|site| site.dry_elev_m)),
             annual_temp_c,
-            categories: AtlasDisplayCategories::new(biome, koppen),
+            annual_precip_mm: climatological_annual_total_mm(&rain) as f32,
+            categories: AtlasDisplayCategories::new(0, koppen),
             ..AtlasDisplayVertex::default()
         }
     }
@@ -475,7 +494,7 @@ impl DetailEvaluator {
     ) -> Option<AtlasDisplayVertex> {
         let located = sampler.located_surface(direction).ok()?;
         let cells = source_corners(snapshot.fine_terrain(), located.source_face);
-        let (bed_m, marine, lake_m) = atlas_display_bed(
+        let (bed_m, marine, lake, lake_surface_m) = atlas_display_bed(
             snapshot,
             &values.micro_detail,
             direction,
@@ -485,8 +504,8 @@ impl DetailEvaluator {
         let [a, b, _] = located.weights;
         Some(AtlasDisplayVertex {
             marine: f32::from(marine),
-            lake: f32::from(lake_m.is_some()),
-            lake_surface_m: lake_m.unwrap_or_default(),
+            lake,
+            lake_surface_m,
             ..values.climate.at(
                 cells,
                 [a as f32, b as f32],
@@ -598,9 +617,12 @@ fn build_atlas_reach_path(
     let mut sample = |direction, edge_m| {
         let located = sampler.located_surface(direction).ok()?;
         let cells = source_corners(snapshot.fine_terrain(), located.source_face);
-        let (bed, marine, lake) =
+        let (bed, marine, lake, lake_surface_m) =
             atlas_display_bed(snapshot, micro_detail, direction, (&located, cells), edge_m);
-        Some((bed, display_water(bed, marine, lake).0))
+        Some((
+            bed,
+            display_water(bed, marine, (lake > 0.5).then_some(lake_surface_m)).0,
+        ))
     };
     let controls = refine_reach_controls(
         river.endpoints,

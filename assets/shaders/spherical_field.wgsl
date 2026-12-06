@@ -58,7 +58,7 @@ struct AmplifiedAttributes {
     @location(2) dry_source: u32,
     @location(3) owner_cell: u32,
     @location(4) terrain: vec4<f32>,
-    @location(5) lake_surface_m: f32,
+    @location(5) lake_and_precip: vec2<f32>,
     @location(6) cells: vec3<u32>,
     // Two source weights, the display bed's elevation delta, and the annual temperature.
     @location(7) climate: vec4<f32>,
@@ -264,9 +264,11 @@ fn amplified_vertex(position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamS
     output.color = attrs.color;
     output.source = vec2(attrs.dry_source, attrs.owner_cell);
     output.terrain = attrs.terrain;
-    output.lake_surface_m = attrs.lake_surface_m;
+    output.lake_surface_m = attrs.lake_and_precip.x;
     var scalar = 0.0;
-    if attrs.terrain.y != 0.0 && frame.field_kind == 0u && frame.amplified_mode != 1u {
+    if attrs.terrain.y != 0.0 && frame.downscaled_category_mode == 1u {
+        scalar = attrs.lake_and_precip.y;
+    } else if attrs.terrain.y != 0.0 && frame.field_kind == 0u && frame.amplified_mode != 1u {
         scalar = source_scalar(SourceStencil(attrs.cells, attrs.climate.xy));
         if seam.fraction > 0.0 {
             scalar = mix(scalar, source_scalar(seam.source), seam.fraction);
@@ -331,7 +333,7 @@ fn amplified_composite_vertex(
     output.position = frame.detail_transform * position;
     output.source = vec2(attrs.dry_source, attrs.owner_cell);
     output.terrain = attrs.terrain;
-    output.lake_surface_m = attrs.lake_surface_m;
+    output.lake_surface_m = attrs.lake_and_precip.x;
     output.annual_temp_c = attrs.climate.w;
     if attrs.terrain.y != 0.0 {
         let source = SourceStencil(attrs.cells, attrs.climate.xy);
@@ -412,6 +414,15 @@ fn atlas_isolines(
     return color;
 }
 
+// Same temperature-fastest binning and nibble order as world::natural::biome.
+fn whittaker_lut(temp_c: f32, precip_mm: f32, offset: u32) -> u32 {
+    let fraction = clamp(vec2((temp_c + 15.0) / 50.0, precip_mm / 4500.0), vec2(0.0), vec2(1.0));
+    let bins = min(vec2<u32>(fraction * 128.0), vec2(127u));
+    let index = bins.y * 128u + bins.x;
+    let word = u32(fill_palette[offset + index / 16u][(index / 4u) % 4u]);
+    return (word >> (4u * (index % 4u))) & 15u;
+}
+
 @fragment
 fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
     let widths = fwidth(input.terrain);
@@ -432,9 +443,11 @@ fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
     if frame.amplified_mode == 2u {
         if frame.field_kind == 0u {
             land = scalar_fill_color(input.thematic.x);
-        } else if frame.downscaled_category_mode != 0u {
-            let category = select(input.packed_categories & 255u,
-                input.packed_categories >> 8u, frame.downscaled_category_mode == 2u);
+        } else if frame.downscaled_category_mode == 1u {
+            let category = whittaker_lut(input.thematic.y, input.thematic.x, offset + len + 5u);
+            land = fill_palette[category % frame.palette_len];
+        } else if frame.downscaled_category_mode == 2u {
+            let category = input.packed_categories >> 8u;
             land = fill_palette[category % frame.palette_len];
         } else {
             land = decode_fill_color(input.source.y);

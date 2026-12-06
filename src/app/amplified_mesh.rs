@@ -1098,19 +1098,22 @@ fn build_batch<'a>(
         } => {
             let snapshot = document.snapshot();
             let sampler = atlas_sampler.expect("Atlas batch workers supply a fine sampler");
-            let edge_m =
-                context.evaluator.cell_spacing_m() / f64::from(1_u32 << (batch.leaf_level() - 1));
+            // Circumradius of a regular hexagon divided by its center spacing.
+            const SECTOR_EDGE_PER_SPACING: f64 = 0.577_350_269_189_625_8;
+            let edge_m = context.evaluator.cell_spacing_m() * SECTOR_EDGE_PER_SPACING
+                / f64::from(1_u32 << (batch.leaf_level() - 1));
             atlas.reserve_exact(directions.len());
             for &direction in &directions {
                 atlas.push(DetailEvaluator::atlas_vertex(
                     snapshot, values, sampler, direction, edge_m,
                 )?);
             }
+            super::atlas_micro_detail::repair_water_masks(&mut atlas, &triangles);
             let fine_edge_m = 500.0;
             let regional_edge_m = 30_000.0_f64;
             let t = ((edge_m / fine_edge_m).ln() / (regional_edge_m / fine_edge_m).ln())
                 .clamp(0.0, 1.0);
-            let z_exag = 1.8 + (4.0 - 1.8) * t * t * (3.0 - 2.0 * t);
+            let z_exag = 2.5 + (5.0 - 2.5) * t * t * (3.0 - 2.0 * t);
             shade_atlas_vertices(
                 &directions,
                 &mut atlas,
@@ -1136,8 +1139,8 @@ fn build_batch<'a>(
             let corners = [triangle[0], triangle[1], triangle[2]].map(|i| atlas[i as usize]);
             first.categories =
                 AtlasDisplayCategories::leaf(corners.map(|corner| corner.categories));
-            if first.lake <= 0.5 {
-                if let Some(wet) = corners[1..].iter().find(|v| v.lake > 0.5) {
+            if first.lake <= 0.0 {
+                if let Some(wet) = corners[1..].iter().find(|v| v.lake > 0.0) {
                     first.lake_surface_m = wet.lake_surface_m;
                 }
             }
@@ -1229,7 +1232,7 @@ fn multidirectional_hillshade([x, y, z]: [f64; 3], normal: [f64; 3]) -> f32 {
         }
     }
     // Preserve the hue and a neutral flat surface when tinting the field color.
-    (1.0 + 0.55 * (shade - 0.5)) as f32
+    (1.0 + 0.82 * (shade - 0.5)) as f32
 }
 
 /// Walks a prefix geometrically with the shared child order and the
@@ -2041,7 +2044,11 @@ mod tests {
         assert!((land.value.elevation_m - 50.0).abs() < 0.000_01);
         assert_eq!(land.water, SurfaceWaterKind::DryLand);
         let (categories, local_temp_c) = land.display_climate.unwrap();
-        assert_eq!(categories, drawn_categories);
+        assert_eq!(categories.koppen(), drawn_categories.koppen());
+        assert_eq!(
+            categories.biome(),
+            crate::world::natural::biome::classify_whittaker_lut(5.0, 0.0)
+        );
         assert!((local_temp_c - 5.0).abs() < 0.000_01);
     }
 

@@ -1357,6 +1357,7 @@ pub(crate) struct AtlasDisplayVertex {
     pub(crate) marine: f32,
     pub(crate) lake: f32,
     pub(crate) lake_surface_m: f32,
+    pub(crate) annual_precip_mm: f32,
     pub(crate) source: AtlasSiteSample,
     pub(crate) elev_delta_m: f32,
     pub(crate) annual_temp_c: f32,
@@ -1397,12 +1398,15 @@ impl AtlasDisplayCategories {
         self.0 >> 8
     }
 
-    /// Takes the majority of the three corners, with the first corner breaking ties.
+    /// Takes the Köppen majority, with the first corner breaking ties.
     pub(crate) fn leaf([a, b, c]: [Self; 3]) -> Self {
-        let majority = |a, b, c| if b == c { b } else { a };
         Self::new(
-            majority(a.biome(), b.biome(), c.biome()),
-            majority(a.koppen(), b.koppen(), c.koppen()),
+            0,
+            if b.koppen() == c.koppen() {
+                b.koppen()
+            } else {
+                a.koppen()
+            },
         )
     }
 }
@@ -1421,6 +1425,7 @@ impl AtlasDisplayVertex {
             lake: blend(|v| v.lake),
             elev_delta_m: blend(|v| v.elev_delta_m),
             annual_temp_c: blend(|v| v.annual_temp_c),
+            annual_precip_mm: blend(|v| v.annual_precip_mm),
             ..vertices[0]
         }
     }
