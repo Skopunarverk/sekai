@@ -1,11 +1,12 @@
 //! Concrete Atlas value source for the existing display subdivision geometry.
 
 use super::atlas_display::AtlasFieldDocument;
+use super::atlas_micro_detail::AtlasMicroDetail;
 use crate::generators::natural::{
     interior_margin, subdivision_children, HierarchicalEvaluator, HierarchicalPath,
     LocatedPrimitive, HIERARCHICAL_PATH_DEPTH_MAX,
 };
-use crate::view::SphericalEntityLocator;
+use crate::view::{AtlasDisplayVertex, SphericalEntityLocator};
 use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::{natural::SurfaceWaterKind, spatial::UnitVector3, CellId};
 use std::sync::{Arc, RwLock};
@@ -48,20 +49,26 @@ pub(super) struct DetailReading {
 }
 
 impl DetailReading {
-    /// Bind a fine-bed `sample` in `cell` to its dry-land source, when applicable.
-    pub(super) fn from_atlas(
-        cell: CellId,
-        sample: crate::world::natural::AtlasSurfaceSample,
-    ) -> Self {
+    /// Classifies interpolated Atlas attributes with the fragment shader's shoreline rule.
+    pub(super) fn from_display_bed(cell: CellId, sample: AtlasDisplayVertex) -> Self {
+        let (water, level) = if sample.marine > 0.5 && sample.bed_m < 0.0 {
+            (SurfaceWaterKind::Ocean, Some(0.0))
+        } else if sample.lake > 0.5 && sample.bed_m < sample.lake_surface_m {
+            (
+                SurfaceWaterKind::Lake,
+                Some(f64::from(sample.lake_surface_m)),
+            )
+        } else {
+            (SurfaceWaterKind::DryLand, None)
+        };
         Self {
             cell,
-            dry_source: (sample.water == SurfaceWaterKind::DryLand)
-                .then(|| CellId::from_raw(sample.source_cell as u32)),
+            dry_source: (water == SurfaceWaterKind::DryLand).then_some(cell),
             value: DisplayElevation {
-                elevation_m: sample.bed_elevation_m as f32,
+                elevation_m: sample.bed_m,
             },
-            water: sample.water,
-            initialized_water_m: sample.water_surface_elevation_m.zip(sample.water_depth_m()),
+            water,
+            initialized_water_m: level.map(|surface| (surface, surface - f64::from(sample.bed_m))),
         }
     }
 }
@@ -195,6 +202,7 @@ pub(super) enum DetailEvaluator {
         caps: Vec<f64>,
         rivers: AtlasRiverPaths,
         lake_canonical: Vec<u32>,
+        micro_detail: Box<AtlasMicroDetail>,
     },
 }
 
@@ -216,12 +224,17 @@ impl DetailEvaluator {
         let caps = source_cell_caps(surface);
         let rivers = AtlasRiverPaths::new(&document);
         let lake_canonical = document.snapshot().lake_canonical_cells();
+        let micro_detail = Box::new(AtlasMicroDetail::new(
+            document.snapshot(),
+            document.source_cell_spacing_m(),
+        ));
         Ok(Self::Atlas {
             document,
             locator,
             caps,
             rivers,
             lake_canonical,
+            micro_detail,
         })
     }
 
@@ -326,33 +339,36 @@ impl DetailEvaluator {
             }
         }
     }
+    pub(super) fn atlas_vertex(
+        snapshot: &AtlasTerrainSnapshot,
+        micro_detail: &AtlasMicroDetail,
+        sampler: &mut civ_atlas_terrain::FineSurfaceSampler<'_>,
+        direction: [f64; 3],
+        leaf_edge_m: f64,
+    ) -> Option<AtlasDisplayVertex> {
+        let located = sampler.located_surface(direction).ok()?;
+        let water = snapshot.display_water_candidates(&located);
+        Some(AtlasDisplayVertex {
+            bed_m: micro_detail.display_bed_elevation_m(
+                snapshot,
+                direction,
+                &located,
+                leaf_edge_m,
+                water,
+            ) as f32,
+            marine: f32::from(water.0),
+            lake: f32::from(water.1.is_some()),
+            lake_surface_m: water.1.unwrap_or_default() as f32,
+            hillshade: 0.0,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn read(&self, direction: UnitVector3, level: u8) -> DetailReading {
-        match self {
-            Self::Formation(e) => e.read(direction, level).into(),
-            Self::Atlas { document, .. } => {
-                let (cell, direction) = match self.locate(direction, level) {
-                    LocatedPrimitive::Cell(cell) => (
-                        cell,
-                        document.surface().cells()[cell.raw() as usize].centroid,
-                    ),
-                    LocatedPrimitive::Triangle { cell, sector, path } => (
-                        cell,
-                        leaf_center(
-                            super::amplified_mesh::descend_prefix(
-                                self.sector_corners(cell, sector),
-                                path.steps(),
-                            )
-                            .map(UnitVector3::components),
-                        ),
-                    ),
-                };
-                let sample = document
-                    .snapshot()
-                    .sample_surface_in_cell(cell, direction)
-                    .expect("valid installed leaf queries the sealed Atlas snapshot");
-                DetailReading::from_atlas(cell, sample)
-            }
-        }
+        let Self::Formation(evaluator) = self else {
+            unreachable!("Atlas picks read the installed mesh")
+        };
+        evaluator.read(direction, level).into()
     }
     pub(super) fn river_width_m(&self, reach: u32) -> Option<f32> {
         match self {
@@ -406,6 +422,7 @@ impl DetailEvaluator {
 }
 
 /// Returns the unit centroid of the same three `corners` used by the installed leaf.
+#[cfg(test)]
 pub(super) fn leaf_center([a, b, c]: [[f64; 3]; 3]) -> UnitVector3 {
     UnitVector3::new(a[0] + b[0] + c[0], a[1] + b[1] + c[1], a[2] + b[2] + c[2])
         .expect("valid fan leaf has nonzero center")

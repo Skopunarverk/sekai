@@ -6,6 +6,7 @@ use thiserror::Error;
 mod amplified_mesh;
 mod atlas_detail;
 mod atlas_display;
+mod atlas_micro_detail;
 mod authoring;
 mod build_metrics;
 pub(crate) mod composite_overlay;
@@ -391,7 +392,7 @@ struct AmplifiedDisplayBundle {
     detail: std::sync::Arc<amplified_mesh::AmplifiedDetailContext>,
     initial_hash: u64,
     /// The initial selection's exact batch coverage (what a pick reads).
-    pick_batches: Vec<amplified_mesh::DetailBatch>,
+    pick_batches: Vec<amplified_mesh::DetailPickBatch>,
 }
 
 /// One camera snapshot deciding whether the detail selection reruns.
@@ -469,7 +470,7 @@ struct AmplifiedDetailPayload {
     /// after the GPU upload actually ran.
     selection_hash: u64,
     /// The built selection's exact batch coverage (what a pick reads).
-    pick_batches: Vec<amplified_mesh::DetailBatch>,
+    pick_batches: Vec<amplified_mesh::DetailPickBatch>,
 }
 
 /// The camera-driven incremental rebuild worker of the amplified display
@@ -832,16 +833,25 @@ fn derived_pick_for_direction(
     cell: crate::world::CellId,
     direction: crate::world::spatial::UnitVector3,
     context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<(
+        &[amplified_mesh::DetailPickBatch],
+        &crate::view::AmplifiedSurfaceMesh,
+    )>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     if !state.field_state().layer_visibility().amplified && state.composite_layers().is_empty() {
         return None;
     }
-    let (level, reading) = amplified_mesh::picked_reading(context?, pick_batches?, direction)?;
-    if reading.cell != cell {
+    let (level, reading) = amplified_mesh::picked_reading(
+        context?,
+        pick_geometry?,
+        direction,
+        state.presentation_view_state(),
+    )?;
+    if reading.cell != cell && presentation.document().atlas().is_none() {
         return None;
     }
+    let cell = reading.cell;
     let document = presentation.document();
     let fractions = if let Some(atlas) = document.atlas() {
         atlas.snapshot().fields().ocean_fraction()
@@ -868,7 +878,10 @@ fn derived_pick_for_direction(
 fn derived_pick(
     state: &SphericalCanvasState,
     context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<(
+        &[amplified_mesh::DetailPickBatch],
+        &crate::view::AmplifiedSurfaceMesh,
+    )>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     let Some(crate::view::SelectedSurfaceEntity::Cell(cell)) =
@@ -881,7 +894,7 @@ fn derived_pick(
         cell,
         state.picked_direction()?,
         context,
-        pick_batches,
+        pick_geometry,
         presentation,
     )
 }
@@ -889,11 +902,14 @@ fn derived_pick(
 fn hover_derived_pick(
     state: &SphericalCanvasState,
     context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<(
+        &[amplified_mesh::DetailPickBatch],
+        &crate::view::AmplifiedSurfaceMesh,
+    )>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     let (cell, direction, _) = state.probed_cell()?;
-    derived_pick_for_direction(state, cell, direction, context, pick_batches, presentation)
+    derived_pick_for_direction(state, cell, direction, context, pick_geometry, presentation)
 }
 
 /// One successful open's one-shot rebuild intent; never persisted.
@@ -1033,7 +1049,7 @@ pub struct TemplateApp {
     formation_geometry: Option<FormationGeometrySlot>,
     amplified_mesh: Option<std::sync::Arc<crate::view::AmplifiedSurfaceMesh>>,
     /// Picking must use the installed mesh's batches, not the newest requested LOD.
-    amplified_pick_batches: Option<Vec<amplified_mesh::DetailBatch>>,
+    amplified_pick_batches: Option<Vec<amplified_mesh::DetailPickBatch>>,
     amplified_context: Option<std::sync::Arc<amplified_mesh::AmplifiedDetailContext>>,
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
@@ -3321,7 +3337,9 @@ impl TemplateApp {
                             let hover_pick = hover_derived_pick(
                                 &self.spherical_canvas_state,
                                 self.amplified_context.as_deref(),
-                                self.amplified_pick_batches.as_deref(),
+                                self.amplified_pick_batches
+                                    .as_deref()
+                                    .zip(self.amplified_mesh.as_deref()),
                                 presentation,
                             );
                             let mineral_layer = self.active_mineral_layer_arc();
@@ -4387,7 +4405,7 @@ impl eframe::App for TemplateApp {
                                                 if let Some(pick) = derived_pick(
                                                     &self.spherical_canvas_state,
                                                     self.amplified_context.as_deref(),
-                                                    self.amplified_pick_batches.as_deref(),
+                                                    self.amplified_pick_batches.as_deref().zip(self.amplified_mesh.as_deref()),
                                                     presentation,
                                                 ) {
                                                     match derived_pick_rows(presentation, &pick) {

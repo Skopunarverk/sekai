@@ -175,8 +175,8 @@ pub(crate) const L0_ELEVATION_LABEL: &str = "高程（来源格统计）";
 pub(crate) const L0_WATER_LABEL: &str = "海陆类别（来源格中心）";
 /// Inspector row: P5's published sub-cell ocean area fraction.
 pub(crate) const P5_OCEAN_AREA_FRACTION_LABEL: &str = "海洋面积分数（来源格积分）";
-pub(crate) const INITIALIZED_WATER_SURFACE_LABEL: &str = "初始化水面（当前叶片采样）";
-pub(crate) const INITIALIZED_WATER_DEPTH_LABEL: &str = "初始化水深（当前叶片采样）";
+pub(crate) const INITIALIZED_WATER_SURFACE_LABEL: &str = "初始化水面";
+pub(crate) const INITIALIZED_WATER_DEPTH_LABEL: &str = "显示水深（当前点）";
 
 /// Inspector row label of the elevation the display derives at level `level`.
 pub(crate) fn derived_elevation_label(level: u8) -> String {
@@ -488,6 +488,7 @@ pub(crate) const BIOME_WATER: &str = "水面，无陆地植被带";
 pub(crate) const UNRESOLVED_DETAIL_LABEL: &str = "尺度状态";
 pub(crate) const UNRESOLVED_DETAIL_BADGE: &str = "未解析细节";
 pub(crate) const UNRESOLVED_DETAIL_VALUE: &str = "未解析细节（细床水陆类别与来源真值格不同）";
+pub(crate) const ATLAS_DISPLAY_DETAIL_VALUE: &str = "未解析细节（当前显示层床面与水陆判定）";
 pub(crate) const DERIVED_MASK_EXCLUDED_LABEL: &str = "当前底图遮罩";
 pub(crate) const DERIVED_MASK_EXCLUDED_VALUE: &str =
     "该精细叶片为水面／陆地异质区，当前底图不覆盖此处";

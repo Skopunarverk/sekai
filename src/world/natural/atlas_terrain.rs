@@ -15,7 +15,6 @@ use super::{
     SurfaceWaterField, SurfaceWaterKind, CLIMATE_MONTH_COUNT, WATER_VOLUME_RELATIVE_TOLERANCE,
 };
 use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVector3};
-use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior, tectonics, and current runoff.
 /// Version 11 exposes overriding-plate `subduction_arc_influence` (strictly `SIDE_ARC`) and
@@ -753,32 +752,24 @@ impl AtlasTerrainSnapshot {
             .collect()
     }
 
-    /// Sample the center of a display leaf in its known source-cell fan.
-    /// `cell` supplies the published field identity. The bed and water use the point
-    /// sample in `direction`, with the same coverage errors as [`Self::sample_surface`].
-    pub(crate) fn sample_surface_in_cell(
-        &self,
-        cell: CellId,
-        direction: UnitVector3,
-    ) -> Result<AtlasSurfaceSample, TerrainError> {
-        let sample = self.fine.sample_located_surface(direction.components())?;
-        let corners = source_corners(&self.fine, sample.source_face);
-        Ok(self.classify_surface_sample(&sample, corners, cell.raw() as usize))
-    }
-
     /// Starts a reusable fine-surface sampling session for batched LOD or quadrature reads.
     pub(crate) fn fine_sampler(&self) -> civ_atlas_terrain::FineSurfaceSampler<'_> {
         self.fine.surface_sampler()
     }
 
-    /// Classify a located fine-surface sample inside `cell` using the same rule as picking.
-    pub(crate) fn classify_located_in_cell(
+    /// Returns the marine reachability and optional connected lake level at a fine-bed
+    /// sample's chart coordinates, independently of the bed height used for display.
+    pub(crate) fn display_water_candidates(
         &self,
-        cell: CellId,
         sample: &LocatedSurfaceSample,
-    ) -> AtlasSurfaceSample {
-        let corners = source_corners(&self.fine, sample.source_face);
-        self.classify_surface_sample(sample, corners, cell.raw() as usize)
+    ) -> (bool, Option<f64>) {
+        let water = &self.site_water;
+        let marine = water.coast.is_marine(sample.source_face, sample.weights);
+        let lake_surface = water
+            .lakes
+            .lake_at(sample.source_face, sample.weights)
+            .map(|lake| water.lake_surfaces[lake]);
+        (marine, lake_surface)
     }
 
     fn bind_surface_sample(

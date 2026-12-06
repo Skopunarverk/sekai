@@ -8,12 +8,13 @@ use super::overlay::{
     GpuMapOverlayInstance, PreparedGlobeOverlayInstances, PreparedMapOverlayInstances,
 };
 use crate::view::{
-    DisplayRevision, GlobeCamera, HumanGlobeMarker, HumanGlobeRoadSegment, HumanMapMarker,
-    HumanMapRoadSegment, LinearRgba, MapCamera, MapScreenTransform, OwnedViewDiagnostic,
-    PreparedFieldKind, PreparedFieldLayers, PreparedGlobeMesh, PreparedProjectedMap,
-    PreparedSphericalOverlay, SphericalLayerVisibility, SphericalPresentationSource,
-    VectorAnimationUniform, DIAGNOSTIC_ERROR_COLOR, DIAGNOSTIC_INFO_COLOR,
-    DIAGNOSTIC_WARNING_COLOR,
+    built_in_palette, AtlasDisplayVertex, DisplayRevision, GlobeCamera, HumanGlobeMarker,
+    HumanGlobeRoadSegment, HumanMapMarker, HumanMapRoadSegment, LinearRgba, MapCamera,
+    MapScreenTransform, OwnedViewDiagnostic, PaletteId, PreparedFieldKind, PreparedFieldLayers,
+    PreparedGlobeMesh, PreparedProjectedMap, PreparedSphericalOverlay, SphericalLayerVisibility,
+    SphericalPresentationSource, VectorAnimationUniform, DIAGNOSTIC_ERROR_COLOR,
+    DIAGNOSTIC_INFO_COLOR, DIAGNOSTIC_WARNING_COLOR, HYPSOMETRIC_DISPLAY_RADIUS_M,
+    LAKE_WATER_COLOR,
 };
 
 const MIN_BUFFER_BYTES: u64 = 16;
@@ -252,6 +253,7 @@ struct GpuAmplifiedMapVertex {
     color: [u8; 4],
     dry_source: u32,
     owner_cell: u32,
+    atlas: AtlasDisplayVertex,
 }
 
 /// One amplified globe vertex: unit direction plus pre-lit sRGB color.
@@ -262,6 +264,7 @@ struct GpuAmplifiedGlobeVertex {
     color: [u8; 4],
     dry_source: u32,
     owner_cell: u32,
+    atlas: AtlasDisplayVertex,
 }
 
 #[repr(C)]
@@ -289,7 +292,9 @@ pub(super) struct SphericalFrameUniform {
     fill_visible: u32,
     overlay_visible: u32,
     amplified_mode: u32,
-    _padding: u32,
+    hypsometric_len: u32,
+    hypsometric_inv_span: f32,
+    _padding: [u32; 3],
     /// The camera-relative transform for rebased detail geometry: the same
     /// scale columns as `transform` with the rebase anchor folded into the
     /// translation in f64, so the f32 cancellation of deep zooms vanishes.
@@ -579,7 +584,9 @@ impl SphericalFrameUniform {
             fill_visible: u32::from(visibility.fill),
             overlay_visible: u32::from(visibility.overlay),
             amplified_mode,
-            _padding: 0,
+            hypsometric_len: built_in_palette(PaletteId::Hypsometric).len() as u32,
+            hypsometric_inv_span: (2.0 * HYPSOMETRIC_DISPLAY_RADIUS_M).recip(),
+            _padding: [0; 3],
             detail_transform,
         })
     }
@@ -1332,28 +1339,28 @@ impl SphericalFieldRenderer {
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
-            "vs_map_amplified",
+            "fs_amplified",
         );
         let amplified_globe_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
-            "vs_globe_amplified",
+            "fs_amplified",
         );
         let amplified_map_composite_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
-            "vs_map_amplified_composite",
+            "fs_amplified_composite",
         );
         let amplified_globe_composite_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
-            "vs_globe_amplified_composite",
+            "fs_amplified_composite",
         );
         let globe_overlay_pipeline = create_overlay_pipeline(
             device,
@@ -1939,6 +1946,7 @@ impl SphericalFieldRenderer {
                 color: vertex.color,
                 dry_source: vertex.dry_source,
                 owner_cell: vertex.owner_cell,
+                atlas: vertex.atlas,
             })
             .collect();
         (
@@ -1978,6 +1986,7 @@ impl SphericalFieldRenderer {
                     (direction[2] - anchor[2]) as f32,
                 ],
                 color: *color,
+                atlas: mesh.atlas_vertex(i),
             })
             .collect();
         (
@@ -2839,7 +2848,7 @@ impl BufferSizes {
                 "diagnostics",
             )?,
             palette: checked_buffer_bytes::<[f32; 4]>(
-                packet.layers().fill_palette().len().checked_add(3).ok_or(
+                combined_palette_len(packet.layers().fill_palette().len()).ok_or(
                     SphericalRenderError::IntegerOverflow {
                         context: "combined palette length",
                     },
@@ -3035,26 +3044,31 @@ fn combined_palette(
     base: &[LinearRgba],
     encode_chart_colors: bool,
 ) -> Result<Vec<[f32; 4]>, SphericalRenderError> {
-    let capacity = base
-        .len()
-        .checked_add(3)
-        .ok_or(SphericalRenderError::IntegerOverflow {
+    let capacity =
+        combined_palette_len(base.len()).ok_or(SphericalRenderError::IntegerOverflow {
             context: "combined palette length",
         })?;
     let mut combined = Vec::with_capacity(capacity);
     // Native egui commonly paints to a non-sRGB attachment. Encode chart swatches
     // once on upload when the target cannot perform the transfer function.
-    combined.extend(base.iter().map(|color| {
+    let swatch = |color: &LinearRgba| {
         if encode_chart_colors {
             encode_rgb_for_non_srgb_target(color.components())
         } else {
             color.components()
         }
-    }));
+    };
+    combined.extend(base.iter().map(swatch));
     combined.push(DIAGNOSTIC_INFO_COLOR.components());
     combined.push(DIAGNOSTIC_WARNING_COLOR.components());
     combined.push(DIAGNOSTIC_ERROR_COLOR.components());
+    combined.extend(built_in_palette(PaletteId::Hypsometric).iter().map(swatch));
+    combined.push(swatch(&LAKE_WATER_COLOR));
     Ok(combined)
+}
+
+fn combined_palette_len(base_len: usize) -> Option<usize> {
+    base_len.checked_add(3 + built_in_palette(PaletteId::Hypsometric).len() + 1)
 }
 
 fn checked_buffer_bytes<T>(
@@ -3227,9 +3241,9 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Spherical Fill Bind Group Layout"),
         entries: &[
-            storage_layout_entry(0),
-            storage_layout_entry(1),
-            storage_layout_entry(2),
+            storage_layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            storage_layout_entry(1, wgpu::ShaderStages::VERTEX),
+            storage_layout_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -3240,15 +3254,18 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
-            storage_layout_entry(4),
+            storage_layout_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
         ],
     })
 }
 
-fn storage_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn storage_layout_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX,
+        visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -3320,7 +3337,7 @@ fn create_amplified_pipeline(
     target_format: wgpu::TextureFormat,
     bind_group_layout: &wgpu::BindGroupLayout,
     mode: SphericalRenderMode,
-    entry_point: &'static str,
+    fragment_entry: &'static str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Spherical Amplified Shader"),
@@ -3333,22 +3350,22 @@ fn create_amplified_pipeline(
         bind_group_layouts: &[bind_group_layout],
         push_constant_ranges: &[],
     });
-    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
-        wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
-    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
-    let (label, array_stride, attributes, cull_mode) = match mode {
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32];
+    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32];
+    let (label, array_stride, attributes, cull_mode, vertex_entry) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Amplified Map Pipeline",
             std::mem::size_of::<GpuAmplifiedMapVertex>() as u64,
             &MAP_ATTRIBUTES[..],
             None,
+            "vs_map_amplified",
         ),
         SphericalRenderMode::Globe => (
             "Spherical Amplified Globe Pipeline",
             std::mem::size_of::<GpuAmplifiedGlobeVertex>() as u64,
             &GLOBE_ATTRIBUTES[..],
             Some(wgpu::Face::Back),
+            "vs_globe_amplified",
         ),
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3356,7 +3373,7 @@ fn create_amplified_pipeline(
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some(entry_point),
+            entry_point: Some(vertex_entry),
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -3366,7 +3383,7 @@ fn create_amplified_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_amplified"),
+            entry_point: Some(fragment_entry),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -3724,7 +3741,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuGlobeVertex>(), 16);
         assert_eq!(std::mem::size_of::<GpuMapOverlayInstance>(), 48);
         assert_eq!(std::mem::size_of::<GpuGlobeOverlayInstance>(), 64);
-        assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 192);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 40);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedGlobeVertex>(), 44);
+        assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 208);
     }
 
     #[test]

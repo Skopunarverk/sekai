@@ -14,7 +14,11 @@ struct SphericalFrameUniform {
     fill_visible: u32,
     overlay_visible: u32,
     amplified_mode: u32,
-    _padding: u32,
+    hypsometric_len: u32,
+    hypsometric_inv_span: f32,
+    _padding_a: u32,
+    _padding_b: u32,
+    _padding_c: u32,
     // The camera-relative transform for rebased detail geometry (amplified
     // subdivision and rivers): identical scale columns, translation folded
     // with the rebase anchor in f64 on the CPU, so deep zooms stay crisp.
@@ -28,9 +32,12 @@ struct VertexOutput {
 
 struct AmplifiedOutput {
     @builtin(position) position: vec4<f32>,
-    // Flat interpolation reads the provoking vertex, so every subdivision
-    // triangle renders as one solid patch like the cell view's units.
+    // Formation retains the leaf's pre-lit, flat color. Atlas uses the
+    // interpolated bed, hillshade and two basin coverage masks.
     @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) source: vec2<u32>,
+    @location(2) terrain: vec4<f32>,
+    @location(3) @interpolate(flat) lake_surface_m: f32,
 }
 
 struct OverlayOutput {
@@ -79,6 +86,13 @@ fn sample_palette(t: f32) -> vec4<f32> {
     let lower = u32(floor(scaled));
     let upper = min(lower + 1u, frame.palette_len - 1u);
     return mix(fill_palette[lower], fill_palette[upper], scaled - f32(lower));
+}
+
+fn palette_range(offset: u32, len: u32, t: f32) -> vec4<f32> {
+    let scaled = clamp(t, 0.0, 1.0) * f32(len - 1u);
+    let lower = u32(floor(scaled));
+    let upper = min(lower + 1u, len - 1u);
+    return mix(fill_palette[offset + lower], fill_palette[offset + upper], scaled - f32(lower));
 }
 
 fn decode_fill_color(cell: u32) -> vec4<f32> {
@@ -190,17 +204,32 @@ fn decode_amplified_composite(dry_source: u32, owner_cell: u32) -> vec4<f32> {
     return composite_colors[owner_cell * 4u + 1u];
 }
 
+fn amplified_vertex(
+    position: vec4<f32>,
+    color: vec4<f32>,
+    source: vec2<u32>,
+    terrain: vec4<f32>,
+    lake_surface_m: f32,
+) -> AmplifiedOutput {
+    var output: AmplifiedOutput;
+    output.position = frame.detail_transform * position;
+    output.color = color;
+    output.source = source;
+    output.terrain = terrain;
+    output.lake_surface_m = lake_surface_m;
+    return output;
+}
+
 @vertex
 fn vs_map_amplified(
     @location(0) position: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) dry_source: u32,
     @location(3) owner_cell: u32,
+    @location(4) terrain: vec4<f32>,
+    @location(5) lake_surface_m: f32,
 ) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = leaf_color(color, dry_source, owner_cell);
-    return output;
+    return amplified_vertex(vec4<f32>(position, 0.0, 1.0), color, vec2(dry_source, owner_cell), terrain, lake_surface_m);
 }
 
 @vertex
@@ -209,42 +238,66 @@ fn vs_globe_amplified(
     @location(1) color: vec4<f32>,
     @location(2) dry_source: u32,
     @location(3) owner_cell: u32,
+    @location(4) terrain: vec4<f32>,
+    @location(5) lake_surface_m: f32,
 ) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 1.0);
-    output.color = leaf_color(color, dry_source, owner_cell);
-    return output;
+    return amplified_vertex(vec4<f32>(position, 1.0), color, vec2(dry_source, owner_cell), terrain, lake_surface_m);
 }
 
-@vertex
-fn vs_map_amplified_composite(
-    @location(0) position: vec2<f32>,
-    @location(1) _color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
-) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = decode_amplified_composite(dry_source, owner_cell);
-    return output;
+// Edge widths come from raster derivatives. A locally constant plane or mask
+// keeps the strict point rule used by the inspector.
+fn edge_coverage(signed_distance: f32, width: f32) -> f32 {
+    if width == 0.0 {
+        return select(0.0, 1.0, signed_distance > 0.0);
+    }
+    return smoothstep(-0.5 * width, 0.5 * width, signed_distance);
 }
 
-@vertex
-fn vs_globe_amplified_composite(
-    @location(0) position: vec3<f32>,
-    @location(1) _color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
-) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 1.0);
-    output.color = decode_amplified_composite(dry_source, owner_cell);
-    return output;
+fn water_coverage(input: AmplifiedOutput) -> vec2<f32> {
+    let widths = fwidth(input.terrain);
+    let bed_m = input.terrain.x;
+    let marine = edge_coverage(input.terrain.z - 0.5, widths.z);
+    let lake = edge_coverage(input.terrain.w - 0.5, widths.w);
+    return vec2(
+        min(marine, edge_coverage(-bed_m, widths.x)),
+        min(lake, edge_coverage(input.lake_surface_m - bed_m, widths.x)),
+    );
 }
 
 @fragment
 fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
-    return input.color;
+    let wet = water_coverage(input);
+    let hillshade = input.terrain.y;
+    if hillshade == 0.0 {
+        return leaf_color(input.color, input.source.x, input.source.y);
+    }
+    let radius_t = 0.5 + input.terrain.x * frame.hypsometric_inv_span;
+    let offset = frame.diagnostic_error_index + 1u;
+    let len = frame.hypsometric_len;
+    let ocean_max = 0.5 - 1.0 / f32(len - 1u);
+    var ocean = palette_range(offset, len, min(radius_t, ocean_max));
+    var land = palette_range(offset, len, max(radius_t, 0.5));
+    var shade = hillshade;
+    if frame.amplified_mode == 2u {
+        land = decode_fill_color(input.source.y);
+        shade = mix(1.0, hillshade, 0.45);
+    }
+    if frame.amplified_mode == 3u {
+        ocean = decode_fill_color(input.source.y);
+    }
+    let dry = vec4(land.rgb * shade, land.a);
+    return mix(mix(dry, fill_palette[offset + len], wet.y), ocean, wet.x);
+}
+
+@fragment
+fn fs_amplified_composite(input: AmplifiedOutput) -> @location(0) vec4<f32> {
+    let wet = water_coverage(input);
+    if input.terrain.y == 0.0 {
+        return decode_amplified_composite(input.source.x, input.source.y);
+    }
+    let offset = input.source.y * 4u;
+    return mix(mix(composite_colors[offset], composite_colors[offset + 2u], wet.y),
+        composite_colors[offset + 1u], wet.x);
 }
 
 fn clipped_overlay(color: vec4<f32>, kind: u32) -> OverlayOutput {

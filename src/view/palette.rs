@@ -896,7 +896,8 @@ const LAND_OCEAN: [LinearRgba; 2] = [
 
 /// Published lakes are drawn lighter than the ocean so inland water reads as
 /// its own hydrology class, the usual atlas distinction between lakes and sea.
-const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.162, 0.292, 0.392, 1.0);
+/// Inland waters share one swatch across the cell and continuous-bed renderers.
+pub(crate) const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.162, 0.292, 0.392, 1.0);
 
 /// Linear-light color for an informational diagnostic.
 pub const DIAGNOSTIC_INFO_COLOR: LinearRgba = LinearRgba::new(0.130, 0.430, 0.720, 1.0);

@@ -5612,7 +5612,7 @@ pub struct SphericalDerivedPick {
     pub elevation_m: f32,
     /// The drawn leaf's fine-shoreline water class.
     pub water: SurfaceWaterKind,
-    /// Initialized Atlas water surface and depth at the drawn leaf sample, when wet.
+    /// Initialized Atlas water surface and its depth over the displayed bed, when wet.
     pub initialized_water_m: Option<(f64, f64)>,
     /// P5's published sub-cell ocean area fraction of the cell.
     pub ocean_area_fraction: f32,
@@ -5732,7 +5732,12 @@ pub fn derived_pick_rows(
             format!("{depth:.precision$} {unit}"),
         ));
     }
-    if pick.water != l0_water {
+    if presentation.document().atlas().is_some() {
+        rows.push((
+            super::field::localization::UNRESOLVED_DETAIL_LABEL.into(),
+            super::field::localization::ATLAS_DISPLAY_DETAIL_VALUE.into(),
+        ));
+    } else if pick.water != l0_water {
         rows.push((
             super::field::localization::UNRESOLVED_DETAIL_LABEL.into(),
             super::field::localization::UNRESOLVED_DETAIL_VALUE.into(),
