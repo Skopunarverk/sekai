@@ -3,7 +3,7 @@
 use civ_atlas_terrain::LocatedSurfaceSample;
 use noise::{NoiseFn, Perlin};
 
-use crate::world::natural::{atlas_terrain::source_corners, AtlasTerrainSnapshot};
+use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::spatial::dot;
 
 const LAMBDA_START_M: f64 = 8_000.0;
@@ -45,7 +45,7 @@ impl AtlasMicroDetail {
         &self,
         snapshot: &AtlasTerrainSnapshot,
         direction: [f64; 3],
-        located: &LocatedSurfaceSample,
+        (located, sites): (&LocatedSurfaceSample, [usize; 3]),
         leaf_edge_m: f64,
         (marine, lake): (bool, Option<f64>),
     ) -> f64 {
@@ -57,7 +57,6 @@ impl AtlasMicroDetail {
         {
             return macro_bed;
         }
-        let sites = source_corners(snapshot.fine_terrain(), located.source_face);
         let relief = dot(sites.map(|site| self.relief[site]), located.weights);
         // Adjacent dry-side points share the shore texture where the source chart
         // touches a lake site. Only the connected candidate can supply water.
@@ -130,7 +129,7 @@ impl AtlasMicroDetail {
                 let radial = dot(vector, direction);
                 // Tangent-plane shift by a fraction of one wavelength.
                 // Its absolute distance halves with each successive octave.
-                warp = std::array::from_fn(|i| 0.125 * shore * (vector[i] - radial * direction[i]));
+                warp = std::array::from_fn(|i| 0.32 * shore * (vector[i] - radial * direction[i]));
             }
             let mut wavelength = start;
             let mut amplitude = start * slope * gain;

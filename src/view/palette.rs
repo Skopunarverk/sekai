@@ -80,6 +80,9 @@ pub(crate) const SITE_REQUESTED_FOOTPRINT_SRGB: [u8; 3] = [255, 255, 255];
 pub const FROST_ISOLINE_LINEAR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
 /// Linear-space color for 1,500 m / 3,000 m highland elevation contours (subtle warm sepia).
 pub const ELEVATION_CONTOUR_LINEAR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
+pub(crate) const FROST_ISOLINE_WIDTH_PX: f32 = 1.75;
+pub(crate) const ELEVATION_CONTOUR_WIDTH_PX: f32 = 1.05;
+pub(crate) const ELEVATION_CONTOUR_LEVELS_M: [f32; 2] = [1_500.0, 3_000.0];
 
 /// Linear-space fill color for M1 mountain-pass diamond markers (warm amber-gold, high legibility).
 pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];

@@ -21,6 +21,7 @@ pub struct SphericalPaintCallback {
     coastlines_visible: bool,
     rivers_visible: Option<bool>,
     isolines_visible: bool,
+    annual_frost: bool,
     roads_visible: bool,
     settlements_visible: bool,
     passes_visible: bool,
@@ -49,6 +50,7 @@ impl SphericalPaintCallback {
             coastlines_visible: true,
             rivers_visible: None,
             isolines_visible: false,
+            annual_frost: true,
             roads_visible: false,
             settlements_visible: false,
             passes_visible: false,
@@ -83,6 +85,12 @@ impl SphericalPaintCallback {
     /// Toggles cartographic isolines (0 °C frost isotherm and elevation contours).
     pub fn with_isolines_visible(mut self, visible: bool) -> Self {
         self.isolines_visible = visible;
+        self
+    }
+
+    /// Shows the Atlas annual isotherm when the canvas represents the full year.
+    pub(crate) fn with_annual_frost(mut self, annual: bool) -> Self {
+        self.annual_frost = annual;
         self
     }
 
@@ -159,7 +167,14 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
             self.settlements_visible,
             self.passes_visible,
         );
-        let result = uniform.and_then(|uniform| renderer.prepare_frame(queue, self.mode, &uniform));
+        let result = uniform.and_then(|uniform| {
+            let uniform = uniform.with_atlas_lines(
+                self.coastlines_visible,
+                self.isolines_visible,
+                self.annual_frost,
+            );
+            renderer.prepare_frame(queue, self.mode, &uniform)
+        });
         match result {
             Ok(generation) => self
                 .prepared_generation

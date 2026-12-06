@@ -1357,6 +1357,54 @@ pub(crate) struct AtlasDisplayVertex {
     pub(crate) marine: f32,
     pub(crate) lake: f32,
     pub(crate) lake_surface_m: f32,
+    pub(crate) source: AtlasSiteSample,
+    pub(crate) elev_delta_m: f32,
+    pub(crate) annual_temp_c: f32,
+    pub(crate) categories: AtlasDisplayCategories,
+}
+
+/// Sparse weights on an Atlas source Delaunay face. The last weight is implicit.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasSiteSample {
+    pub(crate) cells: [u32; 3],
+    pub(crate) weights: [f32; 2],
+}
+
+/// The far end of a cut edge and its share of the projected seam vertex.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasSeamSample {
+    pub(crate) source: AtlasSiteSample,
+    pub(crate) fraction: f32,
+}
+
+/// One packed GPU word with the Whittaker–Ricklefs and Köppen categories.
+#[repr(transparent)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasDisplayCategories(u32);
+
+impl AtlasDisplayCategories {
+    pub(crate) fn new(biome: u32, koppen: u32) -> Self {
+        Self(biome | (koppen << 8))
+    }
+
+    pub(crate) fn biome(self) -> u32 {
+        self.0 & 0xff
+    }
+
+    pub(crate) fn koppen(self) -> u32 {
+        self.0 >> 8
+    }
+
+    /// Takes the majority of the three corners, with the first corner breaking ties.
+    pub(crate) fn leaf([a, b, c]: [Self; 3]) -> Self {
+        let majority = |a, b, c| if b == c { b } else { a };
+        Self::new(
+            majority(a.biome(), b.biome(), c.biome()),
+            majority(a.koppen(), b.koppen(), c.koppen()),
+        )
+    }
 }
 
 impl AtlasDisplayVertex {
@@ -1371,7 +1419,9 @@ impl AtlasDisplayVertex {
             hillshade: blend(|v| v.hillshade),
             marine: blend(|v| v.marine),
             lake: blend(|v| v.lake),
-            lake_surface_m: vertices[0].lake_surface_m,
+            elev_delta_m: blend(|v| v.elev_delta_m),
+            annual_temp_c: blend(|v| v.annual_temp_c),
+            ..vertices[0]
         }
     }
 }
@@ -1449,6 +1499,10 @@ impl AmplifiedSurfaceMesh {
         } else {
             self.atlas[index]
         }
+    }
+
+    pub(crate) fn has_atlas_vertices(&self) -> bool {
+        !self.atlas.is_empty()
     }
 
     /// Returns the pre-lit sRGB vertex colors.
@@ -1573,6 +1627,7 @@ pub struct AmplifiedMapVertex {
     /// The pre-lit sRGB color carried over from the direction-domain vertex.
     pub color: [u8; 4],
     pub(crate) atlas: AtlasDisplayVertex,
+    pub(crate) seam: AtlasSeamSample,
 }
 
 /// Projects the amplified mesh for one map view.
@@ -1605,6 +1660,7 @@ pub fn project_amplified_map(
             position: project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]),
             color: *color,
             atlas: mesh.atlas_vertex(i),
+            seam: AtlasSeamSample::default(),
         })
         .collect();
     // The triangle pass runs in order-preserving parallel chunks: plain
@@ -1801,15 +1857,26 @@ fn append_seam_cut_triangle(
         let base = SEAM_LOCAL_FLAG | vertices.len() as u32;
         let atlas = corners.map(|index| mesh.atlas_vertex(index as usize));
         for (point, direction) in &projected {
+            let weights = spherical_triangle_weights(directions, *direction);
+            let mut attributes = AtlasDisplayVertex::interpolate(atlas, weights);
+            // A seam intersection lies on a source leaf edge. Keep both Delaunay
+            // stencils when the edge endpoints came from different source faces.
+            let opposite = (0..3)
+                .min_by(|&a, &b| weights[a].total_cmp(&weights[b]))
+                .expect("three corners");
+            let a = (opposite + 1) % 3;
+            let b = (opposite + 2) % 3;
+            attributes.source = atlas[a].source;
             vertices.push(AmplifiedMapVertex {
                 position: [point.x(), point.y()],
                 color: flat_color,
                 dry_source: mesh.dry_sources[corners[0] as usize],
                 owner_cell: mesh.owner_cells[corners[0] as usize],
-                atlas: AtlasDisplayVertex::interpolate(
-                    atlas,
-                    spherical_triangle_weights(directions, *direction),
-                ),
+                atlas: attributes,
+                seam: AtlasSeamSample {
+                    source: atlas[b].source,
+                    fraction: weights[b] / (weights[a] + weights[b]),
+                },
             });
         }
         for corner in 1..projected.len() - 1 {

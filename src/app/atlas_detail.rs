@@ -6,10 +6,35 @@ use crate::generators::natural::{
     interior_margin, subdivision_children, HierarchicalEvaluator, HierarchicalPath,
     LocatedPrimitive, HIERARCHICAL_PATH_DEPTH_MAX,
 };
-use crate::view::{AtlasDisplayVertex, SphericalEntityLocator};
-use crate::world::natural::AtlasTerrainSnapshot;
+use crate::view::{
+    AtlasDisplayCategories, AtlasDisplayVertex, AtlasSiteSample, SphericalEntityLocator,
+};
+use crate::world::natural::{
+    atlas_terrain::source_corners,
+    biome::{classify_koppen_peel_2007, classify_whittaker},
+    climatological_annual_total_mm, climatological_monthly_mean, AtlasTerrainSnapshot,
+    CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
+};
 use crate::world::{natural::SurfaceWaterKind, spatial::UnitVector3, CellId};
 use std::sync::{Arc, RwLock};
+
+#[cfg(test)]
+mod climate_tests {
+    use super::*;
+
+    #[test]
+    fn downscaled_biome_and_koppen_cool_with_the_display_bed() {
+        let climate = AtlasDisplayClimate::from_fields(&[0.0], &[[23.0; CLIMATE_MONTH_COUNT]]);
+        let rain = [[6.0; CLIMATE_MONTH_COUNT]];
+        let lowland = climate.at([0; 3], [1.0, 0.0], 0.0, 0.2, &rain);
+        let summit = climate.at([0; 3], [1.0, 0.0], 1_000.0, 0.2, &rain);
+        assert_eq!(lowland.annual_temp_c - summit.annual_temp_c, 6.5);
+        assert_eq!(summit.elev_delta_m, 1_000.0);
+        assert_ne!(lowland.categories.biome(), summit.categories.biome());
+        assert_eq!(lowland.categories.koppen(), 1);
+        assert_eq!(summit.categories.koppen(), 9);
+    }
+}
 
 pub(super) fn checked_sector_count(count: usize) -> Result<u8, String> {
     u8::try_from(count).map_err(|_| "Atlas display sector limit exceeded".into())
@@ -46,6 +71,7 @@ pub(super) struct DetailReading {
     pub dry_source: Option<CellId>,
     pub water: SurfaceWaterKind,
     pub initialized_water_m: Option<(f64, f64)>,
+    pub display_climate: Option<(AtlasDisplayCategories, f32)>,
 }
 
 impl DetailReading {
@@ -69,6 +95,8 @@ impl DetailReading {
             },
             water,
             initialized_water_m: level.map(|surface| (surface, surface - f64::from(sample.bed_m))),
+            display_climate: (water == SurfaceWaterKind::DryLand)
+                .then_some((sample.categories, sample.annual_temp_c)),
         }
     }
 }
@@ -83,8 +111,80 @@ impl From<crate::generators::natural::DerivedReading> for DetailReading {
             },
             water: reading.water,
             initialized_water_m: None,
+            display_climate: None,
         }
     }
+}
+
+struct SeaLevelClimateSite {
+    dry_elev_m: f32,
+    temp_at_sea_level_c: [f32; CLIMATE_MONTH_COUNT],
+}
+
+struct AtlasDisplayClimate {
+    sites: Vec<SeaLevelClimateSite>,
+}
+
+impl AtlasDisplayClimate {
+    fn from_fields(beds_m: &[f32], temperature: &[[f32; CLIMATE_MONTH_COUNT]]) -> Self {
+        let lapse_rate = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M as f32;
+        let sites = beds_m
+            .iter()
+            .zip(temperature)
+            .map(|(bed, temp)| {
+                let dry_elev_m = bed.max(0.0);
+                SeaLevelClimateSite {
+                    dry_elev_m,
+                    temp_at_sea_level_c: temp.map(|t| t + lapse_rate * dry_elev_m),
+                }
+            })
+            .collect();
+        Self { sites }
+    }
+
+    fn at(
+        &self,
+        cells: [usize; 3],
+        weights: [f32; 2],
+        bed_m: f32,
+        latitude_rad: f64,
+        precipitation: &[[f32; CLIMATE_MONTH_COUNT]],
+    ) -> AtlasDisplayVertex {
+        let [a, b] = weights;
+        let c = 1.0 - a - b;
+        let interpolate = |[v0, v1, v2]: [f32; 3]| a * v0 + b * v1 + c * v2;
+        let dry_elev_m = bed_m.max(0.0);
+        let local_correction = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M as f32 * dry_elev_m;
+        let sites = cells.map(|cell| &self.sites[cell]);
+        let rain = cells.map(|cell| &precipitation[cell]);
+        let temperature = std::array::from_fn(|month| {
+            interpolate(sites.map(|site| site.temp_at_sea_level_c[month])) - local_correction
+        });
+        let rain = std::array::from_fn(|month| interpolate(rain.map(|site| site[month])));
+        let annual_temp_c = climatological_monthly_mean(&temperature);
+        let (biome, _) = classify_whittaker(
+            f64::from(annual_temp_c),
+            climatological_annual_total_mm(&rain),
+        );
+        let koppen = classify_koppen_peel_2007(false, latitude_rad, &temperature, &rain);
+        AtlasDisplayVertex {
+            bed_m,
+            source: AtlasSiteSample {
+                cells: cells.map(|cell| cell as u32),
+                weights,
+            },
+            elev_delta_m: dry_elev_m - interpolate(sites.map(|site| site.dry_elev_m)),
+            annual_temp_c,
+            categories: AtlasDisplayCategories::new(biome, koppen),
+            ..AtlasDisplayVertex::default()
+        }
+    }
+}
+
+/// Per-world tables shared by the Atlas detail batch workers.
+pub(super) struct AtlasDetailValues {
+    micro_detail: AtlasMicroDetail,
+    climate: AtlasDisplayClimate,
 }
 
 /// Maximum Atlas river subdivision tier cached per reach (`0` = global, `2` = fine zoom).
@@ -202,7 +302,7 @@ pub(super) enum DetailEvaluator {
         caps: Vec<f64>,
         rivers: AtlasRiverPaths,
         lake_canonical: Vec<u32>,
-        micro_detail: Box<AtlasMicroDetail>,
+        values: Box<AtlasDetailValues>,
     },
 }
 
@@ -224,17 +324,25 @@ impl DetailEvaluator {
         let caps = source_cell_caps(surface);
         let rivers = AtlasRiverPaths::new(&document);
         let lake_canonical = document.snapshot().lake_canonical_cells();
-        let micro_detail = Box::new(AtlasMicroDetail::new(
-            document.snapshot(),
-            document.source_cell_spacing_m(),
-        ));
+        let snapshot = document.snapshot();
+        let values = Box::new(AtlasDetailValues {
+            micro_detail: AtlasMicroDetail::new(snapshot, document.source_cell_spacing_m()),
+            climate: AtlasDisplayClimate::from_fields(
+                snapshot.fields().bed_elevation_m(),
+                snapshot
+                    .climate()
+                    .fields()
+                    .monthly_air_temperature_c()
+                    .values(),
+            ),
+        });
         Ok(Self::Atlas {
             document,
             locator,
             caps,
             rivers,
             lake_canonical,
-            micro_detail,
+            values,
         })
     }
 
@@ -341,25 +449,37 @@ impl DetailEvaluator {
     }
     pub(super) fn atlas_vertex(
         snapshot: &AtlasTerrainSnapshot,
-        micro_detail: &AtlasMicroDetail,
+        values: &AtlasDetailValues,
         sampler: &mut civ_atlas_terrain::FineSurfaceSampler<'_>,
         direction: [f64; 3],
         leaf_edge_m: f64,
     ) -> Option<AtlasDisplayVertex> {
         let located = sampler.located_surface(direction).ok()?;
         let water = snapshot.display_water_candidates(&located);
+        let cells = source_corners(snapshot.fine_terrain(), located.source_face);
+        let bed_m = values.micro_detail.display_bed_elevation_m(
+            snapshot,
+            direction,
+            (&located, cells),
+            leaf_edge_m,
+            water,
+        ) as f32;
+        let [a, b, _] = located.weights;
         Some(AtlasDisplayVertex {
-            bed_m: micro_detail.display_bed_elevation_m(
-                snapshot,
-                direction,
-                &located,
-                leaf_edge_m,
-                water,
-            ) as f32,
             marine: f32::from(water.0),
             lake: f32::from(water.1.is_some()),
             lake_surface_m: water.1.unwrap_or_default() as f32,
-            hillshade: 0.0,
+            ..values.climate.at(
+                cells,
+                [a as f32, b as f32],
+                bed_m,
+                direction[2].asin(),
+                snapshot
+                    .climate()
+                    .fields()
+                    .monthly_precipitation_mm_day()
+                    .values(),
+            )
         })
     }
 

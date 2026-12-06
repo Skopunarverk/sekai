@@ -1,6 +1,6 @@
 //! Renderer-neutral field selection state and prepared data for spherical presentation.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -1339,6 +1339,54 @@ pub struct SphericalLayerVisibility {
     pub amplified: bool,
 }
 
+/// Surface domain of an amplified thematic fill.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmplifiedFill {
+    Elevation = 1,
+    Land = 2,
+    Ocean = 3,
+    Global = 4,
+}
+
+impl AmplifiedFill {
+    pub(crate) fn of(id: &FieldId) -> Self {
+        use crate::world::human::{habitability_field_id, land_route_cost_field_id};
+        use crate::world::natural as fields;
+
+        static DOMAINS: LazyLock<[(FieldId, AmplifiedFill); 15]> = LazyLock::new(|| {
+            use AmplifiedFill::{Elevation, Land, Ocean};
+            [
+                (fields::surface_elevation_m_field_id(), Elevation),
+                (fields::circulation_sst_zonal_anomaly_c_field_id(), Ocean),
+                (
+                    fields::circulation_sea_surface_height_anomaly_m_field_id(),
+                    Ocean,
+                ),
+                (fields::potential_biome_field_id(), Land),
+                (fields::circulation_koppen_climate_field_id(), Land),
+                (fields::circulation_aridity_index_field_id(), Land),
+                (fields::circulation_budyko_runoff_mm_field_id(), Land),
+                (
+                    fields::circulation_annual_orographic_precipitation_mm_field_id(),
+                    Land,
+                ),
+                (fields::surface_terrain_slope_deg_field_id(), Land),
+                (fields::annual_local_runoff_mm_field_id(), Land),
+                (fields::mean_annual_discharge_m3_s_field_id(), Land),
+                (fields::drainage_area_km2_field_id(), Land),
+                (fields::metallic_mineral_potential_field_id(), Land),
+                (habitability_field_id(), Land),
+                (land_route_cost_field_id(), Land),
+            ]
+        });
+        DOMAINS
+            .iter()
+            .find(|(field, _)| field == id)
+            .map_or(Self::Global, |(_, domain)| *domain)
+    }
+}
+
 impl Default for SphericalLayerVisibility {
     fn default() -> Self {
         Self {
@@ -1452,6 +1500,21 @@ impl SphericalFieldDisplayState {
             fill: self.fill_visible,
             overlay: self.overlay_visible,
             amplified,
+        }
+    }
+
+    /// All Atlas scalar fields can use the published fine display mesh.
+    pub(crate) fn atlas_layer_visibility(
+        &self,
+        kind: PreparedFieldKind,
+    ) -> SphericalLayerVisibility {
+        match kind {
+            PreparedFieldKind::Scalar => SphericalLayerVisibility {
+                fill: self.fill_visible,
+                overlay: self.overlay_visible,
+                amplified: self.fill_visible && self.fill_field.is_some(),
+            },
+            PreparedFieldKind::Category => self.layer_visibility(),
         }
     }
 
@@ -2389,6 +2452,21 @@ mod vector_glyph_tests {
             super::PreparedLayerState::new(&state, 42),
             prepared_before,
             "visibility is fixed-frame presentation state, not a layer preparation key"
+        );
+
+        state.set_fill_visible(true);
+        state.select_fill(crate::world::natural::circulation_mean_air_temperature_c_field_id());
+        assert!(
+            state
+                .atlas_layer_visibility(super::PreparedFieldKind::Scalar)
+                .amplified
+        );
+        assert!(!state.layer_visibility().amplified);
+        state.select_fill(crate::world::natural::plate_id_field_id());
+        assert!(
+            !state
+                .atlas_layer_visibility(super::PreparedFieldKind::Category)
+                .amplified
         );
     }
 

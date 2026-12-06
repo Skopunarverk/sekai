@@ -489,6 +489,16 @@ pub(crate) const UNRESOLVED_DETAIL_LABEL: &str = "尺度状态";
 pub(crate) const UNRESOLVED_DETAIL_BADGE: &str = "未解析细节";
 pub(crate) const UNRESOLVED_DETAIL_VALUE: &str = "未解析细节（细床水陆类别与来源真值格不同）";
 pub(crate) const ATLAS_DISPLAY_DETAIL_VALUE: &str = "未解析细节（当前显示层床面与水陆判定）";
+pub(crate) const ATLAS_DISPLAY_TEMPERATURE_LABEL: &str = "局地年均气温（按显示海拔递减）";
+pub(crate) const ATLAS_PARENT_TEMPERATURE_LABEL: &str = "来源真值格年均气温";
+
+pub(crate) fn atlas_display_field_label(label: &str) -> String {
+    format!("局地{label}（当前显示层）")
+}
+
+pub(crate) fn atlas_parent_field_label(label: &str) -> String {
+    format!("来源真值格{label}")
+}
 pub(crate) const DERIVED_MASK_EXCLUDED_LABEL: &str = "当前底图遮罩";
 pub(crate) const DERIVED_MASK_EXCLUDED_VALUE: &str =
     "该精细叶片为水面／陆地异质区，当前底图不覆盖此处";

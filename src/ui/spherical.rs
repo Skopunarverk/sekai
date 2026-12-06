@@ -590,6 +590,19 @@ impl SphericalCanvasState {
         self.selected_month
     }
 
+    /// Resolves detail visibility with the actual prepared field kind of this world.
+    pub(crate) fn layer_visibility(
+        &self,
+        presentation: &PublishedSphericalPresentation,
+    ) -> crate::view::SphericalLayerVisibility {
+        if presentation.document().atlas().is_some() {
+            self.field_state
+                .atlas_layer_visibility(presentation.layers().fill().kind())
+        } else {
+            self.field_state.layer_visibility()
+        }
+    }
+
     /// Returns whether the composite/isoline GPU buffers need re-upload, and clears the flag.
     pub fn take_composite_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.composite_dirty, false)
@@ -1799,10 +1812,11 @@ pub fn queue_spherical_canvas_callback(
         [f64::from(rect.width()), f64::from(rect.height())],
     )
     .with_vector_animation(state.vector_animation())
-    .with_layer_visibility(state.field_state().layer_visibility())
+    .with_layer_visibility(state.layer_visibility(presentation))
     .with_coastlines_visible(state.show_coastlines)
     .with_rivers_visible(state.show_rivers)
     .with_isolines_visible(state.show_isolines)
+    .with_annual_frost(state.selected_month().is_none())
     .with_roads_visible(state.show_roads && presentation.document().settlement_routes().is_some())
     .with_settlements_visible(
         state.show_settlements && presentation.document().settlement_routes().is_some(),
@@ -4346,6 +4360,7 @@ pub fn show_spherical_hover_panel(
     let dry_idx = derived
         .and_then(|pick| pick.dry_source)
         .map_or(idx, |source| source.raw() as usize);
+    let display_climate = derived.and_then(|pick| pick.display_climate);
     let climate = presentation.document().climate_snapshot();
     let month = state.selected_month.map(|m| m.min(CLIMATE_MONTH_COUNT - 1));
 
@@ -4705,8 +4720,17 @@ pub fn show_spherical_hover_panel(
             }
 
             // 3. Climate & Biome Classification
-            let koppen = category_label_at_index(&circulation_koppen_climate_field_id(), dry_idx);
-            let biome = category_label_at_index(&potential_biome_field_id(), dry_idx);
+            let ecological_label = |id: &FieldId, category: fn(crate::view::AtlasDisplayCategories) -> u32| {
+                if let Some((categories, _)) = display_climate {
+                    let raw = category(categories);
+                    let key = catalog.get(id)?.schema().category_labels.get(&raw)?;
+                    Some((raw, localized_field_key(key).into_owned()))
+                } else {
+                    category_label_at_index(id, dry_idx)
+                }
+            };
+            let koppen = ecological_label(&circulation_koppen_climate_field_id(), crate::view::AtlasDisplayCategories::koppen);
+            let biome = ecological_label(&potential_biome_field_id(), crate::view::AtlasDisplayCategories::biome);
             if koppen.is_some() || biome.is_some() {
                 ui.add_space(2.0);
                 theme::section_card(
@@ -4784,8 +4808,18 @@ pub fn show_spherical_hover_panel(
                                 );
                                 ui.end_row();
                             }
+                            if let Some((_, local_temp_c)) = display_climate {
+                                metric_label(ui, super::field::localization::ATLAS_DISPLAY_TEMPERATURE_LABEL);
+                                ui.monospace(format!("{local_temp_c:+.1} °C"));
+                                ui.end_row();
+                            }
                             if let Some(t) = t_ann {
-                                metric_label(ui, "年均气温");
+                                let label = if display_climate.is_some() {
+                                    super::field::localization::ATLAS_PARENT_TEMPERATURE_LABEL
+                                } else {
+                                    "年均气温"
+                                };
+                                metric_label(ui, label);
                                 ui.monospace(format!("{t:+.1} °C"));
                                 ui.end_row();
                             }
@@ -5616,6 +5650,8 @@ pub struct SphericalDerivedPick {
     pub initialized_water_m: Option<(f64, f64)>,
     /// P5's published sub-cell ocean area fraction of the cell.
     pub ocean_area_fraction: f32,
+    /// Downscaled land categories and mean temperature in °C on the rendered leaf.
+    pub(crate) display_climate: Option<(crate::view::AtlasDisplayCategories, f32)>,
 }
 
 /// Formats the derived-pick rows: derived level values first, then the L0
@@ -5663,6 +5699,48 @@ pub fn derived_pick_rows(
         _ => return Err(SphericalUiError::EntityValueMissing),
     };
     let mut rows = Vec::new();
+    if let Some((categories, local_temp_c)) = pick.display_climate {
+        for (id, category) in [
+            (
+                crate::world::natural::potential_biome_field_id(),
+                categories.biome(),
+            ),
+            (
+                crate::world::natural::circulation_koppen_climate_field_id(),
+                categories.koppen(),
+            ),
+        ] {
+            let field = view(id)?;
+            let label = localized_field_key(field.schema().display.label_key());
+            let category = field
+                .schema()
+                .category_labels
+                .get(&category)
+                .ok_or(SphericalUiError::EntityValueMissing)?;
+            rows.push((
+                super::field::localization::atlas_display_field_label(&label),
+                localized_field_key(category).into_owned(),
+            ));
+            let parent_category = format_field_value(field, index)
+                .and_then(|v| v.category_label_key)
+                .ok_or(SphericalUiError::EntityValueMissing)?;
+            rows.push((
+                super::field::localization::atlas_parent_field_label(&label),
+                localized_field_key(&parent_category).into_owned(),
+            ));
+        }
+        rows.push((
+            super::field::localization::ATLAS_DISPLAY_TEMPERATURE_LABEL.into(),
+            format!("{local_temp_c:.1} °C"),
+        ));
+        let parent = view(crate::world::natural::circulation_mean_air_temperature_c_field_id())?;
+        let parent_temp =
+            format_field_value(parent, index).ok_or(SphericalUiError::EntityValueMissing)?;
+        rows.push((
+            super::field::localization::ATLAS_PARENT_TEMPERATURE_LABEL.into(),
+            format!("{} {}", parent_temp.text, parent_temp.unit),
+        ));
+    }
     if presentation.layers().fill().field_id() == &crate::world::natural::potential_biome_field_id()
     {
         let field = view(crate::world::natural::potential_biome_field_id())?;
@@ -5674,10 +5752,6 @@ pub fn derived_pick_rows(
                 .atlas()
                 .ok_or(SphericalUiError::EntityValueMissing)?
                 .snapshot();
-            let value = format_field_value(field, i)
-                .and_then(|v| v.category_label_key)
-                .ok_or(SphericalUiError::EntityValueMissing)?;
-            rows.push((label, localized_field_key(&value).into_owned()));
             let c = atlas.climate().fields();
             let temp = &c.monthly_air_temperature_c().values()[i];
             let rain = &c.monthly_precipitation_mm_day().values()[i];
@@ -5744,18 +5818,11 @@ pub fn derived_pick_rows(
         ));
     }
     let fill_id = presentation.layers().fill().field_id();
-    let is_ocean_only_fill = fill_id
-        == &crate::world::natural::circulation_sst_zonal_anomaly_c_field_id()
-        || fill_id == &crate::world::natural::circulation_sea_surface_height_anomaly_m_field_id();
-    let is_land_only_fill = fill_id
-        == &crate::world::natural::circulation_koppen_climate_field_id()
-        || fill_id == &crate::world::natural::circulation_aridity_index_field_id()
-        || fill_id == &crate::world::natural::circulation_budyko_runoff_mm_field_id()
-        || fill_id
-            == &crate::world::natural::circulation_annual_orographic_precipitation_mm_field_id()
-        || fill_id == &crate::world::natural::surface_terrain_slope_deg_field_id();
-    let masked_out = (is_land_only_fill && pick.water != SurfaceWaterKind::DryLand)
-        || (is_ocean_only_fill && pick.water != SurfaceWaterKind::Ocean);
+    let masked_out = match crate::view::AmplifiedFill::of(fill_id) {
+        crate::view::AmplifiedFill::Land => pick.water != SurfaceWaterKind::DryLand,
+        crate::view::AmplifiedFill::Ocean => pick.water != SurfaceWaterKind::Ocean,
+        crate::view::AmplifiedFill::Elevation | crate::view::AmplifiedFill::Global => false,
+    };
     if masked_out {
         rows.push((
             super::field::localization::DERIVED_MASK_EXCLUDED_LABEL.into(),

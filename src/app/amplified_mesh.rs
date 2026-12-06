@@ -37,9 +37,9 @@ use crate::generators::natural::{
     HierarchicalPath, LocatedPrimitive, HIERARCHICAL_PATH_DEPTH_MAX,
 };
 use crate::view::{
-    project_unit_direction, sample_amplified_triangle, AmplifiedSurfaceMesh, AtlasDisplayVertex,
-    GlobeCamera, MapScreenTransform, ProjectionPoint, RiverPolylineSegment,
-    SphericalPresentationViewState, SphericalProjection, SphericalViewMode,
+    project_unit_direction, sample_amplified_triangle, AmplifiedSurfaceMesh,
+    AtlasDisplayCategories, AtlasDisplayVertex, GlobeCamera, MapScreenTransform, ProjectionPoint,
+    RiverPolylineSegment, SphericalPresentationViewState, SphericalProjection, SphericalViewMode,
 };
 use crate::world::spatial::{cross, dot, UnitVector3};
 use crate::world::CellId;
@@ -1094,9 +1094,7 @@ fn build_batch<'a>(
             );
         }
         DetailEvaluator::Atlas {
-            document,
-            micro_detail,
-            ..
+            document, values, ..
         } => {
             let snapshot = document.snapshot();
             let sampler = atlas_sampler.expect("Atlas batch workers supply a fine sampler");
@@ -1105,18 +1103,20 @@ fn build_batch<'a>(
             atlas.reserve_exact(directions.len());
             for &direction in &directions {
                 atlas.push(DetailEvaluator::atlas_vertex(
-                    snapshot,
-                    micro_detail,
-                    sampler,
-                    direction,
-                    edge_m,
+                    snapshot, values, sampler, direction, edge_m,
                 )?);
             }
+            let fine_edge_m = 500.0;
+            let regional_edge_m = 30_000.0_f64;
+            let t = ((edge_m / fine_edge_m).ln() / (regional_edge_m / fine_edge_m).ln())
+                .clamp(0.0, 1.0);
+            let z_exag = 1.8 + (4.0 - 1.8) * t * t * (3.0 - 2.0 * t);
             shade_atlas_vertices(
                 &directions,
                 &mut atlas,
                 &triangles,
                 context.evaluator.radius_m(),
+                z_exag,
             );
         }
     }
@@ -1133,19 +1133,18 @@ fn build_batch<'a>(
             ));
         } else {
             let mut first = atlas[triangle[0] as usize];
-            if first.lake > 0.5 {
+            let corners = [triangle[0], triangle[1], triangle[2]].map(|i| atlas[i as usize]);
+            first.categories =
+                AtlasDisplayCategories::leaf(corners.map(|corner| corner.categories));
+            if first.lake <= 0.5 {
+                if let Some(wet) = corners[1..].iter().find(|v| v.lake > 0.5) {
+                    first.lake_surface_m = wet.lake_surface_m;
+                }
+            }
+            // Only duplicate the first corner if the leaf's flat metadata differs.
+            if first == corners[0] {
                 continue;
             }
-            // Only duplicate the provoking vertex if it needs a lake plane
-            // carried by another corner of this shoreline triangle.
-            let Some(wet) = triangle[1..]
-                .iter()
-                .map(|&i| atlas[i as usize])
-                .find(|v| v.lake > 0.5)
-            else {
-                continue;
-            };
-            first.lake_surface_m = wet.lake_surface_m;
             atlas.push(first);
             colors.push(UNREAD_CORNER_COLOR);
             dry_sources.push(0);
@@ -1173,12 +1172,13 @@ fn shade_atlas_vertices(
     atlas: &mut [AtlasDisplayVertex],
     indices: &[u32],
     radius_m: f64,
+    z_exag: f64,
 ) {
     let mut normals = vec![[0.0; 3]; directions.len()];
     for triangle in indices.chunks_exact(3) {
         let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| index as usize);
         let displacement = |other: usize| {
-            let height_delta = f64::from(atlas[other].bed_m) - f64::from(atlas[a].bed_m);
+            let height_delta = z_exag * (f64::from(atlas[other].bed_m) - f64::from(atlas[a].bed_m));
             std::array::from_fn(|i| {
                 (radius_m + f64::from(atlas[a].bed_m)) * (directions[other][i] - directions[a][i])
                     + height_delta * directions[other][i]
@@ -2003,14 +2003,21 @@ mod tests {
         let directions = [[0.0, 0.0], [0.2, 0.0], [0.0, 0.2]]
             .map(|p| direction(p).components())
             .to_vec();
-        let atlas = [-100.0, 100.0, -100.0]
-            .map(|bed_m| AtlasDisplayVertex {
-                bed_m,
-                hillshade: 1.0,
-                marine: 1.0,
-                ..AtlasDisplayVertex::default()
-            })
-            .to_vec();
+        let drawn_categories = AtlasDisplayCategories::new(4, 9);
+        let atlas = [
+            (-100.0, 20.0, drawn_categories),
+            (100.0, 0.0, AtlasDisplayCategories::new(0, 13)),
+            (-100.0, 20.0, drawn_categories),
+        ]
+        .map(|(bed_m, annual_temp_c, categories)| AtlasDisplayVertex {
+            bed_m,
+            hillshade: 1.0,
+            marine: 1.0,
+            annual_temp_c,
+            categories,
+            ..AtlasDisplayVertex::default()
+        })
+        .to_vec();
         let mesh = AmplifiedSurfaceMesh::with_sources(
             directions,
             vec![UNREAD_CORNER_COLOR; 3],
@@ -2033,6 +2040,9 @@ mod tests {
         let land = read([0.15, 0.02]);
         assert!((land.value.elevation_m - 50.0).abs() < 0.000_01);
         assert_eq!(land.water, SurfaceWaterKind::DryLand);
+        let (categories, local_temp_c) = land.display_climate.unwrap();
+        assert_eq!(categories, drawn_categories);
+        assert!((local_temp_c - 5.0).abs() < 0.000_01);
     }
 
     /// A single real publication binds the chart, both water masks and inspector evidence.
@@ -2041,8 +2051,8 @@ mod tests {
     #[ignore = "one real Atlas Draft publication for coastal and lake biome picking"]
     fn atlas_biome_drawn_leaf_and_inspector() {
         use crate::app::{
-            derived_pick, PublishedSphericalPresentation, SphericalCanvasAction,
-            SphericalWorldFieldDocument, TemplateApp,
+            derived_pick, InstalledDetailPick, PublishedSphericalPresentation,
+            SphericalCanvasAction, SphericalWorldFieldDocument, TemplateApp,
         };
         use crate::ui::field::localization::{
             BIOME_BASIS, BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP, BIOME_WATER,
@@ -2131,8 +2141,12 @@ mod tests {
                         .unwrap();
                     let Some(pick) = derived_pick(
                         &app.spherical_canvas_state,
-                        Some(&context),
-                        Some((&batches, &mesh)),
+                        Some(InstalledDetailPick {
+                            context: &context,
+                            batches: &batches,
+                            mesh: &mesh,
+                            mineral_composite: false,
+                        }),
                         &published,
                     ) else {
                         continue;

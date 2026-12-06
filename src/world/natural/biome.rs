@@ -166,7 +166,9 @@ static BOUNDS: LazyLock<Vec<[[f64; 2]; 2]>> = LazyLock::new(|| {
         .collect()
 });
 
-fn classify(x: f64, annual_mm: f64) -> (u32, bool) {
+/// Classifies mean air temperature in °C and annual rain in mm against the
+/// Whittaker–Ricklefs chart. The flag marks a nearest-region extrapolation.
+pub(crate) fn classify_whittaker(x: f64, annual_mm: f64) -> (u32, bool) {
     let y = annual_mm / 10.0;
     let mut best = f64::INFINITY;
     let mut category = 0;
@@ -221,7 +223,7 @@ impl PotentialVegetation {
             .iter()
             .zip(climate.monthly_precipitation_mm_day().values())
             .map(|(temp, rain)| {
-                classify(
+                classify_whittaker(
                     f64::from(climatological_monthly_mean(temp)),
                     climatological_annual_total_mm(rain),
                 )
@@ -242,7 +244,7 @@ mod tests {
     fn reference_chart_interiors_and_nearest_extrapolation() {
         let [temp, cm] = POLYGONS[0].ring[0];
         assert!(POLYGONS[2].ring.contains(&[temp, cm]));
-        assert_eq!(classify(temp, cm * 10.0), (0, false));
+        assert_eq!(classify_whittaker(temp, cm * 10.0), (0, false));
         for (temp, mm, key, outside) in [
             (-10.0, 200.0, "tundra", false),
             (0.0, 800.0, "boreal_forest", false),
@@ -255,7 +257,7 @@ mod tests {
             (25.0, 3500.0, "tropical_rain_forest", false),
             (25.0, 20000.0, "tropical_rain_forest", true),
         ] {
-            let (id, extrapolated) = classify(temp, mm);
+            let (id, extrapolated) = classify_whittaker(temp, mm);
             assert_eq!((POLYGONS[id as usize].key, extrapolated), (key, outside));
         }
     }
