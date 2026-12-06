@@ -452,7 +452,7 @@ fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
     let shaded = vec4(land.rgb * shade, land.a);
     var color = premultiply(mix(mix(shaded, lake, wet.y), ocean, wet.x));
     if frame.amplified_mode == 4u && (frame.atlas_lines & 4u) != 0u {
-        let shore = max(wet.x * (1.0 - wet.x), wet.y * (1.0 - wet.y));
+        let shore = 4.0 * max(wet.x * (1.0 - wet.x), wet.y * (1.0 - wet.y));
         color = over_premultiplied(color, fill_palette[offset + len + 3u], shore);
     }
     return unpremultiply(atlas_isolines(color, input.terrain.x, input.thematic.y,
@@ -652,29 +652,27 @@ fn vs_globe_overlay(
     return globe_overlay_from_clip(start_clip, end_clip, width, color, kind, vertex);
 }
 
-// Rivers ride the overlay expansion but through the camera-relative
-// detail transform: their instances are rebased with the amplified mesh
-// so the polylines stay put on the terrain at deep zoom.
+// River instances are rebased with the amplified mesh. The physical channel
+// width sets the capsule radius whenever it exceeds the raster floor.
 @vertex
 fn vs_map_river(
     @location(0) start: vec2<f32>,
     @location(1) end: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) width: f32,
-    @location(4) kind: u32,
+    @location(4) _kind: u32,
     @location(5) width_vector: vec2<f32>,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> CapsuleOutput {
     let start_clip = frame.detail_transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.detail_transform * vec4<f32>(end, 0.0, 1.0);
     let vector_clip = frame.detail_transform * vec4<f32>(width_vector, 0.0, 0.0);
     let physical_width = projected_vector_width_pixels((start_clip + end_clip) * 0.5, vector_clip);
-    return expanded_overlay_vertex(
+    return expanded_capsule_vertex(
         start_clip,
         end_clip,
         max(width, physical_width),
         color,
-        kind,
         vertex,
     );
 }
@@ -684,42 +682,28 @@ fn vs_globe_river(
     @location(0) start: vec3<f32>,
     @location(1) width: f32,
     @location(2) end_or_direction: vec3<f32>,
-    @location(3) arrow_length: f32,
+    @location(3) _arrow_length: f32,
     @location(4) color: vec4<f32>,
-    @location(5) kind: u32,
+    @location(5) _kind: u32,
     @location(6) width_vector: vec3<f32>,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> CapsuleOutput {
     let start_clip = frame.detail_transform * vec4<f32>(start, 1.0);
     let end_clip = frame.detail_transform * vec4<f32>(end_or_direction, 1.0);
     let vector_clip = frame.detail_transform * vec4<f32>(width_vector, 0.0);
     let physical_width = projected_vector_width_pixels((start_clip + end_clip) * 0.5, vector_clip);
-    return globe_overlay_from_clip(
+    return globe_capsule_vertex(
         start_clip,
         end_clip,
         max(width, physical_width),
         color,
-        kind,
         vertex,
     );
 }
 
-// River polylines share the overlay expansion but ignore the overlay
-// visibility switch and the vector animation: they belong to the terrain
-// presentation itself.
 @fragment
-fn fs_river(input: OverlayOutput) -> @location(0) vec4<f32> {
-    if frame.globe_silhouette_clip != 0u {
-        let radius = vec2<f32>(
-            length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
-            length(vec3<f32>(frame.transform[0].y, frame.transform[1].y, frame.transform[2].y)),
-        );
-        let normalized = input.local_ndc / radius;
-        if dot(normalized, normalized) > 1.0 {
-            discard;
-        }
-    }
-    return input.color;
+fn fs_river(input: CapsuleOutput) -> @location(0) vec4<f32> {
+    return capsule_color(input);
 }
 
 @fragment
@@ -920,7 +904,7 @@ fn view_px_per_rad() -> f32 {
     return abs(frame.transform[0].x) * frame.viewport_pixels.x * 0.5;
 }
 
-struct RoadOutput {
+struct CapsuleOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) local_ndc: vec2<f32>,
@@ -929,8 +913,8 @@ struct RoadOutput {
     @location(4) half_width_px: f32,
 }
 
-fn clipped_road(color: vec4<f32>) -> RoadOutput {
-    var output: RoadOutput;
+fn clipped_capsule(color: vec4<f32>) -> CapsuleOutput {
+    var output: CapsuleOutput;
     output.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     output.color = color;
     output.local_ndc = vec2<f32>(0.0);
@@ -947,7 +931,7 @@ fn expanded_road_vertex(
     base_color: vec4<f32>,
     lod_tier: u32,
     vertex: u32,
-) -> RoadOutput {
+) -> CapsuleOutput {
     // Presentation-only zoom LOD (synced with ROAD_LOCAL_FADE_START_PX_PER_RAD = 340.0):
     //   0/1 (Trunk):    always visible, widens from 1.00x -> 1.42x on zoom
     //   2   (Regional): subordinate (0.46) at global scale -> full opacity by ~2x zoom
@@ -966,17 +950,25 @@ fn expanded_road_vertex(
         width_scale = mix(1.0, 1.32, zoom_t);
     }
     if lod_alpha <= 0.001 {
-        return clipped_road(base_color);
+        return clipped_capsule(base_color);
     }
     let color = vec4<f32>(base_color.rgb, base_color.a * lod_alpha);
     let width = base_width * width_scale;
+    if frame.globe_silhouette_clip != 0u {
+        return globe_capsule_vertex(start, end, width, color, vertex);
+    }
+    return expanded_capsule_vertex(start, end, width, color, vertex);
+}
 
+fn expanded_capsule_vertex(
+    start: vec4<f32>, end: vec4<f32>, width: f32, color: vec4<f32>, vertex: u32,
+) -> CapsuleOutput {
     let start_ndc = start.xy / start.w;
     let end_ndc = end.xy / end.w;
     let delta_pixels = (end_ndc - start_ndc) * frame.viewport_pixels * 0.5;
     let pixel_length = length(delta_pixels);
     if pixel_length <= 0.0001 {
-        return clipped_road(color);
+        return clipped_capsule(color);
     }
     let direction_pixels = delta_pixels / pixel_length;
     let perpendicular_pixels = vec2<f32>(-direction_pixels.y, direction_pixels.x);
@@ -993,7 +985,7 @@ fn expanded_road_vertex(
     let center = mix(start_ndc, end_ndc, along) + cap_ndc * end_sign;
     let ndc = center + perpendicular_ndc * side;
     let clip = mix(start, end, along);
-    var output: RoadOutput;
+    var output: CapsuleOutput;
     output.position = vec4<f32>(ndc * clip.w, clip.z, clip.w);
     output.color = color;
     output.local_ndc = ndc;
@@ -1011,7 +1003,7 @@ fn vs_map_road(
     @location(3) width: f32,
     @location(4) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
-) -> RoadOutput {
+) -> CapsuleOutput {
     let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
     return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
@@ -1026,15 +1018,23 @@ fn vs_globe_road(
     @location(4) color: vec4<f32>,
     @location(5) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
-) -> RoadOutput {
-    var start_clip = frame.transform * vec4<f32>(start, 1.0);
-    var end_clip = frame.transform * vec4<f32>(end, 1.0);
+) -> CapsuleOutput {
+    let start_clip = frame.transform * vec4<f32>(start, 1.0);
+    let end_clip = frame.transform * vec4<f32>(end, 1.0);
+    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
+}
+
+fn globe_capsule_vertex(
+    start: vec4<f32>, end: vec4<f32>, width: f32, color: vec4<f32>, vertex: u32,
+) -> CapsuleOutput {
+    var start_clip = start;
+    var end_clip = end;
     let start_horizon = start_clip.w * 0.5;
     let end_horizon = end_clip.w * 0.5;
     let start_front = start_clip.z >= start_horizon;
     let end_front = end_clip.z >= end_horizon;
     if !start_front && !end_front {
-        return clipped_road(color);
+        return clipped_capsule(color);
     }
     if start_front != end_front {
         let start_depth = start_clip.z - start_horizon;
@@ -1047,11 +1047,15 @@ fn vs_globe_road(
             end_clip = clipped;
         }
     }
-    return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, vertex);
+    return expanded_capsule_vertex(start_clip, end_clip, width, color, vertex);
 }
 
 @fragment
-fn fs_road(input: RoadOutput) -> @location(0) vec4<f32> {
+fn fs_road(input: CapsuleOutput) -> @location(0) vec4<f32> {
+    return capsule_color(input);
+}
+
+fn capsule_color(input: CapsuleOutput) -> vec4<f32> {
     if frame.globe_silhouette_clip != 0u {
         let radius = vec2<f32>(
             length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),

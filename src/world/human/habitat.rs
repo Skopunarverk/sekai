@@ -434,15 +434,10 @@ pub fn compute_land_edge_static_cost(
     biome_v: u32,
 ) -> f32 {
     debug_assert!(center_distance_km > 0.0 && center_distance_km.is_finite());
-    let zu = f64::from(elev_u_m);
-    let zv = f64::from(elev_v_m);
-    let slope_m_per_km = (zu - zv).abs() / center_distance_km;
-    let slope_factor =
-        (1.0 + (slope_m_per_km / LAND_SLOPE_REF_M_PER_KM).powi(2)).min(LAND_SLOPE_FACTOR_MAX);
-    let mean_elev_m = (0.5 * (zu + zv)).max(0.0);
-    let altitude_factor = 1.0 + mean_elev_m / LAND_ALTITUDE_SCALE_M;
     let biome_factor = 0.5 * (biome_land_impedance(biome_u) + biome_land_impedance(biome_v));
-    let cost_f64 = center_distance_km * slope_factor * altitude_factor * biome_factor;
+    let cost_f64 =
+        land_route_terrain_cost_km(center_distance_km, f64::from(elev_u_m), f64::from(elev_v_m))
+            * biome_factor;
     let mut cost_f32 = cost_f64 as f32;
     // Prevent f32 round-to-nearest-down from ever dropping below the f64 geodesic lower bound.
     // For positive finite IEEE-754 f32 values, incrementing the bit pattern advances by 1 ULP
@@ -451,6 +446,16 @@ pub fn compute_land_edge_static_cost(
         cost_f32 = f32::from_bits(cost_f32.to_bits() + 1);
     }
     cost_f32
+}
+
+/// Distance weighted by grade and altitude, in kilometres. Endpoints are elevations in metres.
+pub(crate) fn land_route_terrain_cost_km(distance_km: f64, elev_u_m: f64, elev_v_m: f64) -> f64 {
+    let slope_m_per_km = (elev_u_m - elev_v_m).abs() / distance_km;
+    let slope_factor =
+        (1.0 + (slope_m_per_km / LAND_SLOPE_REF_M_PER_KM).powi(2)).min(LAND_SLOPE_FACTOR_MAX);
+    let mean_elev_m = (0.5 * (elev_u_m + elev_v_m)).max(0.0);
+    let altitude_factor = 1.0 + mean_elev_m / LAND_ALTITUDE_SCALE_M;
+    distance_km * slope_factor * altitude_factor
 }
 
 /// Authoritative truth-layer-T mountain pass detected as a 4-arm alternating

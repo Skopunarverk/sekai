@@ -757,6 +757,13 @@ impl AtlasTerrainSnapshot {
         self.fine.surface_sampler()
     }
 
+    /// Reads the closed water kind for a located fine-bed sample without resolving its owner.
+    pub(crate) fn located_water_kind(&self, sample: &LocatedSurfaceSample) -> SurfaceWaterKind {
+        self.site_water
+            .classify(source_corners(&self.fine, sample.source_face), sample)
+            .0
+    }
+
     /// Returns the marine reachability and optional connected lake level at a fine-bed
     /// sample's chart coordinates, independently of the bed height used for display.
     pub(crate) fn display_water_candidates(

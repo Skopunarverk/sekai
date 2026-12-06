@@ -16,6 +16,7 @@ use crate::world::natural::{
     CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
 };
 use crate::world::{natural::SurfaceWaterKind, spatial::UnitVector3, CellId};
+use civ_atlas_terrain::LocatedSurfaceSample;
 use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
@@ -77,16 +78,11 @@ pub(super) struct DetailReading {
 impl DetailReading {
     /// Classifies interpolated Atlas attributes with the fragment shader's shoreline rule.
     pub(super) fn from_display_bed(cell: CellId, sample: AtlasDisplayVertex) -> Self {
-        let (water, level) = if sample.marine > 0.5 && sample.bed_m < 0.0 {
-            (SurfaceWaterKind::Ocean, Some(0.0))
-        } else if sample.lake > 0.5 && sample.bed_m < sample.lake_surface_m {
-            (
-                SurfaceWaterKind::Lake,
-                Some(f64::from(sample.lake_surface_m)),
-            )
-        } else {
-            (SurfaceWaterKind::DryLand, None)
-        };
+        let (water, level) = display_water(
+            sample.bed_m,
+            sample.marine > 0.5,
+            (sample.lake > 0.5).then_some(sample.lake_surface_m),
+        );
         Self {
             cell,
             dry_source: (water == SurfaceWaterKind::DryLand).then_some(cell),
@@ -99,6 +95,28 @@ impl DetailReading {
                 .then_some((sample.categories, sample.annual_temp_c)),
         }
     }
+}
+
+fn display_water(bed_m: f32, marine: bool, lake_m: Option<f32>) -> (SurfaceWaterKind, Option<f64>) {
+    if marine && bed_m < 0.0 {
+        (SurfaceWaterKind::Ocean, Some(0.0))
+    } else if let Some(surface_m) = lake_m.filter(|&surface_m| bed_m < surface_m) {
+        (SurfaceWaterKind::Lake, Some(f64::from(surface_m)))
+    } else {
+        (SurfaceWaterKind::DryLand, None)
+    }
+}
+
+fn atlas_display_bed(
+    snapshot: &AtlasTerrainSnapshot,
+    micro_detail: &AtlasMicroDetail,
+    direction: [f64; 3],
+    chart: (&LocatedSurfaceSample, [usize; 3]),
+    edge_m: f64,
+) -> (f32, bool, Option<f32>) {
+    let water = snapshot.display_water_candidates(chart.0);
+    let bed_m = micro_detail.display_bed_elevation_m(snapshot, direction, chart, edge_m, water);
+    (bed_m as f32, water.0, water.1.map(|level| level as f32))
 }
 
 impl From<crate::generators::natural::DerivedReading> for DetailReading {
@@ -187,8 +205,8 @@ pub(super) struct AtlasDetailValues {
     climate: AtlasDisplayClimate,
 }
 
-/// Maximum Atlas river subdivision tier cached per reach (`0` = global, `2` = fine zoom).
-const ATLAS_RIVER_TIER_MAX: usize = 2;
+/// Maximum lazy river refinement tier above the global view.
+const ATLAS_RIVER_TIER_MAX: usize = 6;
 /// Lateral displacement fraction of local segment length (Leopold & Wolman 1960 / A6.2).
 const ATLAS_MEANDER_SINUOSITY: f64 = 0.24;
 /// Hard corridor half-width as a fraction of the coarse reach chord (A6.4).
@@ -199,8 +217,8 @@ const ATLAS_MEANDER_WAVELENGTH_PER_WIDTH: f64 = 12.0;
 const ATLAS_MEANDER_JITTER_M: f64 = 22.0;
 /// Water-avoidance penalty (m) keeping overland rivers from cutting across warped coastal bays.
 const ATLAS_MEANDER_WATER_PENALTY_M: f64 = 5_000.0;
-/// Shoreline crossing bisection iterations (`1/64` of local sub-segment).
-const SHORELINE_BISECTION_STEPS: usize = 6;
+/// Resolves a crossing to under a metre along typical fine-tier river segments.
+const SHORELINE_BISECTION_STEPS: usize = 12;
 
 /// Dry-land polyline pieces cached for a single river reach at a given LOD tier.
 type CachedReachPolylines = Arc<Vec<Vec<UnitVector3>>>;
@@ -267,6 +285,7 @@ impl AtlasRiverPaths {
     fn path_pieces(
         &self,
         document: &AtlasFieldDocument,
+        micro_detail: &AtlasMicroDetail,
         reach: usize,
         depth: u8,
     ) -> Vec<Vec<UnitVector3>> {
@@ -280,10 +299,10 @@ impl AtlasRiverPaths {
         }
         let built = Arc::new(build_atlas_reach_path(
             document,
+            micro_detail,
             reach,
             tier,
-            self.prev_dir[reach],
-            self.next_dir[reach],
+            [self.prev_dir[reach], self.next_dir[reach]],
         ));
         let mut guard = slots[tier].write().expect(lock_msg);
         if let Some(existing) = guard.as_ref() {
@@ -455,20 +474,19 @@ impl DetailEvaluator {
         leaf_edge_m: f64,
     ) -> Option<AtlasDisplayVertex> {
         let located = sampler.located_surface(direction).ok()?;
-        let water = snapshot.display_water_candidates(&located);
         let cells = source_corners(snapshot.fine_terrain(), located.source_face);
-        let bed_m = values.micro_detail.display_bed_elevation_m(
+        let (bed_m, marine, lake_m) = atlas_display_bed(
             snapshot,
+            &values.micro_detail,
             direction,
             (&located, cells),
             leaf_edge_m,
-            water,
-        ) as f32;
+        );
         let [a, b, _] = located.weights;
         Some(AtlasDisplayVertex {
-            marine: f32::from(water.0),
-            lake: f32::from(water.1.is_some()),
-            lake_surface_m: water.1.unwrap_or_default() as f32,
+            marine: f32::from(marine),
+            lake: f32::from(lake_m.is_some()),
+            lake_surface_m: lake_m.unwrap_or_default(),
             ..values.climate.at(
                 cells,
                 [a as f32, b as f32],
@@ -504,8 +522,11 @@ impl DetailEvaluator {
         match self {
             Self::Formation(e) => e.river_path(reach, depth),
             Self::Atlas {
-                document, rivers, ..
-            } => rivers.path_pieces(document, reach as usize, depth),
+                document,
+                rivers,
+                values,
+                ..
+            } => rivers.path_pieces(document, &values.micro_detail, reach as usize, depth),
         }
     }
     #[cfg(test)]
@@ -552,23 +573,14 @@ pub(super) fn leaf_center([a, b, c]: [[f64; 3]; 3]) -> UnitVector3 {
 /// fine-shoreline-clipped polyline pieces for one Atlas river reach.
 fn build_atlas_reach_path(
     document: &AtlasFieldDocument,
+    micro_detail: &AtlasMicroDetail,
     reach_index: usize,
     tier: usize,
-    prev_dir: Option<[f64; 3]>,
-    next_dir: Option<[f64; 3]>,
+    [prev_dir, next_dir]: [Option<[f64; 3]>; 2],
 ) -> Vec<Vec<UnitVector3>> {
     let snapshot = document.snapshot();
-    let Some(river) = snapshot.rivers().get(reach_index) else {
-        return Vec::new();
-    };
-    let a = river.endpoints[0];
-    let b = river.endpoints[1];
+    let river = &snapshot.rivers()[reach_index];
     let radius_m = snapshot.surface().radius().get();
-    let chord_angle = dot3(a, b).clamp(-1.0, 1.0).acos();
-    if !chord_angle.is_finite() || chord_angle <= 1.0e-10 {
-        return Vec::new();
-    }
-
     let from_water = document
         .water
         .get(river.from_cell as usize)
@@ -581,109 +593,123 @@ fn build_atlas_reach_path(
         from_water == SurfaceWaterKind::DryLand && to_water == SurfaceWaterKind::DryLand;
 
     let seed = snapshot.fine_terrain().coarse_terrain().params().seed;
+    let min_meander_arc_m = 0.5 * ATLAS_MEANDER_WAVELENGTH_PER_WIDTH * f64::from(river.width_m);
+    let mut sampler = snapshot.fine_sampler();
+    let mut sample = |direction, edge_m| {
+        let located = sampler.located_surface(direction).ok()?;
+        let cells = source_corners(snapshot.fine_terrain(), located.source_face);
+        let (bed, marine, lake) =
+            atlas_display_bed(snapshot, micro_detail, direction, (&located, cells), edge_m);
+        Some((bed, display_water(bed, marine, lake).0))
+    };
+    let controls = refine_reach_controls(
+        river.endpoints,
+        (radius_m, min_meander_arc_m),
+        tier,
+        |candidate, seg_arc_m, [level, segment, index], taper| {
+            let Some((bed, water)) = sample(candidate, seg_arc_m) else {
+                return f64::INFINITY;
+            };
+            let penalty = if is_overland && water != SurfaceWaterKind::DryLand {
+                ATLAS_MEANDER_WATER_PENALTY_M
+            } else {
+                0.0
+            };
+            let jitter = ATLAS_MEANDER_JITTER_M
+                * taper
+                * hash_signed_unit(
+                    seed,
+                    river.from_cell,
+                    river.to_cell,
+                    level,
+                    segment * 11 + index,
+                );
+            f64::from(bed) + penalty + jitter
+        },
+    );
+    if controls.is_empty() {
+        return Vec::new();
+    }
+
+    // One interpolatory pass preserves the selected valley points and junctions.
+    let points = four_point_subdivide_sphere(&controls, prev_dir, next_dir);
+    // The reach's mean segment arc keeps the spectral cutoff fixed across each
+    // shoreline bracket, including its two endpoints and bisection samples.
+    let clip_edge_m = points
+        .windows(2)
+        .map(|p| dot3(p[0], p[1]).clamp(-1.0, 1.0).acos())
+        .sum::<f64>()
+        * radius_m
+        / (points.len() - 1) as f64;
+    clip_reach_to_fine_shoreline(&points, from_water, to_water, |direction| {
+        sample(direction, clip_edge_m).is_some_and(|(_, water)| water == SurfaceWaterKind::DryLand)
+    })
+}
+
+/// Inserts valley-guided control points above half a hydraulic meander wavelength.
+fn refine_reach_controls(
+    [a, b]: [[f64; 3]; 2],
+    (radius_m, min_meander_arc_m): (f64, f64),
+    tier: usize,
+    mut score: impl FnMut([f64; 3], f64, [u32; 3], f64) -> f64,
+) -> Vec<[f64; 3]> {
+    let chord_angle = dot3(a, b).clamp(-1.0, 1.0).acos();
+    if chord_angle <= 1.0e-10 {
+        return Vec::new();
+    }
     let corridor_sin = (ATLAS_MEANDER_CORRIDOR * chord_angle).sin();
     let chord_normal = normalize_or(cross3(a, b), [0.0, 0.0, 1.0]);
-    let min_meander_arc_m = 0.5 * ATLAS_MEANDER_WAVELENGTH_PER_WIDTH * f64::from(river.width_m);
-
-    // 1. Recursive valley-guided midpoint displacement (Leopold & Wolman 1960; Langbein & Leopold 1966)
-    //    with Hurst-tapered fine-level amplitude to avoid sawtooth hairpins.
-    let meander_levels = match tier {
-        0 => 2,
-        1 => 2,
-        _ => 3,
-    };
+    let meander_levels = (2 + tier).min(8);
     let mut pts = vec![a, b];
-    const LEVEL_TAPER: [f64; 3] = [1.0, 0.72, 0.45];
+    let mut next = Vec::new();
     const CAND_FRACS: [f64; 7] = [-1.0, -0.66, -0.33, 0.0, 0.33, 0.66, 1.0];
+
     for level in 0..meander_levels {
-        let taper = LEVEL_TAPER[level.min(LEVEL_TAPER.len() - 1)];
-        let mut next = Vec::with_capacity(pts.len() * 2 - 1);
-        for seg_idx in 0..pts.len() - 1 {
-            let u = pts[seg_idx];
-            let v = pts[seg_idx + 1];
+        let taper = 0.72_f64.powi(level as i32);
+        next.clear();
+        next.reserve(pts.len() * 2 - 1);
+        for (seg_idx, pair) in pts.windows(2).enumerate() {
+            let [u, v] = [pair[0], pair[1]];
             next.push(u);
             let seg_angle = dot3(u, v).clamp(-1.0, 1.0).acos();
-            let mid = normalize_or([u[0] + v[0], u[1] + v[1], u[2] + v[2]], u);
-            if seg_angle * radius_m < min_meander_arc_m || seg_angle <= 1.0e-9 {
-                next.push(mid);
+            let seg_arc_m = seg_angle * radius_m;
+            if seg_arc_m < min_meander_arc_m {
                 continue;
             }
+            let mid = normalize_or([u[0] + v[0], u[1] + v[1], u[2] + v[2]], u);
             let perp = normalize_or(cross3(u, v), chord_normal);
             let amp = ATLAS_MEANDER_SINUOSITY * taper * seg_angle;
             let mut best_pt = mid;
             let mut best_score = f64::INFINITY;
             for (cand_idx, &frac) in CAND_FRACS.iter().enumerate() {
                 let offset = frac * amp;
-                let cand = normalize_or(
-                    [
-                        mid[0] + offset * perp[0],
-                        mid[1] + offset * perp[1],
-                        mid[2] + offset * perp[2],
-                    ],
+                let candidate = normalize_or(
+                    std::array::from_fn(|axis| mid[axis] + offset * perp[axis]),
                     mid,
                 );
-                if dot3(cand, chord_normal).abs() > corridor_sin {
+                if dot3(candidate, chord_normal).abs() > corridor_sin {
                     continue;
                 }
-                let jitter = ATLAS_MEANDER_JITTER_M
-                    * taper
-                    * hash_signed_unit(
-                        seed,
-                        river.from_cell,
-                        river.to_cell,
-                        level as u32,
-                        (seg_idx as u32)
-                            .wrapping_mul(11)
-                            .wrapping_add(cand_idx as u32),
-                    );
-                let score = match snapshot.sample_surface(cand) {
-                    Ok(sample) => {
-                        let penalty = if is_overland && sample.water != SurfaceWaterKind::DryLand {
-                            ATLAS_MEANDER_WATER_PENALTY_M
-                        } else {
-                            0.0
-                        };
-                        sample.bed_elevation_m + penalty + jitter
-                    }
-                    Err(_) => f64::INFINITY,
-                };
-                if score < best_score {
-                    best_score = score;
-                    best_pt = cand;
+                let cost = score(
+                    candidate,
+                    seg_arc_m,
+                    [level as u32, seg_idx as u32, cand_idx as u32],
+                    taper,
+                );
+                if cost < best_score {
+                    best_score = cost;
+                    best_pt = candidate;
                 }
             }
             next.push(best_pt);
         }
-        next.push(*pts.last().expect("pts is non-empty"));
-        pts = next;
-    }
-
-    // 1b. Gentle endpoint-preserving [0.14, 0.72, 0.14] curvature relaxation eliminates sharp
-    //     snapping hairpins while preserving lively meander sinuosity and pinned confluences.
-    if pts.len() >= 3 {
-        let mut relaxed = pts.clone();
-        for i in 1..pts.len() - 1 {
-            relaxed[i] = normalize_or(
-                [
-                    0.14 * pts[i - 1][0] + 0.72 * pts[i][0] + 0.14 * pts[i + 1][0],
-                    0.14 * pts[i - 1][1] + 0.72 * pts[i][1] + 0.14 * pts[i + 1][1],
-                    0.14 * pts[i - 1][2] + 0.72 * pts[i][2] + 0.14 * pts[i + 1][2],
-                ],
-                pts[i],
-            );
+        next.push(b);
+        if next.len() == pts.len() {
+            break;
         }
-        pts = relaxed;
+        std::mem::swap(&mut pts, &mut next);
     }
-
-    // 2. Interpolatory 4-point Dyn鈥揕evin鈥揋regory (1987) subdivision with neighbor ghost tangents
-    //    so curves stay C1-smooth across confluences while passing strictly through cell endpoints.
-    let smooth_passes = if tier == 0 { 1 } else { 2 };
-    for _ in 0..smooth_passes {
-        pts = four_point_subdivide_sphere(&pts, prev_dir, next_dir);
-    }
-
-    // 3. Clip the smoothed centreline precisely to fine-scale dry land (USGS EDH / LOD-1 D4).
-    clip_reach_to_fine_shoreline(snapshot, &pts, from_water, to_water)
+    pts
 }
 
 /// Interpolatory 4-point Dyn鈥揕evin鈥揋regory (1987) subdivision on the unit sphere (`w = 1/16`).
@@ -763,37 +789,13 @@ fn four_point_subdivide_sphere(
 /// Clips a smoothed reach centreline to fine-scale dry land, bisecting shoreline crossings
 /// so river mouths and lake outlets terminate accurately on the drawn fine water edge.
 fn clip_reach_to_fine_shoreline(
-    snapshot: &AtlasTerrainSnapshot,
     pts: &[[f64; 3]],
     from_water: SurfaceWaterKind,
     to_water: SurfaceWaterKind,
+    mut is_dry: impl FnMut([f64; 3]) -> bool,
 ) -> Vec<Vec<UnitVector3>> {
-    let is_dry = |p: [f64; 3]| -> bool {
-        snapshot
-            .sample_surface(p)
-            .is_ok_and(|s| s.water == SurfaceWaterKind::DryLand)
-    };
     let to_unit = |p: [f64; 3]| UnitVector3::new(p[0], p[1], p[2]).ok();
-    let bisect = |mut dry_pt: [f64; 3], mut wet_pt: [f64; 3]| -> [f64; 3] {
-        for _ in 0..SHORELINE_BISECTION_STEPS {
-            let mid = normalize_or(
-                [
-                    dry_pt[0] + wet_pt[0],
-                    dry_pt[1] + wet_pt[1],
-                    dry_pt[2] + wet_pt[2],
-                ],
-                dry_pt,
-            );
-            if is_dry(mid) {
-                dry_pt = mid;
-            } else {
-                wet_pt = mid;
-            }
-        }
-        dry_pt
-    };
-
-    let dry_flags: Vec<bool> = pts.iter().map(|&p| is_dry(p)).collect();
+    let dry_flags: Vec<bool> = pts.iter().copied().map(&mut is_dry).collect();
 
     // Inflow to ocean/lake: walk from upstream dry start and stop at the first fine shoreline crossing.
     if from_water == SurfaceWaterKind::DryLand && to_water != SurfaceWaterKind::DryLand {
@@ -839,7 +841,7 @@ fn clip_reach_to_fine_shoreline(
                             end,
                         );
                         if !is_dry(probe) {
-                            let shore = bisect(last_dry, probe);
+                            let shore = bisect_display_shoreline(last_dry, probe, &mut is_dry);
                             if let Some(u) = to_unit(shore) {
                                 chain.push(u);
                             }
@@ -862,7 +864,7 @@ fn clip_reach_to_fine_shoreline(
             .iter()
             .filter_map(|&p| to_unit(p))
             .collect();
-        let shore = bisect(pts[first_wet - 1], pts[first_wet]);
+        let shore = bisect_display_shoreline(pts[first_wet - 1], pts[first_wet], &mut is_dry);
         if let Some(u) = to_unit(shore) {
             chain.push(u);
         }
@@ -887,7 +889,7 @@ fn clip_reach_to_fine_shoreline(
             return Vec::new();
         }
         let mut chain = Vec::with_capacity(pts.len() - last_wet);
-        let shore = bisect(pts[last_wet + 1], pts[last_wet]);
+        let shore = bisect_display_shoreline(pts[last_wet + 1], pts[last_wet], &mut is_dry);
         if let Some(u) = to_unit(shore) {
             chain.push(u);
         }
@@ -905,7 +907,8 @@ fn clip_reach_to_fine_shoreline(
     for i in 0..pts.len() {
         if dry_flags[i] {
             if current.is_empty() && i > 0 && !dry_flags[i - 1] {
-                if let Some(u) = to_unit(bisect(pts[i], pts[i - 1])) {
+                if let Some(u) = to_unit(bisect_display_shoreline(pts[i], pts[i - 1], &mut is_dry))
+                {
                     current.push(u);
                 }
             }
@@ -913,7 +916,7 @@ fn clip_reach_to_fine_shoreline(
                 current.push(u);
             }
         } else if !current.is_empty() {
-            if let Some(u) = to_unit(bisect(pts[i - 1], pts[i])) {
+            if let Some(u) = to_unit(bisect_display_shoreline(pts[i - 1], pts[i], &mut is_dry)) {
                 current.push(u);
             }
             if current.len() >= 2 {
@@ -927,6 +930,22 @@ fn clip_reach_to_fine_shoreline(
         pieces.push(current);
     }
     pieces
+}
+
+fn bisect_display_shoreline(
+    mut dry: [f64; 3],
+    mut wet: [f64; 3],
+    is_dry: &mut impl FnMut([f64; 3]) -> bool,
+) -> [f64; 3] {
+    for _ in 0..SHORELINE_BISECTION_STEPS {
+        let mid = normalize_or(std::array::from_fn(|axis| dry[axis] + wet[axis]), dry);
+        if is_dry(mid) {
+            dry = mid;
+        } else {
+            wet = mid;
+        }
+    }
+    dry
 }
 
 #[inline]
@@ -970,6 +989,34 @@ fn hash_signed_unit(seed: u32, from: u32, to: u32, level: u32, idx: u32) -> f64 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_micro_detail_river_tiers_stop_at_half_wavelength_and_keep_junctions() {
+        let direction = |angle: f64| [angle.cos(), angle.sin(), 0.0];
+        let [start, junction, downstream] = [0.0, 0.08, 0.16].map(direction);
+        let controls = |a, b, tier| {
+            refine_reach_controls([a, b], (10_000.0, 40.0), tier, |candidate, _, _, _| {
+                candidate[2].abs()
+            })
+        };
+        let coarse = controls(start, junction, 0);
+        let fine = controls(start, junction, 6);
+        assert!(fine.len() > coarse.len());
+        assert_eq!(fine, controls(start, junction, 3));
+        let drawn = |control: &[[f64; 3]]| {
+            let smoothed = four_point_subdivide_sphere(control, Some(start), Some(downstream));
+            clip_reach_to_fine_shoreline(
+                &smoothed,
+                SurfaceWaterKind::DryLand,
+                SurfaceWaterKind::DryLand,
+                |_| true,
+            )
+        };
+        let upstream = drawn(&fine);
+        assert_eq!(upstream, drawn(&controls(start, junction, 6)));
+        let downstream = drawn(&controls(junction, downstream, 6));
+        assert_eq!(upstream[0].last(), downstream[0].first());
+    }
 
     #[test]
     fn source_polygon_caps_cover_all_vertices_and_sector_conversion_is_checked() {

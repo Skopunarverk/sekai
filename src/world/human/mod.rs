@@ -12,6 +12,7 @@ pub use constants::{
     RIVER_DISCHARGE_REF_M3_S,
 };
 pub use fields::{habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas};
+pub(crate) use habitat::land_route_terrain_cost_km;
 pub use habitat::{
     biome_agricultural_base, biome_land_impedance, compute_land_edge_static_cost,
     evaluate_cell_habitability, evaluate_cell_habitability_from_atlas, ocean_cell_is_ice_free,
