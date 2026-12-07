@@ -214,6 +214,12 @@ pub(crate) struct CityPlanPalette {
     pub(crate) badge_bg: [u8; 4],
     pub(crate) badge_border: [u8; 4],
     pub(crate) badge_ink: [u8; 3],
+    pub(crate) district_ink: [u8; 3],
+    pub(crate) district_halo: [u8; 4],
+    pub(crate) water_label_ink: [u8; 3],
+    pub(crate) water_label_halo: [u8; 4],
+    pub(crate) district_hover_fill: [u8; 4],
+    pub(crate) district_hover_stroke: [u8; 4],
 }
 
 /// Editorial parchment-atlas cartographic palette for the M6 local city-plan viewer
@@ -269,6 +275,12 @@ pub(crate) const CITY_PLAN_PALETTE: CityPlanPalette = CityPlanPalette {
     badge_bg: [250, 245, 234, 224],
     badge_border: [84, 72, 58, 138],
     badge_ink: [44, 36, 29],
+    district_ink: [56, 42, 30],
+    district_halo: [248, 243, 232, 212],
+    water_label_ink: [36, 74, 96],
+    water_label_halo: [218, 234, 240, 185],
+    district_hover_fill: [222, 168, 72, 46],
+    district_hover_stroke: [166, 108, 28, 170],
 };
 
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,

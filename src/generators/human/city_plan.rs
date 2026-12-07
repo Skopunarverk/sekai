@@ -15,7 +15,7 @@
 //!    `Merchant`, `Craftsmen`, `Slum`, `Dockside`, `GateSuburb`, `Farmstead`), negative-space
 //!    per-edge street insetting, `createAlleys`, `createOrthoBuilding`, and `filterOutskirts`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use noise::{NoiseFn, Perlin};
@@ -27,13 +27,15 @@ use crate::world::human::{
     CityBoundaryConditions, CityCoastBoundary, CityFeatureTag, CityMorphology,
     CityPlanValidationError, CityPoint2, CityRiverBoundary, CitySurfaceKind, CityTensorSample,
     CivilizationSnapshot, CultureArchetype, HabitatSnapshot, IncomingMacroRoad, LocalCityPlan,
-    PortKind, SettlementId, SettlementRouteSnapshot, SettlementTier, ToponymySnapshot,
-    CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH,
+    PortKind, RouteSegment, SettlementId, SettlementRouteSnapshot, SettlementTier,
+    ToponymySnapshot, WaterBodyKind, CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_GRID_HEIGHT,
+    CITY_PLAN_GRID_WIDTH,
 };
 use crate::world::natural::{
     AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKind, EARTH_WATER_REFERENCE_RADIUS_M,
 };
 use crate::world::spatial::UnitVector3;
+use crate::world::CellId;
 
 const DIRS_8: [(isize, isize, f32); 8] = [
     (-1, 0, 1.0),
@@ -288,6 +290,7 @@ pub fn extract_city_boundary_conditions(
 
     let mut ocean_vec = [0.0_f64; 3];
     let mut ocean_count = 0usize;
+    let mut best_water_body: Option<(WaterBodyKind, String)> = None;
     let mut lake_vec = [0.0_f64; 3];
     let mut lake_count = 0usize;
     let mut slope_sum = 0.0_f64;
@@ -309,6 +312,22 @@ pub fn extract_city_boundary_conditions(
                 ocean_vec[1] += oc[1] - p0[1];
                 ocean_vec[2] += oc[2] - p0[2];
                 ocean_count += 1;
+                if let Some(body) = names.water_body_at(other) {
+                    // Prefer a local marginal Sea over an open Ocean if both border the cell.
+                    let replace = match &best_water_body {
+                        None => true,
+                        Some((prev_kind, _)) => {
+                            *prev_kind == WaterBodyKind::Ocean && body.kind == WaterBodyKind::Sea
+                        }
+                    };
+                    if replace {
+                        let suffix = match body.kind {
+                            WaterBodyKind::Sea => "海",
+                            WaterBodyKind::Ocean => "洋",
+                        };
+                        best_water_body = Some((body.kind, format!("{}{suffix}", body.name.zh)));
+                    }
+                }
             } else {
                 if lake_frac.get(oi).copied().unwrap_or(0.0) > 0.25 {
                     lake_vec[0] += oc[0] - p0[0];
@@ -351,6 +370,7 @@ pub fn extract_city_boundary_conditions(
             sea_bearing_rad,
             is_natural_harbor: settlement.is_natural_harbor,
             is_lake: false,
+            water_name_zh: best_water_body.map(|(_, name)| name),
         })
     } else if lake_count > 0 || lake_frac.get(cell_idx).copied().unwrap_or(0.0) > 0.18 {
         let target = [
@@ -363,14 +383,23 @@ pub fn extract_city_boundary_conditions(
             sea_bearing_rad,
             is_natural_harbor: false,
             is_lake: true,
+            water_name_zh: None,
         })
     } else {
         None
     };
 
     // 3. Real river reach crossing or bordering the settlement cell.
+    struct MatchedRiver {
+        discharge_m3_s: f64,
+        width_m: f32,
+        inflow: Option<f32>,
+        outflow: Option<f32>,
+        from_cell: u32,
+        to_cell: u32,
+    }
     let c_u32 = settlement.cell.raw();
-    let mut best_river: Option<(f64, f32, Option<f32>, Option<f32>)> = None;
+    let mut best_river: Option<MatchedRiver> = None;
     for reach in atlas.rivers() {
         if reach.from_cell != c_u32 && reach.to_cell != c_u32 {
             continue;
@@ -385,29 +414,42 @@ pub fn extract_city_boundary_conditions(
         } else {
             None
         };
-        match best_river {
-            Some((q, _, _, _)) if q >= reach.mean_discharge_m3_s => {}
-            _ => {
-                best_river = Some((reach.mean_discharge_m3_s, reach.width_m, inflow, outflow));
-            }
+        if best_river
+            .as_ref()
+            .is_none_or(|prev| reach.mean_discharge_m3_s > prev.discharge_m3_s)
+        {
+            best_river = Some(MatchedRiver {
+                discharge_m3_s: reach.mean_discharge_m3_s,
+                width_m: reach.width_m,
+                inflow,
+                outflow,
+                from_cell: reach.from_cell,
+                to_cell: reach.to_cell,
+            });
         }
     }
-    let river = best_river.map(|(q, width_m, inflow_opt, outflow_opt)| {
-        let (inflow, outflow) = match (inflow_opt, outflow_opt) {
+    let river = best_river.map(|matched| {
+        let (inflow, outflow) = match (matched.inflow, matched.outflow) {
             (Some(i), Some(o)) => (i, o),
             (Some(i), None) => (i, wrap_angle(i + PI)),
             (None, Some(o)) => (wrap_angle(o + PI), o),
             (None, None) => (-2.2, 0.9),
         };
+        let name_zh = names
+            .river_at(settlement.cell)
+            .or_else(|| names.river_at(CellId::from_raw(matched.from_cell)))
+            .or_else(|| names.river_at(CellId::from_raw(matched.to_cell)))
+            .map(|nr| format!("{}河", nr.name.zh));
         CityRiverBoundary {
             inflow_bearing_rad: inflow,
             outflow_bearing_rad: outflow,
-            discharge_m3_s: q,
-            channel_width_m: width_m.clamp(22.0, 68.0),
+            discharge_m3_s: matched.discharge_m3_s,
+            channel_width_m: matched.width_m.clamp(22.0, 68.0),
+            name_zh,
         }
     });
 
-    // 4. Real incoming overland macro route bearings.
+    // 4. Real incoming overland macro route bearings & connected M5 destination settlements.
     let mut incoming_roads: Vec<IncomingMacroRoad> = Vec::new();
     for &rid in sr.routes_touching_cell(settlement.cell) {
         let Some(route) = sr.route(rid) else { continue };
@@ -436,6 +478,14 @@ pub fn extract_city_boundary_conditions(
                 else {
                     continue;
                 };
+                let dest_name = resolve_route_destination_name(
+                    sr,
+                    names,
+                    settlement_id,
+                    settlement.cell,
+                    route,
+                    adj_pos > pos,
+                );
                 if let Some(existing) = incoming_roads
                     .iter_mut()
                     .find(|r| angle_diff(r.bearing_rad, bearing_rad).abs() < 0.35)
@@ -443,6 +493,11 @@ pub fn extract_city_boundary_conditions(
                     if route.tier < existing.tier {
                         existing.tier = route.tier;
                         existing.bearing_rad = bearing_rad;
+                        if dest_name.is_some() {
+                            existing.destination_name_zh = dest_name;
+                        }
+                    } else if existing.destination_name_zh.is_none() {
+                        existing.destination_name_zh = dest_name;
                     }
                     existing.crosses_border |= route.crosses_border;
                 } else {
@@ -450,6 +505,7 @@ pub fn extract_city_boundary_conditions(
                         bearing_rad,
                         tier: route.tier,
                         crosses_border: route.crosses_border,
+                        destination_name_zh: dest_name,
                     });
                 }
             }
@@ -565,11 +621,12 @@ pub fn generate_local_city_plan(
     let mut rng = ChaCha8Rng::seed_from_u64(boundary.seed);
 
     // 1. Local physical terrain field + slope & water distance BFS.
-    let (elevation_m, surface) =
+    let (elevation_m, surface, river_centerline) =
         build_local_terrain(boundary, gw, gh, world_w, world_h, cell_m, &mut rng);
     let (grad_x, grad_y, slope_deg) =
         compute_gradients_and_slope(&elevation_m, &surface, gw, gh, cell_m);
     let (dist_water_m, water_gx, water_gy) = compute_water_distance_field(&surface, gw, gh, cell_m);
+    let coast_label_anchor = compute_coast_label_anchor(&surface, gw, gh, cell_m);
 
     // 2. Dominant structural axis from morphology & real geography.
     let primary_axis = select_morphology_axis(boundary);
@@ -648,6 +705,9 @@ pub fn generate_local_city_plan(
         buildings: layout.buildings,
         parks: layout.parks,
         farms: layout.farms,
+        districts: layout.districts,
+        river_centerline,
+        coast_label_anchor,
         tensor_samples,
     };
     plan.validate()?;
@@ -666,7 +726,7 @@ fn build_local_terrain(
     world_h: f32,
     cell_m: f32,
     rng: &mut ChaCha8Rng,
-) -> (Vec<f32>, Vec<CitySurfaceKind>) {
+) -> (Vec<f32>, Vec<CitySurfaceKind>, Vec<CityPoint2>) {
     let total = gw * gh;
     let perlin_a = Perlin::new((boundary.seed as u32).wrapping_add(101));
     let perlin_b = Perlin::new(((boundary.seed >> 32) as u32).wrapping_add(313));
@@ -719,9 +779,10 @@ fn build_local_terrain(
 
     let river_pts = boundary
         .river
-        .map(|r| build_river_centerline(r, boundary.coast, world_w, world_h, rng));
+        .as_ref()
+        .map(|r| build_river_centerline(r, boundary.coast.as_ref(), world_w, world_h, rng));
 
-    let citadel_hill_dir = boundary.coast.map_or_else(
+    let citadel_hill_dir = boundary.coast.as_ref().map_or_else(
         || rng.random_range(-PI..PI),
         |c| wrap_angle(c.sea_bearing_rad + PI * 0.78),
     );
@@ -765,7 +826,7 @@ fn build_local_terrain(
                 }
 
                 if synthesize_coast {
-                    if let Some(coast) = boundary.coast {
+                    if let Some(coast) = boundary.coast.as_ref() {
                         let rx = (wx - world_w * 0.5) / (world_w * 0.5);
                         let ry = (wy - world_h * 0.5) / (world_h * 0.5);
                         let proj =
@@ -798,7 +859,7 @@ fn build_local_terrain(
                 elevation_m[idx] = h;
             }
 
-            if let (Some(r_bound), Some(ref r_pts)) = (boundary.river, &river_pts) {
+            if let (Some(r_bound), Some(ref r_pts)) = (boundary.river.as_ref(), &river_pts) {
                 let d_river = dist_to_polyline(wx, wy, r_pts);
                 let rw = (r_bound.channel_width_m * 0.72).clamp(18.0, 42.0);
                 let bank_floor = (datum_elev - 5.0).max(2.5);
@@ -836,15 +897,144 @@ fn build_local_terrain(
         }
     }
 
-    (elevation_m, surface)
+    (elevation_m, surface, river_pts.unwrap_or_default())
+}
+
+fn resolve_route_destination_name(
+    sr: &SettlementRouteSnapshot,
+    names: &ToponymySnapshot,
+    origin_id: SettlementId,
+    origin_cell: CellId,
+    first_route: &RouteSegment,
+    toward_end: bool,
+) -> Option<String> {
+    let direct = if toward_end {
+        first_route.end_settlement
+    } else {
+        first_route.start_settlement
+    };
+    if let Some(dest_id) = direct.filter(|&id| id != origin_id) {
+        return names.settlement_name(dest_id).map(|n| n.zh.clone());
+    }
+    let start_cell = if toward_end {
+        *first_route.cells.last()?
+    } else {
+        *first_route.cells.first()?
+    };
+    if start_cell == origin_cell {
+        return None;
+    }
+    // Follow land road segments across road junctions (up to 6 hops) to the nearest settlement.
+    let mut visited: HashSet<CellId> = HashSet::new();
+    visited.insert(origin_cell);
+    visited.insert(start_cell);
+    let mut queue: VecDeque<(CellId, u8)> = VecDeque::new();
+    queue.push_back((start_cell, 0));
+    while let Some((cell, depth)) = queue.pop_front() {
+        if let Some(s) = sr.settlement_at(cell) {
+            if s.id != origin_id {
+                return names.settlement_name(s.id).map(|n| n.zh.clone());
+            }
+        }
+        if depth >= 6 {
+            continue;
+        }
+        for &rid in sr.routes_touching_cell(cell) {
+            let Some(seg) = sr.route(rid) else { continue };
+            if !seg.tier.is_land() || seg.id == first_route.id {
+                continue;
+            }
+            let (other_cell, other_settlement) = if seg.cells.first() == Some(&cell) {
+                (seg.cells.last().copied(), seg.end_settlement)
+            } else if seg.cells.last() == Some(&cell) {
+                (seg.cells.first().copied(), seg.start_settlement)
+            } else {
+                continue;
+            };
+            if let Some(dest_id) = other_settlement.filter(|&id| id != origin_id) {
+                return names.settlement_name(dest_id).map(|n| n.zh.clone());
+            }
+            if let Some(next_cell) = other_cell {
+                if visited.insert(next_cell) {
+                    queue.push_back((next_cell, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds the deepest interior Ocean/Lake pixel suitable for placing an M5 sea/ocean name.
+fn compute_coast_label_anchor(
+    surface: &[CitySurfaceKind],
+    gw: usize,
+    gh: usize,
+    cell_m: f32,
+) -> Option<CityPoint2> {
+    let total = gw * gh;
+    let is_sea_or_lake =
+        |s: CitySurfaceKind| matches!(s, CitySurfaceKind::Ocean | CitySurfaceKind::Lake);
+    let mut dist = vec![u16::MAX; total];
+    let mut queue = VecDeque::new();
+    for (i, &s) in surface.iter().enumerate() {
+        if !is_sea_or_lake(s) {
+            dist[i] = 0;
+            queue.push_back(i);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let cx = (cur % gw) as isize;
+        let cy = (cur / gw) as isize;
+        let nd = dist[cur].saturating_add(1);
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || nx >= gw as isize || ny < 0 || ny >= gh as isize {
+                continue;
+            }
+            let ni = ny as usize * gw + nx as usize;
+            if nd < dist[ni] {
+                dist[ni] = nd;
+                queue.push_back(ni);
+            }
+        }
+    }
+    let margin_x = (gw / 8).max(8);
+    let margin_y = (gh / 7).max(8);
+    let mut best: Option<(u16, usize, usize)> = None;
+    for gy in margin_y..gh.saturating_sub(margin_y) {
+        for gx in margin_x..gw.saturating_sub(margin_x) {
+            let idx = gy * gw + gx;
+            if !is_sea_or_lake(surface[idx]) {
+                continue;
+            }
+            let d = dist[idx];
+            if d == u16::MAX {
+                continue;
+            }
+            if best.is_none_or(|(bd, _, _)| d > bd) {
+                best = Some((d, gx, gy));
+            }
+        }
+    }
+    best.and_then(|(d, gx, gy)| {
+        if (d as f32) * cell_m >= 36.0 {
+            Some(CityPoint2::new(
+                (gx as f32 + 0.5) * cell_m,
+                (gy as f32 + 0.5) * cell_m,
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 fn select_morphology_axis(boundary: &CityBoundaryConditions) -> f32 {
     match boundary.morphology {
         CityMorphology::WaterfrontSpine => {
-            if let Some(coast) = boundary.coast {
+            if let Some(coast) = boundary.coast.as_ref() {
                 wrap_angle(coast.sea_bearing_rad + FRAC_PI_2)
-            } else if let Some(river) = boundary.river {
+            } else if let Some(river) = boundary.river.as_ref() {
                 wrap_angle(river.outflow_bearing_rad)
             } else {
                 0.0
@@ -855,7 +1045,7 @@ fn select_morphology_axis(boundary: &CityBoundaryConditions) -> f32 {
             .first()
             .map_or(0.0, |r| r.bearing_rad),
         CityMorphology::PlannedGrid => {
-            if let Some(coast) = boundary.coast {
+            if let Some(coast) = boundary.coast.as_ref() {
                 let tang = wrap_angle(coast.sea_bearing_rad + FRAC_PI_2);
                 (tang / FRAC_PI_2).round() * FRAC_PI_2 + 0.03
             } else {
@@ -908,8 +1098,8 @@ fn grid_index(wx: f32, wy: f32, gw: usize, gh: usize, cell_m: f32) -> usize {
 }
 
 fn build_river_centerline(
-    river: CityRiverBoundary,
-    coast: Option<CityCoastBoundary>,
+    river: &CityRiverBoundary,
+    coast: Option<&CityCoastBoundary>,
     world_w: f32,
     world_h: f32,
     rng: &mut ChaCha8Rng,
@@ -1132,7 +1322,7 @@ mod tests {
             (false, true) => PortKind::River,
             (false, false) => PortKind::None,
         };
-        let is_natural_harbor = coast.is_some_and(|c| c.is_natural_harbor);
+        let is_natural_harbor = coast.as_ref().is_some_and(|c| c.is_natural_harbor);
         let (window_width_m, window_height_m) =
             CityBoundaryConditions::window_dimensions_for_tier(tier);
         let morphology = classify_city_morphology(
@@ -1185,16 +1375,19 @@ mod tests {
                     bearing_rad: PI,
                     tier: RouteTier::Trunk,
                     crosses_border: false,
+                    destination_name_zh: Some("西原城".to_owned()),
                 },
                 IncomingMacroRoad {
                     bearing_rad: -FRAC_PI_2,
                     tier: RouteTier::Regional,
                     crosses_border: false,
+                    destination_name_zh: None,
                 },
                 IncomingMacroRoad {
                     bearing_rad: -0.25,
                     tier: RouteTier::Local,
                     crosses_border: is_pass_town,
+                    destination_name_zh: Some("东岭镇".to_owned()),
                 },
             ],
             sampled_grid_elev_m: None,
@@ -1217,12 +1410,14 @@ mod tests {
                 sea_bearing_rad: 0.78,
                 is_natural_harbor: true,
                 is_lake: false,
+                water_name_zh: Some("翡翠海".to_owned()),
             }),
             Some(CityRiverBoundary {
                 inflow_bearing_rad: -2.25,
                 outflow_bearing_rad: 0.78,
                 discharge_m3_s: 3_200.0,
                 channel_width_m: 44.0,
+                name_zh: Some("青石河".to_owned()),
             }),
         );
         assert_eq!(boundary.morphology, CityMorphology::WaterfrontSpine);

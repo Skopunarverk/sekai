@@ -10,14 +10,14 @@ mod toponymy;
 
 pub use city_plan::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,
-    CityCoastBoundary, CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier, CityLandmark,
-    CityLandmarkKind, CityMorphology, CityParkPatch, CityPlanValidationError, CityPoint2,
-    CityPointReading, CityRiverBoundary, CityRoadKind, CityRoadPolyline, CitySurfaceKind,
-    CityTensorSample, CityWallChain, IncomingMacroRoad, LocalCityPlan, CITY_PLAN_GENERATOR_VERSION,
-    CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH, CITY_PLAN_MAX_ARABLE_SLOPE_DEG,
-    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG,
-    CITY_PLAN_METROPOLIS_WIDTH_M, CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_REGIONAL_WIDTH_M,
-    CITY_PLAN_TOWN_WIDTH_M, CITY_PLAN_WALL_TOWER_SPACING_M,
+    CityCoastBoundary, CityDistrict, CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier,
+    CityLandmark, CityLandmarkKind, CityMorphology, CityParkPatch, CityPlanValidationError,
+    CityPoint2, CityPointReading, CityRiverBoundary, CityRoadKind, CityRoadPolyline,
+    CitySurfaceKind, CityTensorSample, CityWallChain, IncomingMacroRoad, LocalCityPlan,
+    CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH,
+    CITY_PLAN_MAX_ARABLE_SLOPE_DEG, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_METROPOLIS_WIDTH_M, CITY_PLAN_QUAY_EDGE_DISTANCE_M,
+    CITY_PLAN_REGIONAL_WIDTH_M, CITY_PLAN_TOWN_WIDTH_M, CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 pub use civilization::{
     classify_culture_archetype, CivilizationSnapshot, CivilizationValidationError, Culture,

@@ -37,6 +37,7 @@ pub(crate) struct CityPlanViewerState {
     show_zones: bool,
     show_buildings: bool,
     show_building_shading: bool,
+    show_labels: bool,
     zoom: f32,
     pan_m: Vec2,
     terrain_texture: Option<TextureHandle>,
@@ -57,6 +58,7 @@ impl CityPlanViewerState {
             show_zones: true,
             show_buildings: true,
             show_building_shading: false,
+            show_labels: true,
             zoom: 1.0,
             pan_m: Vec2::ZERO,
             terrain_texture: None,
@@ -230,6 +232,7 @@ impl CityPlanViewerState {
             ui.checkbox(&mut self.show_zones, "城区 & 农垦");
             ui.checkbox(&mut self.show_buildings, "建筑轮廓");
             ui.checkbox(&mut self.show_building_shading, "建筑光影");
+            ui.checkbox(&mut self.show_labels, "地名标注");
             ui.separator();
             if ui.button("重置视图").clicked() {
                 self.zoom = 1.0;
@@ -395,8 +398,15 @@ impl CityPlanViewerState {
         );
         paint_walls_and_gates(&painter, &plan, scale, &world_to_screen);
 
-        // 4i. Badges, scale bar & north arrow.
-        paint_labels_and_hud(&painter, rect, &plan, scale, &world_to_screen);
+        // 4i. Badges, districts, M5 water/road names, scale bar & north arrow.
+        paint_labels_and_hud(
+            &painter,
+            rect,
+            &plan,
+            scale,
+            self.show_labels,
+            &world_to_screen,
+        );
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),
@@ -417,6 +427,12 @@ impl CityPlanViewerState {
                 } else {
                     r.surface.label_zh()
                 };
+                let place_text = match &r.place_name_zh {
+                    Some(name) if name != r.zone_label_zh => {
+                        format!("{name}（{}）", r.zone_label_zh)
+                    }
+                    _ => r.zone_label_zh.to_owned(),
+                };
                 format!(
                     "坐标 ({:.0} m, {:.0} m) ｜ 高程 {:.1} m ｜ 坡度 {:.1}° ｜ {} ｜ {}",
                     r.position.x_m.clamp(0.0, world_w),
@@ -424,7 +440,7 @@ impl CityPlanViewerState {
                     r.elevation_m,
                     r.slope_deg,
                     surf,
-                    r.zone_label_zh
+                    place_text
                 )
             })
             .unwrap_or_else(|| {
@@ -1427,58 +1443,12 @@ fn paint_labels_and_hud(
     rect: Rect,
     plan: &LocalCityPlan,
     scale: f32,
+    show_labels: bool,
     to_screen: &impl Fn(CityPoint2) -> Pos2,
 ) {
     let pal = &CITY_PLAN_PALETTE;
-    let draw_badge = |pos: Pos2, text: &str| {
-        if !rect.expand(-14.0).contains(pos) {
-            return;
-        }
-        let galley = painter.layout_no_wrap(
-            text.to_owned(),
-            FontId::proportional(11.0),
-            rgb(pal.badge_ink),
-        );
-        let pad = vec2(6.0, 2.5);
-        let bg = Rect::from_center_size(pos, galley.size() + pad * 2.0);
-        painter.rect(
-            bg,
-            CornerRadius::same(4),
-            rgba(pal.badge_bg),
-            Stroke::new(0.85_f32, rgba(pal.badge_border)),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(bg.min + pad, galley, rgb(pal.badge_ink));
-    };
 
-    for lm in &plan.landmarks {
-        let (dy, label) = match lm.kind {
-            CityLandmarkKind::Citadel => (-22.0, "要塞高地"),
-            CityLandmarkKind::Plaza => (20.0, "集市广场"),
-            CityLandmarkKind::Temple => (-16.0, "圣殿"),
-        };
-        let p = to_screen(lm.center);
-        draw_badge(pos2(p.x, p.y + dy), label);
-    }
-
-    if !plan.piers.is_empty() {
-        let mid = plan.piers[plan.piers.len() / 2];
-        let p = to_screen(mid.base);
-        draw_badge(pos2(p.x + 18.0, p.y + 18.0), "港区码头");
-    }
-
-    for road in &plan.roads {
-        if let (Some(label), Some(&outer_pt)) = (&road.entry_label, road.points.last()) {
-            let p = to_screen(outer_pt);
-            let clamped = pos2(
-                p.x.clamp(rect.left() + 48.0, rect.right() - 48.0),
-                p.y.clamp(rect.top() + 20.0, rect.bottom() - 20.0),
-            );
-            draw_badge(clamped, &format!("→ {label}"));
-        }
-    }
-
-    // Dynamic metric scale bar + North arrow (bottom-left).
+    // Reserve HUD chrome bounds first so cartographic labels never overlap scale bar or compass.
     let bar_m = if scale * 400.0 > 180.0 {
         200.0_f32
     } else {
@@ -1489,6 +1459,277 @@ fn paint_labels_and_hud(
         pos2(rect.left() + 12.0, rect.bottom() - 44.0),
         vec2(bar_px + 64.0, 32.0),
     );
+    let compass_cx = rect.right() - 40.0;
+    let compass_cy = rect.bottom() - 40.0;
+    let compass_rect = Rect::from_center_size(pos2(compass_cx, compass_cy), vec2(66.0, 74.0));
+
+    if show_labels {
+        let mut placed: Vec<Rect> = vec![hud_rect.expand(6.0), compass_rect.expand(6.0)];
+        let inner_clip = rect.shrink(10.0);
+
+        let try_place_badge =
+            |placed: &mut Vec<Rect>, anchor: Pos2, offsets: &[(f32, f32)], text: &str| -> bool {
+                let galley = painter.layout_no_wrap(
+                    text.to_owned(),
+                    FontId::proportional(11.0),
+                    rgb(pal.badge_ink),
+                );
+                let pad = vec2(6.0, 2.5);
+                let size = galley.size() + pad * 2.0;
+                for &(ox, oy) in offsets {
+                    let pos = pos2(anchor.x + ox, anchor.y + oy);
+                    let bg = Rect::from_center_size(pos, size);
+                    if !inner_clip.contains_rect(bg) {
+                        continue;
+                    }
+                    let padded = bg.expand(3.0);
+                    if placed.iter().any(|r| r.intersects(padded)) {
+                        continue;
+                    }
+                    painter.rect(
+                        bg,
+                        CornerRadius::same(4),
+                        rgba(pal.badge_bg),
+                        Stroke::new(0.85_f32, rgba(pal.badge_border)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(bg.min + pad, galley, rgb(pal.badge_ink));
+                    placed.push(padded);
+                    return true;
+                }
+                false
+            };
+
+        let try_place_halo_text = |placed: &mut Vec<Rect>,
+                                   anchor: Pos2,
+                                   offsets: &[(f32, f32)],
+                                   text: &str,
+                                   font_px: f32,
+                                   ink: Color32,
+                                   halo: Color32|
+         -> bool {
+            let galley =
+                painter.layout_no_wrap(text.to_owned(), FontId::proportional(font_px), ink);
+            let size = galley.size();
+            for &(ox, oy) in offsets {
+                let pos = pos2(anchor.x + ox, anchor.y + oy);
+                let box_rect = Rect::from_center_size(pos, size);
+                if !inner_clip.contains_rect(box_rect) {
+                    continue;
+                }
+                let padded = box_rect.expand(4.0);
+                if placed.iter().any(|r| r.intersects(padded)) {
+                    continue;
+                }
+                for (hx, hy) in [
+                    (-1.2_f32, 0.0_f32),
+                    (1.2, 0.0),
+                    (0.0, -1.2),
+                    (0.0, 1.2),
+                    (-0.9, -0.9),
+                    (0.9, 0.9),
+                    (-0.9, 0.9),
+                    (0.9, -0.9),
+                ] {
+                    painter.text(
+                        pos2(pos.x + hx, pos.y + hy),
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::proportional(font_px),
+                        halo,
+                    );
+                }
+                painter.galley(box_rect.min, galley, ink);
+                placed.push(padded);
+                return true;
+            }
+            false
+        };
+
+        // 1. Named civic, defensive, and religious landmarks (highest priority).
+        for lm in &plan.landmarks {
+            let p = to_screen(lm.center);
+            let offsets: &[(f32, f32)] = match lm.kind {
+                CityLandmarkKind::Citadel => &[
+                    (0.0, -22.0),
+                    (0.0, 22.0),
+                    (28.0, 0.0),
+                    (-28.0, 0.0),
+                    (0.0, -34.0),
+                ],
+                CityLandmarkKind::Plaza => &[
+                    (0.0, 20.0),
+                    (0.0, -20.0),
+                    (26.0, 0.0),
+                    (-26.0, 0.0),
+                    (0.0, 32.0),
+                ],
+                CityLandmarkKind::Temple => &[
+                    (0.0, -16.0),
+                    (0.0, 18.0),
+                    (24.0, 0.0),
+                    (-24.0, 0.0),
+                    (0.0, -28.0),
+                ],
+            };
+            try_place_badge(&mut placed, p, offsets, &lm.name_zh);
+        }
+
+        // 2. Incoming macro road destination signs (`-> 往 XX` or directional fallback).
+        for road in &plan.roads {
+            if let (Some(label), Some(&outer_pt)) = (&road.entry_label, road.points.last()) {
+                let p = to_screen(outer_pt);
+                let clamped = pos2(
+                    p.x.clamp(rect.left() + 54.0, rect.right() - 54.0),
+                    p.y.clamp(rect.top() + 22.0, rect.bottom() - 22.0),
+                );
+                let text = format!("→ {label}");
+                try_place_badge(
+                    &mut placed,
+                    clamped,
+                    &[
+                        (0.0, 0.0),
+                        (0.0, -22.0),
+                        (0.0, 22.0),
+                        (38.0, 0.0),
+                        (-38.0, 0.0),
+                    ],
+                    &text,
+                );
+            }
+        }
+
+        // 3. Authoritative M5 Sea / Ocean and River names.
+        let water_ink = rgb(pal.water_label_ink);
+        let water_halo = rgba(pal.water_label_halo);
+        if let (Some(coast), Some(anchor)) = (&plan.boundary.coast, plan.coast_label_anchor) {
+            if let Some(water_name) = &coast.water_name_zh {
+                let p = to_screen(anchor);
+                try_place_halo_text(
+                    &mut placed,
+                    p,
+                    &[
+                        (0.0, 0.0),
+                        (0.0, -18.0),
+                        (0.0, 18.0),
+                        (24.0, 0.0),
+                        (-24.0, 0.0),
+                    ],
+                    water_name,
+                    13.0,
+                    water_ink,
+                    water_halo,
+                );
+            }
+        }
+        if let Some(river_name) = plan
+            .boundary
+            .river
+            .as_ref()
+            .and_then(|r| r.name_zh.as_ref())
+        {
+            let n = plan.river_centerline.len();
+            if n >= 5 {
+                // Score interior river centerline points away from bridges and existing badges.
+                let mut candidates: Vec<(f32, Pos2)> = Vec::new();
+                for &pt in &plan.river_centerline[(n / 6)..(n * 5 / 6)] {
+                    let sp = to_screen(pt);
+                    if !inner_clip.shrink(28.0).contains(sp) {
+                        continue;
+                    }
+                    let bridge_d = plan
+                        .bridges
+                        .iter()
+                        .flat_map(|b| b.points.iter())
+                        .map(|bp| bp.distance_to(pt))
+                        .fold(f32::INFINITY, f32::min);
+                    let placed_d = placed
+                        .iter()
+                        .map(|r| r.center().distance(sp))
+                        .fold(f32::INFINITY, f32::min);
+                    let score = bridge_d.min(180.0) + placed_d.min(200.0);
+                    candidates.push((score, sp));
+                }
+                candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (_, sp) in candidates {
+                    if try_place_halo_text(
+                        &mut placed,
+                        sp,
+                        &[(0.0, 0.0), (0.0, -14.0), (0.0, 14.0)],
+                        river_name,
+                        11.5,
+                        water_ink,
+                        water_halo,
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4. Named urban districts & major suburbs (clean haloed cartographic lettering).
+        let dist_ink = rgb(pal.district_ink);
+        let dist_halo = rgba(pal.district_halo);
+        for dist in &plan.districts {
+            let p = to_screen(dist.anchor);
+            let font_px = if dist.is_inner {
+                if dist.radius_m >= 75.0 {
+                    12.5
+                } else {
+                    11.5
+                }
+            } else {
+                10.5
+            };
+            try_place_halo_text(
+                &mut placed,
+                p,
+                &[
+                    (0.0, 0.0),
+                    (0.0, -13.0),
+                    (0.0, 13.0),
+                    (18.0, 0.0),
+                    (-18.0, 0.0),
+                    (0.0, -24.0),
+                    (0.0, 24.0),
+                ],
+                &dist.name_zh,
+                font_px,
+                dist_ink,
+                dist_halo,
+            );
+        }
+
+        // 5. Harbor pier callout (when space permits).
+        if !plan.piers.is_empty() {
+            let mid = plan.piers[plan.piers.len() / 2];
+            let p = to_screen(mid.base);
+            try_place_badge(
+                &mut placed,
+                pos2(p.x + 18.0, p.y + 18.0),
+                &[(0.0, 0.0), (0.0, -20.0), (22.0, 0.0), (-22.0, 0.0)],
+                "港区码头",
+            );
+        }
+
+        // 6. Named city gates when zoomed in enough to read cleanly without crowding.
+        if scale >= 0.85 {
+            for gate in &plan.gates {
+                let p = to_screen(gate.position);
+                try_place_halo_text(
+                    &mut placed,
+                    p,
+                    &[(0.0, -13.0), (0.0, 13.0), (18.0, 0.0), (-18.0, 0.0)],
+                    &gate.name_zh,
+                    10.0,
+                    dist_ink,
+                    dist_halo,
+                );
+            }
+        }
+    }
+
+    // Dynamic metric scale bar (bottom-left).
     painter.rect(
         hud_rect,
         CornerRadius::same(5),
@@ -1527,8 +1768,8 @@ fn paint_labels_and_hud(
         rgb(pal.badge_ink),
     );
     // Classic 8-point cartographic Compass Rose (bottom-right).
-    let cx = rect.right() - 40.0;
-    let cy = rect.bottom() - 40.0;
+    let cx = compass_cx;
+    let cy = compass_cy;
     let r_maj = 22.0_f32;
     let r_min = 14.0_f32;
     let r_in = 5.2_f32;

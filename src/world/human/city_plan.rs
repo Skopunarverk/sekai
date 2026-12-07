@@ -22,7 +22,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 8;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 9;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -257,7 +257,7 @@ impl CityPoint2 {
 }
 
 /// One real incoming truth-layer-T overland road bearing mapped into the local tangent plane.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncomingMacroRoad {
     /// Compass angle in canvas coordinates (`0` = East, `+pi/2` = South, `-pi/2` = North).
     pub bearing_rad: f32,
@@ -265,11 +265,13 @@ pub struct IncomingMacroRoad {
     pub tier: RouteTier,
     /// True if the route crosses an M4 international or frontier border.
     pub crosses_border: bool,
+    /// Authoritative M5 Chinese name of the connected neighboring settlement along this road, if any.
+    pub destination_name_zh: Option<String>,
 }
 
 impl IncomingMacroRoad {
-    /// Returns a short Chinese directional label derived from `bearing_rad` and `tier`.
-    pub fn label_zh(self) -> &'static str {
+    /// Returns a short Chinese directional fallback label derived from `bearing_rad` and `tier`.
+    pub fn directional_label_zh(&self) -> &'static str {
         let deg = self.bearing_rad.to_degrees().rem_euclid(360.0);
         let dir = if !(22.5..337.5).contains(&deg) {
             "东"
@@ -315,10 +317,20 @@ impl IncomingMacroRoad {
             _ => "东北支路",
         }
     }
+
+    /// Returns the road exit label: real M5 destination (`往 {dest}`) when available,
+    /// otherwise the compass-tier fallback (`东行御道`, etc.).
+    pub fn label_zh(&self) -> String {
+        if let Some(dest) = &self.destination_name_zh {
+            format!("往 {dest}")
+        } else {
+            self.directional_label_zh().to_owned()
+        }
+    }
 }
 
 /// Real truth-layer-T river reach boundary crossing or bordering a settlement cell.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityRiverBoundary {
     /// Canvas-plane bearing toward the upstream inflow direction.
     pub inflow_bearing_rad: f32,
@@ -328,10 +340,13 @@ pub struct CityRiverBoundary {
     pub discharge_m3_s: f64,
     /// Leopold & Maddock (1953) channel width clamped to local plan bounds, in metres.
     pub channel_width_m: f32,
+    /// Authoritative M5 river name including generic term (e.g. `诺苏尼尔河`), if this reach
+    /// belongs to a published named main stem.
+    pub name_zh: Option<String>,
 }
 
 /// Real truth-layer-T coastal or lakeshore boundary direction.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityCoastBoundary {
     /// Canvas-plane bearing from the dry anchor toward the adjacent sea or lake.
     pub sea_bearing_rad: f32,
@@ -339,6 +354,9 @@ pub struct CityCoastBoundary {
     pub is_natural_harbor: bool,
     /// True if the bordering water body is a freshwater/endorheic lake rather than ocean.
     pub is_lake: bool,
+    /// Authoritative M5 sea or ocean name including generic term (e.g. `卡尔海`), if adjacent
+    /// to a published named marine water body.
+    pub water_name_zh: Option<String>,
 }
 
 /// Complete boundary conditions extracted from Sekai's published truth layer T for one settlement.
@@ -453,12 +471,14 @@ pub struct CityWallChain {
 }
 
 /// Fortified gatehouse positioned where a major arterial pierces the curtain wall.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityGatehouse {
     /// Gate center in local window metres.
     pub position: CityPoint2,
     /// Road tangent angle at the gate crossing, in radians.
     pub angle_rad: f32,
+    /// Deterministic localized Chinese gate name (e.g. `北门`, `东桥门`).
+    pub name_zh: String,
 }
 
 /// Non-overlapping convex polygonal building footprint subdivided from a closed urban ward
@@ -483,6 +503,8 @@ pub struct CityBuildingFootprint {
 pub struct CityLandmark {
     /// Landmark type (`Plaza`, `Citadel`, or `Temple`).
     pub kind: CityLandmarkKind,
+    /// Deterministic localized Chinese landmark name (e.g. `王城内堡`, `海潮圣殿`, `港市广场`).
+    pub name_zh: String,
     /// Dedicated ward polygon vertices in local window metres.
     pub polygon: Vec<CityPoint2>,
     /// Architectural compound sub-polygons (Castle keep wings, Cathedral nave/cloister,
@@ -494,6 +516,24 @@ pub struct CityLandmark {
     pub angle_rad: f32,
     /// Effective half-extent in metres.
     pub radius_m: f32,
+}
+
+/// Named contiguous urban quarter or extramural suburb cluster inside a [`LocalCityPlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CityDistrict {
+    /// Deterministic localized Chinese district name (e.g. `铁匠坊`, `泊船坊`, `北关外坊`).
+    pub name_zh: String,
+    /// Dominant functional urban ward archetype of this quarter.
+    pub zone: CityBuildingZone,
+    /// Visual label anchor point guaranteed inside the district footprint, in metres.
+    pub anchor: CityPoint2,
+    /// Approximate equivalent radius in metres (drives cartographic label priority).
+    pub radius_m: f32,
+    /// True when the district sits inside the historic urban core / curtain wall.
+    pub is_inner: bool,
+    /// Member ward polygons in local window metres for exact same-source hover inspection
+    /// and interactive district highlighting.
+    pub polygons: Vec<Vec<CityPoint2>>,
 }
 
 /// Civic park or noble garden ward subdivided via Watabou `Park` (`Cutter.radial` / `semiRadial`).
@@ -539,7 +579,7 @@ pub struct CityTensorSample {
 }
 
 /// Same-source hover inspection reading at an arbitrary `(x_m, y_m)` point in a [`LocalCityPlan`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CityPointReading {
     /// Queried metric coordinate.
     pub position: CityPoint2,
@@ -551,8 +591,12 @@ pub struct CityPointReading {
     pub surface: CitySurfaceKind,
     /// True if slope exceeds [`CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG`].
     pub is_unbuildable_slope: bool,
-    /// Localized Chinese urban/rural zone label.
+    /// Localized Chinese urban/rural zone class label.
     pub zone_label_zh: &'static str,
+    /// Specific named district, landmark, gate, river, or sea at this point, if any.
+    pub place_name_zh: Option<String>,
+    /// Index into [`LocalCityPlan::districts`] when the point lies inside a named district.
+    pub district_index: Option<usize>,
 }
 
 /// Validation failures for [`LocalCityPlan`].
@@ -616,6 +660,12 @@ pub struct LocalCityPlan {
     pub parks: Vec<CityParkPatch>,
     /// Subtle extramural agricultural field pockets on gentle slopes.
     pub farms: Vec<CityFarmPatch>,
+    /// Named contiguous urban districts and major extramural suburbs.
+    pub districts: Vec<CityDistrict>,
+    /// Local river centerline vertices in metres (empty when no river crosses the window).
+    pub river_centerline: Vec<CityPoint2>,
+    /// Open-water anchor for placing the M5 sea/ocean name inside the viewport, if present.
+    pub coast_label_anchor: Option<CityPoint2>,
     /// Subsampled Chen (2008) tensor guidance orientations for optional overlay inspection.
     pub tensor_samples: Vec<CityTensorSample>,
 }
@@ -641,46 +691,86 @@ impl LocalCityPlan {
             surface == CitySurfaceKind::DryLand && slope_deg > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG;
         let pt = CityPoint2::new(x_m, y_m);
 
-        let zone_label_zh = if surface.is_water() {
-            surface.label_zh()
-        } else if self.landmarks.iter().any(|lm| {
-            lm.kind == CityLandmarkKind::Citadel && lm.center.distance_to(pt) <= lm.radius_m
-        }) {
-            "要塞高地"
-        } else if self.landmarks.iter().any(|lm| {
-            lm.kind == CityLandmarkKind::Temple && lm.center.distance_to(pt) <= lm.radius_m
-        }) {
-            "圣殿区"
-        } else if self.landmarks.iter().any(|lm| {
-            lm.kind == CityLandmarkKind::Plaza && lm.center.distance_to(pt) <= lm.radius_m
-        }) {
-            "中心集市"
+        let district_hit = if !surface.is_water() {
+            self.districts.iter().enumerate().find(|(_, d)| {
+                d.polygons
+                    .iter()
+                    .any(|poly| point_in_convex_or_simple_poly(pt, poly))
+            })
+        } else {
+            None
+        };
+        let district_index = district_hit.map(|(di, _)| di);
+
+        let landmark_hit = if !surface.is_water() {
+            self.landmarks.iter().find(|lm| {
+                point_in_convex_or_simple_poly(pt, &lm.polygon)
+                    || lm.center.distance_to(pt) <= lm.radius_m * 0.85
+            })
+        } else {
+            None
+        };
+        let gate_hit = if !surface.is_water() && landmark_hit.is_none() {
+            self.gates
+                .iter()
+                .find(|g| g.position.distance_to(pt) <= 14.0)
+        } else {
+            None
+        };
+
+        let (zone_label_zh, place_name_zh) = if surface.is_water() {
+            let water_name = match surface {
+                CitySurfaceKind::River => {
+                    self.boundary.river.as_ref().and_then(|r| r.name_zh.clone())
+                }
+                CitySurfaceKind::Ocean | CitySurfaceKind::Lake => self
+                    .boundary
+                    .coast
+                    .as_ref()
+                    .and_then(|c| c.water_name_zh.clone()),
+                CitySurfaceKind::DryLand => None,
+            };
+            (surface.label_zh(), water_name)
+        } else if let Some(lm) = landmark_hit {
+            let z = match lm.kind {
+                CityLandmarkKind::Citadel => "要塞高地",
+                CityLandmarkKind::Temple => "圣殿区",
+                CityLandmarkKind::Plaza => "中心集市",
+            };
+            (z, Some(lm.name_zh.clone()))
+        } else if let Some(gate) = gate_hit {
+            ("城门关口", Some(gate.name_zh.clone()))
         } else if self.parks.iter().any(|park| {
             park.beds
                 .iter()
                 .any(|bed| point_in_convex_or_simple_poly(pt, bed))
         }) {
-            "城内园林"
+            ("城内园林", district_hit.map(|(_, d)| d.name_zh.clone()))
         } else if let Some(b) = self.buildings.iter().find(|b| {
             b.center.distance_to(pt) <= 18.0 && point_in_convex_or_simple_poly(pt, &b.footprint)
         }) {
-            b.zone.label_zh()
+            (
+                b.zone.label_zh(),
+                district_hit.map(|(_, d)| d.name_zh.clone()),
+            )
+        } else if let Some((_, dist)) = district_hit {
+            (dist.zone.label_zh(), Some(dist.name_zh.clone()))
         } else if is_unbuildable_slope {
-            "陡坡禁建区"
+            ("陡坡禁建区", None)
         } else if self.boundary.has_tag(CityFeatureTag::NomadicCamp) && ud <= self.wall_radius_m {
-            "游牧营帐圈"
+            ("游牧营帐圈", None)
         } else if ud <= self.wall_radius_m {
             if self.boundary.has_tag(CityFeatureTag::Walled) {
-                "城墙内城区"
+                ("城墙内城区", None)
             } else {
-                "核心聚落区"
+                ("核心聚落区", None)
             }
         } else if ud <= self.wall_radius_m * 1.48 {
-            "城外外郭／郊区"
+            ("城外外郭／郊区", None)
         } else if slope_deg <= CITY_PLAN_MAX_ARABLE_SLOPE_DEG {
-            "近郊农垦带"
+            ("近郊农垦带", None)
         } else {
-            "山丘／林地"
+            ("山丘／林地", None)
         };
 
         CityPointReading {
@@ -690,6 +780,8 @@ impl LocalCityPlan {
             surface,
             is_unbuildable_slope,
             zone_label_zh,
+            place_name_zh,
+            district_index,
         }
     }
 
@@ -753,6 +845,36 @@ impl LocalCityPlan {
                 });
             }
         }
+        for d in &self.districts {
+            if !d.anchor.x_m.is_finite()
+                || !d.anchor.y_m.is_finite()
+                || !d.radius_m.is_finite()
+                || d.polygons.iter().any(|poly| {
+                    poly.iter()
+                        .any(|p| !p.x_m.is_finite() || !p.y_m.is_finite())
+                })
+            {
+                return Err(CityPlanValidationError::NonFiniteValue {
+                    context: "city district geometry",
+                });
+            }
+        }
+        if self
+            .river_centerline
+            .iter()
+            .any(|p| !p.x_m.is_finite() || !p.y_m.is_finite())
+        {
+            return Err(CityPlanValidationError::NonFiniteValue {
+                context: "river_centerline",
+            });
+        }
+        if let Some(p) = self.coast_label_anchor {
+            if !p.x_m.is_finite() || !p.y_m.is_finite() {
+                return Err(CityPlanValidationError::NonFiniteValue {
+                    context: "coast_label_anchor",
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -768,7 +890,8 @@ fn point_in_convex_or_simple_poly(p: CityPoint2, poly: &[CityPoint2]) -> bool {
         let b = poly[j];
         let crosses = (a.y_m > p.y_m) != (b.y_m > p.y_m);
         if crosses {
-            let denom = (b.y_m - a.y_m).max(1e-6).copysign(b.y_m - a.y_m);
+            let dy = b.y_m - a.y_m;
+            let denom = dy.abs().max(1e-6).copysign(dy);
             let x_int = a.x_m + (p.y_m - a.y_m) * (b.x_m - a.x_m) / denom;
             if p.x_m < x_int {
                 inside = !inside;

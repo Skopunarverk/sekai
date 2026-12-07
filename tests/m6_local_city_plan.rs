@@ -110,6 +110,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
 
     let mut exported = Vec::new();
     let mut terrain_failures = Vec::new();
+    let mut real_dest_road_count = 0usize;
     for (slot_label, sid) in picks {
         let t0 = Instant::now();
         let boundary = extract_city_boundary_conditions(
@@ -135,7 +136,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
         }
 
         eprintln!(
-            "[M6 seed42] [{slot_label}] {} ({}) morph={} cell={} elev={:.0}m tags={:?} roads={} bridges={} walls={} gates={} piers={} buildings={} parks={} landmarks={} time={:.1}ms",
+            "[M6 seed42] [{slot_label}] {} ({}) morph={} cell={} elev={:.0}m tags={:?} roads={} bridges={} walls={} gates={} piers={} buildings={} parks={} landmarks={} districts={:?} river={:?} sea={:?} time={:.1}ms",
             boundary.name_zh,
             boundary.name_latin,
             boundary.morphology.label_zh(),
@@ -154,6 +155,12 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             plan.buildings.len(),
             plan.parks.len(),
             plan.landmarks.len(),
+            plan.districts
+                .iter()
+                .map(|d| d.name_zh.as_str())
+                .collect::<Vec<_>>(),
+            boundary.river.as_ref().and_then(|r| r.name_zh.as_deref()),
+            boundary.coast.as_ref().and_then(|c| c.water_name_zh.as_deref()),
             elapsed_ms
         );
 
@@ -190,7 +197,58 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             let r = plan.sample_point(plaza.center.x_m, plaza.center.y_m);
             assert_eq!(r.surface, CitySurfaceKind::DryLand);
             assert_eq!(r.zone_label_zh, "中心集市");
+            assert_eq!(r.place_name_zh.as_deref(), Some(plaza.name_zh.as_str()));
         }
+
+        // R13: Named districts must be non-empty, unique, and match same-source hover readout.
+        assert!(
+            !plan.districts.is_empty(),
+            "{} must produce named districts",
+            boundary.name_zh
+        );
+        let mut seen_dist_names = std::collections::HashSet::new();
+        for (di, dist) in plan.districts.iter().enumerate() {
+            assert!(
+                !dist.name_zh.is_empty(),
+                "{} district {di} has empty name",
+                boundary.name_zh
+            );
+            assert!(
+                seen_dist_names.insert(dist.name_zh.clone()),
+                "{} duplicate district name {}",
+                boundary.name_zh,
+                dist.name_zh
+            );
+            let r = plan.sample_point(dist.anchor.x_m, dist.anchor.y_m);
+            assert_eq!(
+                r.district_index,
+                Some(di),
+                "{} district {} anchor must resolve back to itself",
+                boundary.name_zh,
+                dist.name_zh
+            );
+            if r.place_name_zh.as_deref() != Some(dist.name_zh.as_str()) {
+                // Only acceptable if a gatehouse sits within 14 m of the ward centroid.
+                assert!(
+                    plan.gates
+                        .iter()
+                        .any(|g| g.position.distance_to(dist.anchor) <= 14.0),
+                    "{} district {} anchor readout mismatch: {:?}",
+                    boundary.name_zh,
+                    dist.name_zh,
+                    r.place_name_zh
+                );
+            }
+        }
+        real_dest_road_count += plan
+            .roads
+            .iter()
+            .filter(|r| {
+                r.entry_label
+                    .as_deref()
+                    .is_some_and(|lbl| lbl.starts_with("往 "))
+            })
+            .count();
 
         // These depend on the final shared geometry and reproduced on this same four-city fixture.
         for pier in &plan.piers {
@@ -273,7 +331,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             let real_approach = boundary
                 .incoming_roads
                 .iter()
-                .any(|r| road.entry_label.as_deref() == Some(r.label_zh()));
+                .any(|r| road.entry_label.as_deref() == Some(r.label_zh().as_str()));
             if !real_approach {
                 let end = road.points.last().expect("arterial has a destination");
                 let border_distance = end
@@ -363,6 +421,10 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
     }
 
     assert!(terrain_failures.is_empty(), "{terrain_failures:#?}");
+    assert!(
+        real_dest_road_count >= 1,
+        "at least one Seed 42 city road should resolve a real M5 destination settlement"
+    );
     if let Ok(out_path) = std::env::var("SEKAI_M6_EXPORT_JSON") {
         let json = serde_json::to_string(&exported).expect("serialize preview JSON");
         std::fs::write(&out_path, json).expect("write preview JSON");
@@ -457,9 +519,25 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
             "wf": w.waterfront_flags.iter().map(|&f| u8::from(f)).collect::<Vec<_>>(),
             "tw": w.towers.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>()
         })).collect::<Vec<_>>(),
-        "gates": plan.gates.iter().map(|g| [r1(g.position.x_m), r1(g.position.y_m), r2(g.angle_rad)]).collect::<Vec<_>>(),
+        "river_name": plan.boundary.river.as_ref().and_then(|r| r.name_zh.clone()),
+        "water_name": plan.boundary.coast.as_ref().and_then(|c| c.water_name_zh.clone()),
+        "river_centerline": plan.river_centerline.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>(),
+        "coast_label_anchor": plan.coast_label_anchor.map(|p| [r1(p.x_m), r1(p.y_m)]),
+        "districts": plan.districts.iter().map(|d| serde_json::json!({
+            "name": d.name_zh,
+            "z": d.zone as u8,
+            "a": [r1(d.anchor.x_m), r1(d.anchor.y_m)],
+            "r": r1(d.radius_m),
+            "inner": d.is_inner
+        })).collect::<Vec<_>>(),
+        "gates": plan.gates.iter().map(|g| serde_json::json!({
+            "p": [r1(g.position.x_m), r1(g.position.y_m)],
+            "a": r2(g.angle_rad),
+            "name": g.name_zh
+        })).collect::<Vec<_>>(),
         "landmarks": plan.landmarks.iter().map(|l| serde_json::json!({
             "k": l.kind as u8,
+            "name": l.name_zh,
             "poly": l.polygon.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>(),
             "parts": l.parts.iter().map(|part| part.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "c": [r1(l.center.x_m), r1(l.center.y_m)],

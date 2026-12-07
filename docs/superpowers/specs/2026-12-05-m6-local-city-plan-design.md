@@ -197,3 +197,12 @@
   3. `astar_outer_approach` 增加城墙外贴边绕行代价（`+2.6`），`route_and_smooth_streets` 优先选取桥头距桥门 `<= 48 m` 的直跨河方案；
   4. `assign_watabou_ward_archetypes` 控制城内园林数量（关隘至多 1 处、常规大中城 1–2 处）并对超出广场面积 `1.15×` 的超大街区施以惩罚；`CITY_PLAN_GENERATOR_VERSION` 升至 `8`。
 - **刻意保留项**：单岸筑城 + 对岸桥头外郭、错缝椭圆规划城弧道与高密度城内街区作为幻想世界观下的自然表现予以保留；房屋阴影与坡屋顶受光已改为 UI 层默认关闭的可选开关「建筑光影」（`show_building_shading`）。
+
+### 修订 R13（2026-12-06）：城内区域实名、M5 真值实名联动与无碰撞标注图层
+
+- **动机**：R12 城图几何与合理性趋于稳定，但画面中仅标出通用地标与方位路牌（如「东行御道」），缺少各城坊/外郭区域名称，也未直接引用真值层 T 中已发布的 M5 河流名、海域/大洋名及通往邻城实名。
+- **改进项（[src/world/human/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/city_plan.rs)、[src/generators/human/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan.rs)、[src/generators/human/city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)、[src/ui/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/ui/city_plan.rs)、[src/view/palette.rs](file:///D:/hemifuture/sekai-cities-roads/src/view/palette.rs)）**：
+  1. **M5 真值实名联动**：`extract_city_boundary_conditions` 直接从 `ToponymySnapshot` 提取当前格元及上下游河段的权威河名（`CityRiverBoundary::name_zh`）、邻海格元的海域/大洋名（`CityCoastBoundary::water_name_zh`，局部近海优先于外洋），并沿陆路 `RouteSegment` 拓扑（支持跨越公路交叉口至多 6 跳 BFS）解析出入境官道所通邻城的真实 M5 名称（`IncomingMacroRoad::destination_name_zh` -> `→ 往 {邻城}`，无实名时回退方位干道名）；
+  2. **城内区域聚类与实名化（`CityDistrict`）**：`build_city_districts` 按共享拓扑邻接对同功能内城街区（`Merchant`/`Craftsmen`/`Patriciate`/`Administration`/`Military`/`Dockside`/`Slum`）及有建筑分布的外郭聚落做连通分量聚类（超大工坊区沿主轴二分、碎片单格在超 7 区时并入邻区、游牧营盘按中帐+四向牧营分区），锚点固定于核心成员街区质心确保永不漂入水体或崖坡；按方位、滨水/高台/邻堡/邻圣殿地形线索及 M4 文化类型生成确定性无重名中文坊名，同时赋予 `CityLandmark` 与 `CityGatehouse` 具象实名；
+  3. **同源悬停读数与无碰撞制图注记**：`LocalCityPlan::sample_point` 返回 `place_name_zh` 与 `district_index`，悬停任意坊区、地标、城门、河道或海域均显示与图面完全同源的实名；`src/ui/city_plan.rs` 新增工具栏开关「地名标注」（`show_labels`，默认开启），`paint_labels_and_hud` 按「地标 > 入境路牌 > M5 河海名 > 城内坊区 > 码头 > 放大城门」优先级做贪心包围盒避让（同时预留比例尺与罗盘区域），坊区与水体采用羊皮纸/水雾柔光晕无框排版，配色全部归口 `CITY_PLAN_PALETTE`；`CITY_PLAN_GENERATOR_VERSION` 升至 `9`。
+- **依据与出处**：Imhof (1975) *Positioning Names on Maps*（分层优先级与无重叠点/面/水系注记规约）、Brewer (2016) *Designing Better Maps*（图底分离柔光晕注记）及 Sekai M5 权威地名真值契约（[src/world/human/toponymy/mod.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/toponymy/mod.rs)）。

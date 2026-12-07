@@ -21,11 +21,11 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::world::human::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,
-    CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier, CityLandmark, CityLandmarkKind,
-    CityMorphology, CityParkPatch, CityPoint2, CityRoadKind, CityRoadPolyline, CitySurfaceKind,
-    CityWallChain, IncomingMacroRoad, SettlementTier, CITY_PLAN_MAX_ARABLE_SLOPE_DEG,
-    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG,
-    CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_WALL_TOWER_SPACING_M,
+    CityDistrict, CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier, CityLandmark,
+    CityLandmarkKind, CityMorphology, CityParkPatch, CityPoint2, CityRoadKind, CityRoadPolyline,
+    CitySurfaceKind, CityWallChain, CultureArchetype, IncomingMacroRoad, SettlementTier,
+    CITY_PLAN_MAX_ARABLE_SLOPE_DEG, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 
 const DIRS_8: [(isize, isize, f32); 8] = [
@@ -132,6 +132,7 @@ pub(super) struct GeneratedUrbanLayout {
     pub(super) buildings: Vec<CityBuildingFootprint>,
     pub(super) parks: Vec<CityParkPatch>,
     pub(super) farms: Vec<CityFarmPatch>,
+    pub(super) districts: Vec<CityDistrict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,12 +452,16 @@ pub(super) fn build_watabou_city_layout(
 
     // 8. Build final `CityWallChain`s and `CityGatehouse`s AFTER all in-place smoothing so
     //    walls, towers, gates, roads, and blocks share the exact final coordinates!
+    let plaza_center_for_gates = complex.wards[plaza_ward].centroid;
     let (wall_chains, gates) = finalize_walls_and_gates(
         &complex,
+        boundary,
+        plaza_center_for_gates,
         &wall_loops,
         citadel_wall_loop.as_deref(),
         &gate_vids,
         &outer_road_polylines,
+        &bridges,
         is_walled,
         terrain,
     );
@@ -485,6 +490,7 @@ pub(super) fn build_watabou_city_layout(
     //     Buildings (`createAlleys` + `createOrthoBuilding` + `filterOutskirts`), and subtle Farms.
     let landmarks = build_watabou_landmarks(
         &complex,
+        boundary,
         plaza_ward,
         citadel_ward,
         temple_ward,
@@ -536,6 +542,17 @@ pub(super) fn build_watabou_city_layout(
     );
     parks.extend(woodlands);
 
+    let districts = build_city_districts(
+        &complex,
+        boundary,
+        plaza_center,
+        citadel_ward,
+        temple_ward,
+        &buildings,
+        &bridges,
+        terrain,
+    );
+
     GeneratedUrbanLayout {
         plaza_center,
         inner_radius,
@@ -549,6 +566,7 @@ pub(super) fn build_watabou_city_layout(
         buildings,
         parks,
         farms,
+        districts,
     }
 }
 
@@ -1888,7 +1906,7 @@ fn extract_and_smooth_walls_and_gates(
         {
             gates.push(GateCandidate {
                 vertex: best_vid,
-                incoming: Some(*road),
+                incoming: Some(road.clone()),
             });
             gate_angles.push(best_ang);
         }
@@ -2202,12 +2220,12 @@ fn route_and_smooth_streets(
 
     for gate in gate_candidates {
         let point = complex.vertices[gate.vertex];
-        let bearing = gate.incoming.map_or_else(
+        let bearing = gate.incoming.as_ref().map_or_else(
             || (point.y_m - plaza_center.y_m).atan2(point.x_m - plaza_center.x_m),
             |road| road.bearing_rad,
         );
         if let Some(approach) =
-            trace_outer_approach(point, bearing, gate.incoming, &inner_mask, terrain)
+            trace_outer_approach(point, bearing, gate.incoming.as_ref(), &inner_mask, terrain)
         {
             approaches.push(approach);
             gate_vids.push(gate.vertex);
@@ -2301,7 +2319,7 @@ fn route_and_smooth_streets(
             trace_outer_approach(
                 plaza_center,
                 road.bearing_rad,
-                Some(*road),
+                Some(road),
                 &unmasked,
                 terrain,
             )
@@ -2685,7 +2703,7 @@ fn route_and_smooth_streets(
 fn trace_outer_approach(
     start: CityPoint2,
     bearing: f32,
-    incoming: Option<IncomingMacroRoad>,
+    incoming: Option<&IncomingMacroRoad>,
     inner_mask: &[bool],
     terrain: &TerrainView<'_>,
 ) -> Option<(CityRoadPolyline, Vec<CityBridgeSegment>)> {
@@ -2699,12 +2717,14 @@ fn trace_outer_approach(
     }
     let points = smooth_polyline_pinned(&raw, 3);
     let bridges = collect_river_bridges(&points, terrain)?;
-    let entry_label =
-        incoming.map_or_else(|| directional_road_label(bearing), |road| road.label_zh());
+    let entry_label = incoming.map_or_else(
+        || directional_road_label(bearing).to_owned(),
+        IncomingMacroRoad::label_zh,
+    );
     let road = CityRoadPolyline {
         kind: CityRoadKind::MajorArterial,
         points,
-        entry_label: Some(entry_label.to_owned()),
+        entry_label: Some(entry_label),
     };
     Some((road, bridges))
 }
@@ -3074,12 +3094,16 @@ fn directional_road_label(ang: f32) -> &'static str {
 // Stage 6: Finalize Curtain Walls, Citadel Bailey Wall, Towers & Gatehouses
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_walls_and_gates(
     complex: &SharedWardComplex,
+    boundary: &CityBoundaryConditions,
+    plaza_center: CityPoint2,
     wall_loops: &[Vec<usize>],
     citadel_loop: Option<&[usize]>,
     gate_vids: &[usize],
     outer_roads: &[Vec<CityPoint2>],
+    bridges: &[CityBridgeSegment],
     is_walled: bool,
     terrain: &TerrainView<'_>,
 ) -> (Vec<CityWallChain>, Vec<CityGatehouse>) {
@@ -3109,6 +3133,8 @@ fn finalize_walls_and_gates(
 
     // Build Gatehouse descriptors oriented along each gate's outgoing road tangent.
     let mut gates = Vec::new();
+    let mut used_gate_names: HashSet<String> = HashSet::new();
+    let is_pass = boundary.has_tag(CityFeatureTag::PassFortress);
     for (gi, &gvid) in gate_vids.iter().enumerate() {
         let pos = complex.vertices[gvid];
         let angle_rad = outer_roads
@@ -3121,9 +3147,37 @@ fn finalize_walls_and_gates(
                 }
             })
             .unwrap_or(0.0);
+        let dir = compass_8_zh((pos.y_m - plaza_center.y_m).atan2(pos.x_m - plaza_center.x_m));
+        let near_bridge = bridges
+            .iter()
+            .any(|br| br.points.iter().any(|p| p.distance_to(pos) <= 95.0));
+        let base_name = if near_bridge {
+            format!("{dir}桥门")
+        } else if is_pass {
+            format!("{dir}关门")
+        } else {
+            format!("{dir}门")
+        };
+        let name_zh = if used_gate_names.insert(base_name.clone()) {
+            base_name
+        } else {
+            let alt = if terrain.dist_water_m[terrain.idx(pos.x_m, pos.y_m)] < 35.0 {
+                format!("{dir}水门")
+            } else {
+                format!("外{dir}门")
+            };
+            if used_gate_names.insert(alt.clone()) {
+                alt
+            } else {
+                let indexed = format!("{dir}门{}", gi + 1);
+                used_gate_names.insert(indexed.clone());
+                indexed
+            }
+        };
         gates.push(CityGatehouse {
             position: pos,
             angle_rad,
+            name_zh,
         });
     }
 
@@ -3620,6 +3674,7 @@ fn compute_ward_block(
 #[allow(clippy::too_many_arguments)]
 fn build_watabou_landmarks(
     complex: &SharedWardComplex,
+    boundary: &CityBoundaryConditions,
     plaza_ward: usize,
     citadel_ward: Option<usize>,
     temple_ward: Option<usize>,
@@ -3661,9 +3716,19 @@ fn build_watabou_landmarks(
                 (radius_m * 0.26).clamp(4.5, 8.0),
             );
         }
+        let plaza_name = if boundary.is_capital {
+            "御前大集市"
+        } else if boundary.has_tag(CityFeatureTag::SeaPort) {
+            "港市广场"
+        } else if boundary.has_tag(CityFeatureTag::RiverPort) {
+            "河市广场"
+        } else {
+            "中央集市"
+        };
         let parts = vec![monument];
         landmarks.push(CityLandmark {
             kind: CityLandmarkKind::Plaza,
+            name_zh: plaza_name.to_owned(),
             polygon: plaza_block,
             parts,
             center,
@@ -3695,8 +3760,18 @@ fn build_watabou_landmarks(
                     oriented_rect(wing_c, obb.ux, obb.uy, main_h * 0.92, main_w * 0.65),
                 ];
             }
+            let citadel_name = if boundary.is_capital {
+                "王城内堡"
+            } else if boundary.has_tag(CityFeatureTag::PassFortress) {
+                "镇关要塞"
+            } else if boundary.has_tag(CityFeatureTag::BorderBastion) {
+                "边防要塞"
+            } else {
+                "高地要塞"
+            };
             landmarks.push(CityLandmark {
                 kind: CityLandmarkKind::Citadel,
+                name_zh: citadel_name.to_owned(),
                 polygon: raw,
                 parts,
                 center,
@@ -3726,8 +3801,18 @@ fn build_watabou_landmarks(
                 oriented_rect(center, obb.ux, obb.uy, nave_l, nave_w),
                 oriented_rect(trans_c, obb.ux, obb.uy, trans_w, trans_l),
             ];
+            let temple_name = match boundary.culture_archetype {
+                Some(CultureArchetype::Maritime) => "海潮圣殿",
+                Some(CultureArchetype::Highland) => "山岳圣堂",
+                Some(CultureArchetype::Woodland) => "林荫圣殿",
+                Some(CultureArchetype::Riverine) => "江川圣殿",
+                Some(CultureArchetype::Lacustrine) => "澄湖圣堂",
+                Some(CultureArchetype::Nomadic) => "苍穹祭坛",
+                Some(CultureArchetype::Agrarian) | None => "大圣殿",
+            };
             landmarks.push(CityLandmark {
                 kind: CityLandmarkKind::Temple,
+                name_zh: temple_name.to_owned(),
                 polygon: block,
                 parts,
                 center,
@@ -6201,4 +6286,682 @@ fn dist_to_polyline(px: f32, py: f32, pts: &[CityPoint2]) -> f32 {
         best = best.min((px - cx).hypot(py - cy));
     }
     best
+}
+
+fn compass_8_zh(angle_rad: f32) -> &'static str {
+    let deg = angle_rad.to_degrees().rem_euclid(360.0);
+    if !(22.5..337.5).contains(&deg) {
+        "东"
+    } else if deg < 67.5 {
+        "东南"
+    } else if deg < 112.5 {
+        "南"
+    } else if deg < 157.5 {
+        "西南"
+    } else if deg < 202.5 {
+        "西"
+    } else if deg < 247.5 {
+        "西北"
+    } else if deg < 292.5 {
+        "北"
+    } else {
+        "东北"
+    }
+}
+
+fn compass_4_zh(angle_rad: f32) -> &'static str {
+    let deg = angle_rad.to_degrees().rem_euclid(360.0);
+    if !(45.0..315.0).contains(&deg) {
+        "东"
+    } else if deg < 135.0 {
+        "南"
+    } else if deg < 225.0 {
+        "西"
+    } else {
+        "北"
+    }
+}
+
+fn ward_archetype_to_district_zone(archetype: WardArchetype) -> Option<CityBuildingZone> {
+    match archetype {
+        WardArchetype::Merchant => Some(CityBuildingZone::Merchant),
+        WardArchetype::Craftsmen => Some(CityBuildingZone::Craftsmen),
+        WardArchetype::Patriciate => Some(CityBuildingZone::Patriciate),
+        WardArchetype::Administration => Some(CityBuildingZone::Administration),
+        WardArchetype::Military => Some(CityBuildingZone::Military),
+        WardArchetype::Slum => Some(CityBuildingZone::Slum),
+        WardArchetype::Dockside => Some(CityBuildingZone::Dockside),
+        WardArchetype::GateSuburb => Some(CityBuildingZone::Suburb),
+        WardArchetype::Market
+        | WardArchetype::Castle
+        | WardArchetype::Cathedral
+        | WardArchetype::Park
+        | WardArchetype::Farmstead
+        | WardArchetype::Wild
+        | WardArchetype::Water
+        | WardArchetype::Cliff => None,
+    }
+}
+
+struct DistrictCluster {
+    zone: CityBuildingZone,
+    is_inner: bool,
+    wards: Vec<usize>,
+}
+
+/// Clusters contiguous functional urban wards and populated gate suburbs into named
+/// [`CityDistrict`] quarters with guaranteed interior anchors and deterministic, non-duplicate
+/// Chinese names grounded in geography, urban archetype, and M4 culture.
+#[allow(clippy::too_many_arguments)]
+fn build_city_districts(
+    complex: &SharedWardComplex,
+    boundary: &CityBoundaryConditions,
+    plaza_center: CityPoint2,
+    citadel_ward: Option<usize>,
+    temple_ward: Option<usize>,
+    buildings: &[CityBuildingFootprint],
+    bridges: &[CityBridgeSegment],
+    terrain: &TerrainView<'_>,
+) -> Vec<CityDistrict> {
+    let n_wards = complex.wards.len();
+
+    // Special case: Nomadic camps group inner tent rings into central + directional camp quarters.
+    if boundary.morphology == CityMorphology::NomadicCamp {
+        let mut inner_wards: Vec<usize> = (0..n_wards)
+            .filter(|&wid| complex.wards[wid].archetype.is_inner())
+            .collect();
+        if inner_wards.is_empty() {
+            return Vec::new();
+        }
+        inner_wards.sort_by(|&a, &b| {
+            let da = complex.wards[a].centroid.distance_to(plaza_center);
+            let db = complex.wards[b].centroid.distance_to(plaza_center);
+            da.total_cmp(&db).then_with(|| a.cmp(&b))
+        });
+        let core_n = (inner_wards.len() / 3).clamp(1, 3);
+        let mut buckets: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+        for (rank, wid) in inner_wards.into_iter().enumerate() {
+            let key = if rank < core_n {
+                "中帐王营"
+            } else {
+                let c = complex.wards[wid].centroid;
+                match compass_4_zh((c.y_m - plaza_center.y_m).atan2(c.x_m - plaza_center.x_m)) {
+                    "东" => "东牧营",
+                    "南" => "南牧营",
+                    "西" => "西牧营",
+                    _ => "北牧营",
+                }
+            };
+            buckets.entry(key).or_default().push(wid);
+        }
+        let mut districts = Vec::new();
+        for (name, wards) in buckets {
+            if let Some(d) = finalize_district_cluster(
+                complex,
+                &wards,
+                CityBuildingZone::NomadTent,
+                true,
+                name.to_owned(),
+            ) {
+                districts.push(d);
+            }
+        }
+        districts.sort_by(|a, b| {
+            b.radius_m
+                .total_cmp(&a.radius_m)
+                .then_with(|| a.name_zh.cmp(&b.name_zh))
+        });
+        return districts;
+    }
+
+    // 1. Collect actual buildings inside each GateSuburb ward so sparse 2-hut outskirts never
+    //    get phantom labels, and so dense suburbs anchor directly over their buildings rather
+    //    than over empty outer Voronoi meadow/woodland corners!
+    let mut ward_suburb_bldgs: Vec<Vec<CityPoint2>> = vec![Vec::new(); n_wards];
+    for (wid, w) in complex.wards.iter().enumerate() {
+        if w.archetype != WardArchetype::GateSuburb {
+            continue;
+        }
+        let poly = complex.ward_polygon(wid);
+        let r_bound = (w.area / PI).sqrt() * 2.2 + 24.0;
+        for b in buildings {
+            if b.center.distance_to(w.centroid) <= r_bound && point_in_polygon(b.center, &poly) {
+                ward_suburb_bldgs[wid].push(b.center);
+            }
+        }
+    }
+
+    // 2. BFS connected components over same-archetype inner wards and populated GateSuburb wards.
+    let mut visited = vec![false; n_wards];
+    let mut clusters: Vec<DistrictCluster> = Vec::new();
+    for start in 0..n_wards {
+        if visited[start] {
+            continue;
+        }
+        let arch = complex.wards[start].archetype;
+        let Some(zone) = ward_archetype_to_district_zone(arch) else {
+            continue;
+        };
+        let is_inner = arch.is_inner();
+        if !is_inner && ward_suburb_bldgs[start].is_empty() {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &v in &complex.wards[u].neighbors {
+                if visited[v] || complex.wards[v].archetype != arch {
+                    continue;
+                }
+                if !is_inner && ward_suburb_bldgs[v].is_empty() {
+                    continue;
+                }
+                visited[v] = true;
+                queue.push_back(v);
+            }
+        }
+        if !is_inner {
+            let total_bldgs: usize = comp.iter().map(|&w| ward_suburb_bldgs[w].len()).sum();
+            if total_bldgs < 12 {
+                continue;
+            }
+        }
+        comp.sort_unstable();
+        clusters.push(DistrictCluster {
+            zone,
+            is_inner,
+            wards: comp,
+        });
+    }
+
+    // 3. Split oversized Craftsmen clusters (>= 7 wards) along their major spatial axis so
+    //    metropolises get balanced district coverage across opposite quarters.
+    let mut split_clusters = Vec::with_capacity(clusters.len() + 2);
+    for c in clusters {
+        if c.is_inner && c.zone == CityBuildingZone::Craftsmen && c.wards.len() >= 7 {
+            let (xs_min, xs_max, ys_min, ys_max) = c.wards.iter().fold(
+                (
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ),
+                |(x0, x1, y0, y1), &wid| {
+                    let p = complex.wards[wid].centroid;
+                    (x0.min(p.x_m), x1.max(p.x_m), y0.min(p.y_m), y1.max(p.y_m))
+                },
+            );
+            let split_x = (xs_max - xs_min) >= (ys_max - ys_min);
+            let mut ordered = c.wards;
+            ordered.sort_by(|&a, &b| {
+                let pa = complex.wards[a].centroid;
+                let pb = complex.wards[b].centroid;
+                let ka = if split_x { pa.x_m } else { pa.y_m };
+                let kb = if split_x { pb.x_m } else { pb.y_m };
+                ka.total_cmp(&kb).then_with(|| a.cmp(&b))
+            });
+            let mid = ordered.len() / 2;
+            let right = ordered.split_off(mid);
+            split_clusters.push(DistrictCluster {
+                zone: c.zone,
+                is_inner: true,
+                wards: ordered,
+            });
+            split_clusters.push(DistrictCluster {
+                zone: c.zone,
+                is_inner: true,
+                wards: right,
+            });
+        } else {
+            split_clusters.push(c);
+        }
+    }
+    let mut clusters = split_clusters;
+
+    // 4. Merge tiny 1-ward inner islands when inner district count exceeds 7 so the map stays
+    //    readable while every built ward still belongs to a named district. Prefer merging
+    //    duplicate-archetype 1-ward islands first (e.g. scattered single-ward Patriciate/Admin
+    //    blocks) before touching unique quarters.
+    loop {
+        let inner_count = clusters.iter().filter(|c| c.is_inner).count();
+        if inner_count <= 7 {
+            break;
+        }
+        let candidate = clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                if !c.is_inner || c.wards.len() != 1 {
+                    return false;
+                }
+                let same_zone_clusters = clusters
+                    .iter()
+                    .filter(|other| other.is_inner && other.zone == c.zone)
+                    .count();
+                same_zone_clusters > 1
+                    || matches!(
+                        c.zone,
+                        CityBuildingZone::Craftsmen
+                            | CityBuildingZone::Slum
+                            | CityBuildingZone::Merchant
+                    )
+            })
+            .min_by(|(_, a), (_, b)| {
+                let aa = complex.wards[a.wards[0]].area;
+                let ab = complex.wards[b.wards[0]].area;
+                aa.total_cmp(&ab)
+            })
+            .map(|(idx, _)| idx);
+        let Some(src_idx) = candidate else {
+            break;
+        };
+        let src_wid = clusters[src_idx].wards[0];
+        let target = clusters
+            .iter()
+            .enumerate()
+            .filter(|&(idx, c)| {
+                idx != src_idx
+                    && c.is_inner
+                    && c.wards
+                        .iter()
+                        .any(|&w| complex.wards[src_wid].neighbors.contains(&w))
+            })
+            .max_by(|(_, a), (_, b)| {
+                let same_zone_a = usize::from(a.zone == clusters[src_idx].zone);
+                let same_zone_b = usize::from(b.zone == clusters[src_idx].zone);
+                same_zone_a
+                    .cmp(&same_zone_b)
+                    .then_with(|| a.wards.len().cmp(&b.wards.len()))
+            })
+            .map(|(idx, _)| idx);
+        let Some(dst_idx) = target else {
+            break;
+        };
+        let moved = clusters.remove(src_idx);
+        let adj_dst = if dst_idx > src_idx {
+            dst_idx - 1
+        } else {
+            dst_idx
+        };
+        clusters[adj_dst].wards.extend(moved.wards);
+    }
+
+    // 5. Sort clusters deterministically (inner largest first, then suburbs largest first) and
+    //    assign unique, geographically and culturally grounded Chinese names.
+    clusters.sort_by(|a, b| {
+        let area_a: f32 = a.wards.iter().map(|&w| complex.wards[w].area).sum();
+        let area_b: f32 = b.wards.iter().map(|&w| complex.wards[w].area).sum();
+        b.is_inner
+            .cmp(&a.is_inner)
+            .then_with(|| area_b.total_cmp(&area_a))
+            .then_with(|| a.wards.first().cmp(&b.wards.first()))
+    });
+
+    let plaza_elev = terrain.elevation_m[terrain.idx(plaza_center.x_m, plaza_center.y_m)];
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut districts = Vec::with_capacity(clusters.len());
+    for (ci, cluster) in clusters.into_iter().enumerate() {
+        let name_zh = pick_district_name(
+            complex,
+            &cluster,
+            ci,
+            boundary,
+            plaza_center,
+            plaza_elev,
+            citadel_ward,
+            temple_ward,
+            bridges,
+            terrain,
+            &mut used_names,
+        );
+        let suburb_anchor_override = if !cluster.is_inner {
+            let pts: Vec<CityPoint2> = cluster
+                .wards
+                .iter()
+                .flat_map(|&w| ward_suburb_bldgs[w].iter().copied())
+                .collect();
+            if pts.is_empty() {
+                None
+            } else {
+                let n = pts.len() as f32;
+                let mean = CityPoint2::new(
+                    pts.iter().map(|p| p.x_m).sum::<f32>() / n,
+                    pts.iter().map(|p| p.y_m).sum::<f32>() / n,
+                );
+                // Snap to the building closest to the cluster mean so the anchor is strictly
+                // inside one of the cluster's member ward polygons and sits over real roofs!
+                pts.into_iter()
+                    .min_by(|a, b| a.distance_to(mean).total_cmp(&b.distance_to(mean)))
+            }
+        } else {
+            None
+        };
+        if let Some(mut d) = finalize_district_cluster(
+            complex,
+            &cluster.wards,
+            cluster.zone,
+            cluster.is_inner,
+            name_zh,
+        ) {
+            if let Some(sa) = suburb_anchor_override {
+                d.anchor = sa;
+            }
+            districts.push(d);
+        }
+    }
+    districts
+}
+
+fn finalize_district_cluster(
+    complex: &SharedWardComplex,
+    wards: &[usize],
+    zone: CityBuildingZone,
+    is_inner: bool,
+    name_zh: String,
+) -> Option<CityDistrict> {
+    if wards.is_empty() {
+        return None;
+    }
+    let mut total_area = 0.0_f32;
+    let mut sx = 0.0_f32;
+    let mut sy = 0.0_f32;
+    let mut polygons = Vec::with_capacity(wards.len());
+    for &wid in wards {
+        let w = &complex.wards[wid];
+        let a = w.area.max(1.0);
+        total_area += a;
+        sx += w.centroid.x_m * a;
+        sy += w.centroid.y_m * a;
+        let poly = complex.ward_polygon(wid);
+        if poly.len() >= 3 {
+            polygons.push(poly);
+        }
+    }
+    if polygons.is_empty() || total_area <= 1.0 {
+        return None;
+    }
+    let cluster_c = CityPoint2::new(sx / total_area, sy / total_area);
+    // Anchor strictly inside the most central (or largest) member ward using an interior
+    // pole-of-inaccessibility sample so even crescent/concave waterfront wards place their
+    // label strictly inside their own polygon!
+    let anchor_wid = wards
+        .iter()
+        .copied()
+        .min_by(|&a, &b| {
+            let wa = &complex.wards[a];
+            let wb = &complex.wards[b];
+            let sa = wa.centroid.distance_to(cluster_c) - wa.area.sqrt() * 0.25;
+            let sb = wb.centroid.distance_to(cluster_c) - wb.area.sqrt() * 0.25;
+            sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+        })
+        .unwrap_or(wards[0]);
+    let anchor_poly = complex.ward_polygon(anchor_wid);
+    let anchor = interior_visual_center(&anchor_poly, complex.wards[anchor_wid].centroid);
+    Some(CityDistrict {
+        name_zh,
+        zone,
+        anchor,
+        radius_m: (total_area / PI).sqrt(),
+        is_inner,
+        polygons,
+    })
+}
+
+/// Computes a guaranteed-interior visual center (approximate pole of inaccessibility) for a
+/// simple possibly-concave ward polygon by sampling its bounding box and picking the interior
+/// point farthest from all polygon edges.
+fn interior_visual_center(poly: &[CityPoint2], fallback: CityPoint2) -> CityPoint2 {
+    if poly.len() < 3 {
+        return fallback;
+    }
+    let edge_clearance = |p: CityPoint2| -> f32 {
+        let mut best = f32::INFINITY;
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            let dx = b.x_m - a.x_m;
+            let dy = b.y_m - a.y_m;
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 1e-6 {
+                (((p.x_m - a.x_m) * dx + (p.y_m - a.y_m) * dy) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (p.x_m - (a.x_m + dx * t)).hypot(p.y_m - (a.y_m + dy * t));
+            best = best.min(d);
+        }
+        best
+    };
+
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &p in poly {
+        min_x = min_x.min(p.x_m);
+        max_x = max_x.max(p.x_m);
+        min_y = min_y.min(p.y_m);
+        max_y = max_y.max(p.y_m);
+    }
+    let mut best_pt = fallback;
+    let mut best_clear = if point_in_polygon(fallback, poly) {
+        edge_clearance(fallback)
+    } else {
+        -1.0
+    };
+    let steps = 8usize;
+    for iy in 1..steps {
+        let ty = iy as f32 / steps as f32;
+        let y = min_y + (max_y - min_y) * ty;
+        for ix in 1..steps {
+            let tx = ix as f32 / steps as f32;
+            let x = min_x + (max_x - min_x) * tx;
+            let cand = CityPoint2::new(x, y);
+            if point_in_polygon(cand, poly) {
+                let c = edge_clearance(cand);
+                if c > best_clear {
+                    best_clear = c;
+                    best_pt = cand;
+                }
+            }
+        }
+    }
+    best_pt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_district_name(
+    complex: &SharedWardComplex,
+    cluster: &DistrictCluster,
+    cluster_idx: usize,
+    boundary: &CityBoundaryConditions,
+    plaza_center: CityPoint2,
+    plaza_elev: f32,
+    citadel_ward: Option<usize>,
+    temple_ward: Option<usize>,
+    bridges: &[CityBridgeSegment],
+    terrain: &TerrainView<'_>,
+    used: &mut HashSet<String>,
+) -> String {
+    let mut sx = 0.0_f32;
+    let mut sy = 0.0_f32;
+    let mut w_sum = 0.0_f32;
+    let mut min_dw = f32::INFINITY;
+    let mut elev_sum = 0.0_f32;
+    let mut near_citadel = false;
+    let mut near_temple = false;
+    for &wid in &cluster.wards {
+        let w = &complex.wards[wid];
+        let a = w.area.max(1.0);
+        sx += w.centroid.x_m * a;
+        sy += w.centroid.y_m * a;
+        w_sum += a;
+        min_dw = min_dw.min(w.min_dist_water);
+        elev_sum += terrain.elevation_m[terrain.idx(w.centroid.x_m, w.centroid.y_m)] * a;
+        if let Some(cw) = citadel_ward {
+            if w.neighbors.contains(&cw) {
+                near_citadel = true;
+            }
+        }
+        if let Some(tw) = temple_ward {
+            if w.neighbors.contains(&tw) {
+                near_temple = true;
+            }
+        }
+    }
+    let center = CityPoint2::new(sx / w_sum.max(1.0), sy / w_sum.max(1.0));
+    let mean_elev = elev_sum / w_sum.max(1.0);
+    let angle = (center.y_m - plaza_center.y_m).atan2(center.x_m - plaza_center.x_m);
+    let dir4 = compass_4_zh(angle);
+    let dir8 = compass_8_zh(angle);
+    let is_elevated = mean_elev > plaza_elev + 8.5;
+    let is_waterfront = min_dw < 26.0;
+    let near_bridge = bridges
+        .iter()
+        .any(|br| br.points.iter().any(|p| p.distance_to(center) <= 135.0));
+
+    let hash_offset = (boundary
+        .seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((cluster_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        >> 32) as usize;
+
+    let mut candidates: Vec<String> = Vec::new();
+    match cluster.zone {
+        CityBuildingZone::Dockside => {
+            let pool = if boundary.coast.is_some()
+                && !boundary.coast.as_ref().is_some_and(|c| c.is_lake)
+            {
+                ["海埠坊", "泊船坊", "船坞坊", "盐仓坊", "渔市坊", "潮岸坊"]
+            } else {
+                ["河埠坊", "渡口坊", "漕运坊", "泊船坊", "渔市坊", "临江坊"]
+            };
+            for k in 0..pool.len() {
+                candidates.push(pool[(hash_offset + k) % pool.len()].to_owned());
+            }
+            candidates.push(format!("{dir4}港坊"));
+        }
+        CityBuildingZone::Administration => {
+            let pool = if boundary.is_capital {
+                ["王庭坊", "内廷坊", "司政坊", "文书坊"]
+            } else {
+                ["官署坊", "议事坊", "文书坊", "司政坊"]
+            };
+            for k in 0..pool.len() {
+                candidates.push(pool[(hash_offset + k) % pool.len()].to_owned());
+            }
+        }
+        CityBuildingZone::Military => {
+            if boundary.has_tag(CityFeatureTag::PassFortress) {
+                candidates.extend(["关防营", "镇关营"].iter().map(|s| (*s).to_owned()));
+            }
+            if near_citadel {
+                candidates.push("堡下营".to_owned());
+            }
+            let pool = ["卫戍营", "铁卫坊", "校场坊", "军械坊", "戍墙营"];
+            for k in 0..pool.len() {
+                candidates.push(pool[(hash_offset + k) % pool.len()].to_owned());
+            }
+        }
+        CityBuildingZone::Patriciate => {
+            if is_elevated {
+                candidates.push("高台宅坊".to_owned());
+            }
+            if near_temple {
+                candidates.push("圣堂雅坊".to_owned());
+            }
+            let pool = ["勋贵坊", "高门坊", "林苑坊", "世家坊", "锦绣坊", "翠庭坊"];
+            for k in 0..pool.len() {
+                candidates.push(pool[(hash_offset + k) % pool.len()].to_owned());
+            }
+        }
+        CityBuildingZone::Merchant => {
+            match boundary.culture_archetype {
+                Some(CultureArchetype::Maritime) => {
+                    candidates.extend(["海商坊", "舶来坊"].iter().map(|s| (*s).to_owned()));
+                }
+                Some(CultureArchetype::Riverine | CultureArchetype::Lacustrine) => {
+                    candidates.extend(["水运坊", "漕商坊"].iter().map(|s| (*s).to_owned()));
+                }
+                _ => {}
+            }
+            if is_waterfront {
+                candidates.push("临水商坊".to_owned());
+            }
+            let pool = ["金秤坊", "绸缎坊", "货栈街", "牙行街", "银市坊", "商肆坊"];
+            for k in 0..pool.len() {
+                candidates.push(pool[(hash_offset + k) % pool.len()].to_owned());
+            }
+        }
+        CityBuildingZone::Craftsmen => {
+            match boundary.culture_archetype {
+                Some(CultureArchetype::Woodland) => {
+                    candidates.extend(["木作坊", "林工坊"].iter().map(|s| (*s).to_owned()));
+                }
+                Some(CultureArchetype::Highland) => {
+                    candidates.extend(["冶铁坊", "采石坊"].iter().map(|s| (*s).to_owned()));
+                }
+                Some(CultureArchetype::Maritime) => {
+                    candidates.extend(["缆绳坊", "造船坊"].iter().map(|s| (*s).to_owned()));
+                }
+                _ => {}
+            }
+            let base = [
+                "铁匠坊",
+                "织造坊",
+                "陶窑坊",
+                "皮匠坊",
+                "铜匠街",
+                "石作坊",
+                "染坊街",
+                "木作坊",
+            ];
+            for k in 0..base.len() {
+                candidates.push(base[(hash_offset + k) % base.len()].to_owned());
+            }
+            candidates.push(format!("{dir4}工坊"));
+        }
+        CityBuildingZone::Slum => {
+            if is_waterfront {
+                candidates.push("河滩下坊".to_owned());
+            }
+            let base = ["下城坊", "炭市坊", "旧巷坊", "砖窑坊", "草市坊", "苦力坊"];
+            for k in 0..base.len() {
+                candidates.push(base[(hash_offset + k) % base.len()].to_owned());
+            }
+            candidates.push(format!("{dir4}隅坊"));
+        }
+        CityBuildingZone::Suburb => {
+            if near_bridge && boundary.river.is_some() {
+                candidates.push("桥头外坊".to_owned());
+                candidates.push("对岸新坊".to_owned());
+            }
+            candidates.push(format!("{dir8}关外坊"));
+            candidates.push(format!("{dir4}门外郭"));
+            candidates.push(format!("{dir4}郊新坊"));
+            candidates.push(format!("{dir8}郊市集"));
+        }
+        CityBuildingZone::Farmstead => {
+            candidates.push(format!("{dir4}郊农庄"));
+        }
+        CityBuildingZone::NomadTent => {
+            candidates.push(format!("{dir4}牧营"));
+        }
+    }
+
+    // Rotate starting choice slightly by hash_offset for non-contextual pools so two cities
+    // don't always start with the exact same first word, while keeping top contextual cues first.
+    for cand in &candidates {
+        if used.insert(cand.clone()) {
+            return cand.clone();
+        }
+    }
+    let fallback = format!("{dir8}城坊{}", cluster_idx + 1);
+    used.insert(fallback.clone());
+    fallback
 }
