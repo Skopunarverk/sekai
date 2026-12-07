@@ -21,6 +21,9 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 /// Grid rows of the local tangent-plane terrain canvas (aspect ratio `10:7`).
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
+/// Identity of the local terrain and layout generator, independent of its terrain noise seed.
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 7;
+
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
 pub const CITY_PLAN_METROPOLIS_WIDTH_M: f32 = 1_240.0;
@@ -40,6 +43,9 @@ pub const CITY_PLAN_MAX_ARABLE_SLOPE_DEG: f32 = 13.0;
 
 /// Maximum coastal bank slope in degrees eligible for harbor quays and wooden piers.
 pub const CITY_PLAN_MAX_HARBOR_SLOPE_DEG: f32 = 12.0;
+
+/// Existing M6 R8 quay proximity envelope, in metres from the local water raster.
+pub const CITY_PLAN_QUAY_EDGE_DISTANCE_M: f32 = 18.0;
 
 /// Nominal spacing in metres between masonry watchtowers along fortified land walls.
 pub const CITY_PLAN_WALL_TOWER_SPACING_M: f32 = 56.0;
@@ -568,6 +574,8 @@ pub enum CityPlanValidationError {
 pub struct LocalCityPlan {
     /// Boundary conditions extracted from Sekai's published truth layer T.
     pub boundary: CityBoundaryConditions,
+    /// Version of the generator that produced this plan.
+    pub generator_version: u32,
     /// Raster grid columns.
     pub grid_width: usize,
     /// Raster grid rows.

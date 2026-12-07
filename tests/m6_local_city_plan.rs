@@ -10,8 +10,9 @@ use sekai::generators::human::{
 };
 use sekai::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
 use sekai::world::human::{
-    CityBuildingZone, CityFeatureTag, CityLandmarkKind, CitySurfaceKind, CultureArchetype,
-    HumanGeographyMode, LocalCityPlan, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    CityBuildingZone, CityFeatureTag, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
+    CultureArchetype, HumanGeographyMode, LocalCityPlan, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_QUAY_EDGE_DISTANCE_M,
 };
 use sekai::world::natural::NaturalQualityProfile;
 
@@ -108,6 +109,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
     );
 
     let mut exported = Vec::new();
+    let mut terrain_failures = Vec::new();
     for (slot_label, sid) in picks {
         let t0 = Instant::now();
         let boundary = extract_city_boundary_conditions(
@@ -190,11 +192,177 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             assert_eq!(r.zone_label_zh, "中心集市");
         }
 
+        // These depend on the final shared geometry and reproduced on this same four-city fixture.
+        for pier in &plan.piers {
+            let r = plan.sample_point(pier.base.x_m, pier.base.y_m);
+            if r.surface.is_water() || r.slope_deg > CITY_PLAN_MAX_HARBOR_SLOPE_DEG {
+                terrain_failures.push(format!(
+                    "{}: pier base at {:.1}°",
+                    boundary.name_latin, r.slope_deg
+                ));
+            }
+            if let Some(main_wall) = plan.wall_chains.first() {
+                let min_wall_d = main_wall
+                    .points
+                    .windows(2)
+                    .map(|seg| point_to_segment_dist(pier.base, seg[0], seg[1]))
+                    .fold(f32::INFINITY, f32::min);
+                if min_wall_d > 26.0 {
+                    terrain_failures.push(format!(
+                        "{}: detached pier {:.1} m from quay wall",
+                        boundary.name_latin, min_wall_d
+                    ));
+                }
+            }
+        }
+        for wall in &plan.wall_chains {
+            for (edge, &is_quay) in wall.points.windows(2).zip(&wall.waterfront_flags) {
+                let (a, b) = (edge[0], edge[1]);
+                let mid = CityPoint2::new((a.x_m + b.x_m) * 0.5, (a.y_m + b.y_m) * 0.5);
+                if is_quay
+                    && [a, b, mid].iter().any(|p| {
+                        plan.dist_water_m[plan.grid_index_at(p.x_m, p.y_m)]
+                            >= CITY_PLAN_QUAY_EDGE_DISTANCE_M
+                    })
+                {
+                    terrain_failures.push(format!("{}: inland quay", boundary.name_latin));
+                    break;
+                }
+            }
+        }
+        if boundary.river.is_some() {
+            if let Some(main_wall) = plan.wall_chains.first() {
+                let mut quay_dists: Vec<f32> = main_wall
+                    .points
+                    .windows(2)
+                    .zip(&main_wall.waterfront_flags)
+                    .filter_map(|(edge, &is_quay)| {
+                        if !is_quay {
+                            return None;
+                        }
+                        let mid = CityPoint2::new(
+                            (edge[0].x_m + edge[1].x_m) * 0.5,
+                            (edge[0].y_m + edge[1].y_m) * 0.5,
+                        );
+                        Some(plan.dist_water_m[plan.grid_index_at(mid.x_m, mid.y_m)])
+                    })
+                    .collect();
+                quay_dists.sort_by(|a, b| a.total_cmp(b));
+                let med = quay_dists
+                    .get(quay_dists.len() / 2)
+                    .copied()
+                    .unwrap_or(999.0);
+                if quay_dists.len() < 12 || med > plan.cell_size_m * 2.0 {
+                    terrain_failures.push(format!(
+                        "{}: recessed riverfront quay (count={}, median_dw={:.1}m)",
+                        boundary.name_latin,
+                        quay_dists.len(),
+                        med
+                    ));
+                }
+            }
+        }
+        if boundary.river.is_some() && plan.bridges.is_empty() {
+            terrain_failures.push(format!("{}: river crossing lost", boundary.name_latin));
+        }
+        for road in plan
+            .roads
+            .iter()
+            .filter(|r| r.kind == CityRoadKind::MajorArterial)
+        {
+            let real_approach = boundary
+                .incoming_roads
+                .iter()
+                .any(|r| road.entry_label.as_deref() == Some(r.label_zh()));
+            if !real_approach {
+                let end = road.points.last().expect("arterial has a destination");
+                let border_distance = end
+                    .x_m
+                    .min(end.y_m)
+                    .min(boundary.window_width_m - end.x_m)
+                    .min(boundary.window_height_m - end.y_m);
+                let outlet = plan.sample_point(end.x_m, end.y_m);
+                if border_distance > 2.0 * plan.cell_size_m
+                    || outlet.surface.is_water()
+                    || outlet.is_unbuildable_slope
+                {
+                    terrain_failures.push(format!(
+                        "{}: synthetic road stops inland",
+                        boundary.name_latin
+                    ));
+                }
+            }
+            if plan
+                .bridges
+                .iter()
+                .any(|bridge| road.points.contains(&bridge.points[0]))
+            {
+                let start = road.points[0];
+                if !plan.gates.iter().any(|gate| gate.position == start) {
+                    terrain_failures.push(format!(
+                        "{}: bridge has no city opening",
+                        boundary.name_latin
+                    ));
+                }
+                if !real_approach
+                    && !plan.roads.iter().any(|inner| {
+                        inner.kind == CityRoadKind::SecondaryInner
+                            && inner.points.first() == Some(&start)
+                    })
+                {
+                    terrain_failures.push(format!(
+                        "{}: bridge has no inner street",
+                        boundary.name_latin
+                    ));
+                }
+            }
+        }
+        for bridge in &plan.bridges {
+            for p in [bridge.points[0], bridge.points[bridge.points.len() - 1]] {
+                let r = plan.sample_point(p.x_m, p.y_m);
+                if r.surface.is_water() || r.is_unbuildable_slope {
+                    terrain_failures.push(format!(
+                        "{}: bridge landing at {:.1}°",
+                        boundary.name_latin, r.slope_deg
+                    ));
+                }
+            }
+            let is_dry = |p: &&CityPoint2| {
+                plan.surface[plan.grid_index_at(p.x_m, p.y_m)] == CitySurfaceKind::DryLand
+            };
+            let first = bridge.points[0];
+            let last = bridge.points[bridge.points.len() - 1];
+            let near_bank = bridge.points.iter().take_while(is_dry).last();
+            let far_bank = bridge.points.iter().rev().take_while(is_dry).last();
+            if near_bank.is_none_or(|p| p.distance_to(first) < plan.cell_size_m)
+                || far_bank.is_none_or(|p| p.distance_to(last) < plan.cell_size_m)
+            {
+                terrain_failures.push(format!("{}: short dry bridge landing", boundary.name_latin));
+            }
+        }
+        // One dry bank with water to its left exercises the one-sided stencil.
+        if let Some(i) = (1..plan.surface.len() - 1).find(|&i| {
+            i % plan.grid_width > 0
+                && i % plan.grid_width < plan.grid_width - 1
+                && plan.surface[i - 1].is_water()
+                && plan.surface[i] == CitySurfaceKind::DryLand
+                && plan.surface[i + 1] == CitySurfaceKind::DryLand
+        }) {
+            let dry_dx = (plan.elevation_m[i + 1] - plan.elevation_m[i]) / plan.cell_size_m;
+            if (plan.grad_x[i] - dry_dx).abs() > f32::EPSILON {
+                terrain_failures.push(format!(
+                    "{}: dry gradient uses water bed",
+                    boundary.name_latin
+                ));
+            }
+        }
+
         if std::env::var_os("SEKAI_M6_EXPORT_JSON").is_some() {
             exported.push(pack_plan_json(slot_label, elapsed_ms, &plan));
         }
     }
 
+    assert!(terrain_failures.is_empty(), "{terrain_failures:#?}");
     if let Ok(out_path) = std::env::var("SEKAI_M6_EXPORT_JSON") {
         let json = serde_json::to_string(&exported).expect("serialize preview JSON");
         std::fs::write(&out_path, json).expect("write preview JSON");
@@ -204,6 +372,20 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             out_path
         );
     }
+}
+
+fn point_to_segment_dist(p: CityPoint2, a: CityPoint2, b: CityPoint2) -> f32 {
+    let dx = b.x_m - a.x_m;
+    let dy = b.y_m - a.y_m;
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 1e-6 {
+        (((p.x_m - a.x_m) * dx + (p.y_m - a.y_m) * dy) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a.x_m + dx * t;
+    let cy = a.y_m + dy * t;
+    (p.x_m - cx).hypot(p.y_m - cy)
 }
 
 fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> serde_json::Value {
@@ -240,6 +422,7 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
     let r2 = |v: f32| (v * 100.0).round() / 100.0;
 
     serde_json::json!({
+        "generator_version": plan.generator_version,
         "slot": slot_label,
         "ms": (elapsed_ms * 10.0).round() / 10.0,
         "morph": plan.boundary.morphology.label_zh(),

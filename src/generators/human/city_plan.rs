@@ -28,7 +28,7 @@ use crate::world::human::{
     CityPlanValidationError, CityPoint2, CityRiverBoundary, CitySurfaceKind, CityTensorSample,
     CivilizationSnapshot, CultureArchetype, HabitatSnapshot, IncomingMacroRoad, LocalCityPlan,
     PortKind, SettlementId, SettlementRouteSnapshot, SettlementTier, ToponymySnapshot,
-    CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH,
+    CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH,
 };
 use crate::world::natural::{
     AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKind, EARTH_WATER_REFERENCE_RADIUS_M,
@@ -509,6 +509,7 @@ pub fn extract_city_boundary_conditions(
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(atlas.fingerprint());
+    // Keep the terrain noise seed stable across layout-generator revisions.
     hasher.update(b"sekai.m6.city_plan.v4");
     hasher.update(&settlement_id.raw().to_le_bytes());
     let hash = hasher.finalize();
@@ -569,7 +570,8 @@ pub fn generate_local_city_plan(
     // 1. Local physical terrain field + slope & water distance BFS.
     let (elevation_m, surface) =
         build_local_terrain(boundary, gw, gh, world_w, world_h, cell_m, &mut rng);
-    let (grad_x, grad_y, slope_deg) = compute_gradients_and_slope(&elevation_m, gw, gh, cell_m);
+    let (grad_x, grad_y, slope_deg) =
+        compute_gradients_and_slope(&elevation_m, &surface, gw, gh, cell_m);
     let (dist_water_m, water_gx, water_gy) = compute_water_distance_field(&surface, gw, gh, cell_m);
 
     // 2. Dominant structural axis from morphology & real geography.
@@ -628,6 +630,7 @@ pub fn generate_local_city_plan(
     debug_assert_eq!(elevation_m.len(), total);
     let plan = LocalCityPlan {
         boundary: boundary.clone(),
+        generator_version: CITY_PLAN_GENERATOR_VERSION,
         grid_width: gw,
         grid_height: gh,
         cell_size_m: cell_m,
@@ -969,6 +972,7 @@ fn dist_to_polyline(px: f32, py: f32, pts: &[CityPoint2]) -> f32 {
 
 fn compute_gradients_and_slope(
     elev: &[f32],
+    surface: &[CitySurfaceKind],
     gw: usize,
     gh: usize,
     cell_m: f32,
@@ -980,14 +984,28 @@ fn compute_gradients_and_slope(
     for gy in 0..gh {
         let ym = gy.saturating_sub(1);
         let yp = (gy + 1).min(gh - 1);
-        let dy_m = ((yp - ym).max(1) as f32) * cell_m;
         for gx in 0..gw {
+            let idx = gy * gw + gx;
             let xm = gx.saturating_sub(1);
             let xp = (gx + 1).min(gw - 1);
-            let dx_m = ((xp - xm).max(1) as f32) * cell_m;
-            let dzdx = (elev[gy * gw + xp] - elev[gy * gw + xm]) / dx_m;
-            let dzdy = (elev[yp * gw + gx] - elev[ym * gw + gx]) / dy_m;
-            let idx = gy * gw + gx;
+            let dry = surface[idx] == CitySurfaceKind::DryLand;
+            let derivative = |lo: usize, hi: usize| {
+                // A wet neighbor belongs to the channel or seabed, outside the dry stencil.
+                let lo = if dry && surface[lo].is_water() {
+                    idx
+                } else {
+                    lo
+                };
+                let hi = if dry && surface[hi].is_water() {
+                    idx
+                } else {
+                    hi
+                };
+                let steps = usize::from(lo != idx) + usize::from(hi != idx);
+                (elev[hi] - elev[lo]) / (steps.max(1) as f32 * cell_m)
+            };
+            let dzdx = derivative(gy * gw + xm, gy * gw + xp);
+            let dzdy = derivative(ym * gw + gx, yp * gw + gx);
             gx_arr[idx] = dzdx;
             gy_arr[idx] = dzdy;
             slope_deg[idx] = dzdx.hypot(dzdy).atan().to_degrees();

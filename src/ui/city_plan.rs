@@ -7,7 +7,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use egui::{
-    pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Shape,
+    pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape,
     Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
@@ -17,12 +17,12 @@ use crate::view::CITY_PLAN_PALETTE;
 use crate::world::human::{
     CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
     CivilizationSnapshot, HabitatSnapshot, LocalCityPlan, SettlementId, SettlementRouteSnapshot,
-    ToponymySnapshot, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    ToponymySnapshot, CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::spatial::UnitVector3;
 
-type TerrainTexKey = ([u8; 32], SettlementId, bool, bool, bool);
+type TerrainTexKey = ([u8; 32], SettlementId, u32, bool, bool, bool);
 
 /// Stateful single-slot cache and interactive 2D camera for the embedded M6 city-plan window.
 #[derive(Default)]
@@ -69,11 +69,12 @@ impl CityPlanViewerState {
             && self.plan.as_ref().is_some_and(|p| {
                 p.boundary.world_fingerprint == *world_fp
                     && p.boundary.settlement_id == settlement_id
+                    && p.generator_version == CITY_PLAN_GENERATOR_VERSION
             })
     }
 
     /// Opens the interactive city-plan window for `settlement_id`, reusing the cached
-    /// [`LocalCityPlan`] when `(world_fingerprint, settlement_id)` matches.
+    /// [`LocalCityPlan`] when the world, settlement and generator version match.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_for_settlement(
         &mut self,
@@ -87,7 +88,9 @@ impl CityPlanViewerState {
     ) {
         let world_fp = *atlas.fingerprint();
         if self.plan.as_ref().is_some_and(|p| {
-            p.boundary.world_fingerprint == world_fp && p.boundary.settlement_id == settlement_id
+            p.boundary.world_fingerprint == world_fp
+                && p.boundary.settlement_id == settlement_id
+                && p.generator_version == CITY_PLAN_GENERATOR_VERSION
         }) {
             self.open = true;
             return;
@@ -242,6 +245,7 @@ impl CityPlanViewerState {
         let tex_key: TerrainTexKey = (
             plan.boundary.world_fingerprint,
             plan.boundary.settlement_id,
+            plan.generator_version,
             self.show_contours,
             self.show_unbuildable_slope,
             self.show_zones,
@@ -637,6 +641,209 @@ fn paint_contours(
     }
 }
 
+/// Concave-safe 2D polygon fill via ear-clipping triangulation (handles curved-boulevard and
+/// curved-riverfront non-convex wards cleanly without triangle-fan overflow) + optional closed stroke.
+fn paint_polygon_filled(painter: &egui::Painter, poly: &[Pos2], fill: Color32, stroke: Stroke) {
+    let n = poly.len();
+    if n < 3 {
+        return;
+    }
+    if fill != Color32::TRANSPARENT {
+        // Normalize winding to positive signed area in screen space (`x` right, `y` down).
+        let mut area2 = 0.0_f32;
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        let mut idx: Vec<usize> = if area2 >= 0.0 {
+            (0..n).collect()
+        } else {
+            (0..n).rev().collect()
+        };
+
+        let mut mesh = Mesh::default();
+        for &p in poly {
+            mesh.colored_vertex(p, fill);
+        }
+
+        let cross2 = |a: Pos2, b: Pos2, c: Pos2| -> f32 {
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        };
+        let point_in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| -> bool {
+            cross2(a, b, p) >= -1e-4 && cross2(b, c, p) >= -1e-4 && cross2(c, a, p) >= -1e-4
+        };
+
+        let mut guard = n * n + 4;
+        while idx.len() > 3 && guard > 0 {
+            guard -= 1;
+            let m = idx.len();
+            let mut clipped = false;
+            for i in 0..m {
+                let ia = idx[(i + m - 1) % m];
+                let ib = idx[i];
+                let ic = idx[(i + 1) % m];
+                let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+                if cross2(a, b, c) <= 1e-4 {
+                    continue;
+                }
+                let contains_any = idx
+                    .iter()
+                    .any(|&ik| ik != ia && ik != ib && ik != ic && point_in_tri(poly[ik], a, b, c));
+                if !contains_any {
+                    mesh.add_triangle(ia as u32, ib as u32, ic as u32);
+                    idx.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+            if !clipped {
+                // Degenerate fallback: emit remaining fan cleanly.
+                for i in 1..(idx.len() - 1) {
+                    mesh.add_triangle(idx[0] as u32, idx[i] as u32, idx[i + 1] as u32);
+                }
+                idx.clear();
+                break;
+            }
+        }
+        if idx.len() == 3 {
+            mesh.add_triangle(idx[0] as u32, idx[1] as u32, idx[2] as u32);
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(Shape::mesh(mesh));
+        }
+    }
+    if stroke != Stroke::NONE && stroke.width > 0.0 {
+        painter.add(Shape::closed_line(poly.to_vec(), stroke));
+    }
+}
+
+fn shift_color_luma(c: Color32, delta: i16) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (i16::from(c.r()) + delta).clamp(0, 255) as u8,
+        (i16::from(c.g()) + delta).clamp(0, 255) as u8,
+        (i16::from(c.b()) + delta).clamp(0, 255) as u8,
+        c.a(),
+    )
+}
+
+fn clip_screen_half_plane(poly: &[Pos2], origin: Pos2, normal: (f32, f32)) -> Vec<Pos2> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let da = (a.x - origin.x) * normal.0 + (a.y - origin.y) * normal.1;
+        let db = (b.x - origin.x) * normal.0 + (b.y - origin.y) * normal.1;
+        if da >= 0.0 {
+            out.push(a);
+            if db < 0.0 {
+                let t = da / (da - db);
+                out.push(pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+            }
+        } else if db >= 0.0 {
+            let t = da / (da - db);
+            out.push(pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+    }
+    out
+}
+
+/// Renders Watabou v0.11.0-inspired 2.5D pitched roof shading (lit NW slope + shaded SE slope +
+/// hairline hip/gable ridge crest) aligned to the building's longest street-facing ridge axis!
+fn paint_pitched_roof(
+    painter: &egui::Painter,
+    poly: &[Pos2],
+    base_fill: Color32,
+    outline: Stroke,
+    ridge_alpha: u8,
+) {
+    let n = poly.len();
+    if n < 3 {
+        return;
+    }
+    // Find longest edge as roof ridge direction `(ux, uy)`.
+    let mut best_len2 = 0.0_f32;
+    let mut ridge_dir = (1.0_f32, 0.0_f32);
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let l2 = dx * dx + dy * dy;
+        if l2 > best_len2 {
+            best_len2 = l2;
+            let l = l2.sqrt().max(1e-4);
+            ridge_dir = (dx / l, dy / l);
+        }
+    }
+    let (ux, uy) = ridge_dir;
+    let (vx, vy) = (-uy, ux);
+    let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &p in poly {
+        let pu = p.x * ux + p.y * uy;
+        let pv = p.x * vx + p.y * vy;
+        min_u = min_u.min(pu);
+        max_u = max_u.max(pu);
+        min_v = min_v.min(pv);
+        max_v = max_v.max(pv);
+    }
+    let span_u = max_u - min_u;
+    let span_v = max_v - min_v;
+    if span_u < 3.6 || span_v < 2.8 {
+        paint_polygon_filled(painter, poly, base_fill, outline);
+        return;
+    }
+    let mid_v = (min_v + max_v) * 0.5;
+    let mid_u = (min_u + max_u) * 0.5;
+    let origin = pos2(ux * mid_u + vx * mid_v, uy * mid_u + vy * mid_v);
+    let half_pos = clip_screen_half_plane(poly, origin, (vx, vy));
+    let half_neg = clip_screen_half_plane(poly, origin, (-vx, -vy));
+
+    // Directional NW->SE sunlight (`(-0.707, -0.707)` in screen space).
+    let lit_pos = vx * -0.707 + vy * -0.707;
+    let delta_pos = (lit_pos * 13.0).round() as i16;
+    let delta_neg = (-lit_pos * 13.0).round() as i16;
+
+    if half_pos.len() >= 3 && half_neg.len() >= 3 {
+        paint_polygon_filled(
+            painter,
+            &half_pos,
+            shift_color_luma(base_fill, delta_pos),
+            Stroke::NONE,
+        );
+        paint_polygon_filled(
+            painter,
+            &half_neg,
+            shift_color_luma(base_fill, delta_neg),
+            Stroke::NONE,
+        );
+        // Subtle hip-roof ridge crest inset slightly from the short ends.
+        let hip_inset = (span_v * 0.24).min(span_u * 0.28);
+        if span_u - hip_inset * 2.0 > 1.8 {
+            let r0 = pos2(
+                ux * (min_u + hip_inset) + vx * mid_v,
+                uy * (min_u + hip_inset) + vy * mid_v,
+            );
+            let r1 = pos2(
+                ux * (max_u - hip_inset) + vx * mid_v,
+                uy * (max_u - hip_inset) + vy * mid_v,
+            );
+            let ridge_col = Color32::from_rgba_unmultiplied(44, 36, 30, ridge_alpha);
+            painter.line_segment([r0, r1], Stroke::new(0.55_f32, ridge_col));
+        }
+        if outline != Stroke::NONE && outline.width > 0.0 {
+            painter.add(Shape::closed_line(poly.to_vec(), outline));
+        }
+    } else {
+        paint_polygon_filled(painter, poly, base_fill, outline);
+    }
+}
+
 fn paint_shoreline_ink(
     painter: &egui::Painter,
     plan: &LocalCityPlan,
@@ -645,32 +852,43 @@ fn paint_shoreline_ink(
     let gw = plan.grid_width;
     let gh = plan.grid_height;
     let cell_m = plan.cell_size_m;
-    let stroke = Stroke::new(1.3_f32, rgba(CITY_PLAN_PALETTE.shoreline_ink));
+    let stroke = Stroke::new(1.35_f32, rgba(CITY_PLAN_PALETTE.shoreline_ink));
+    // Smooth Marching-Squares shoreline ink (eliminates stair-stepped grid edges!).
     for gy in 0..gh.saturating_sub(1) {
         for gx in 0..gw.saturating_sub(1) {
-            let i00 = gy * gw + gx;
-            let w0 = plan.surface[i00].is_water();
-            let w1 = plan.surface[i00 + 1].is_water();
-            let w2 = plan.surface[i00 + gw].is_water();
-            if w0 != w1 {
-                let x = (gx + 1) as f32 * cell_m;
-                painter.line_segment(
-                    [
-                        to_screen(CityPoint2::new(x, gy as f32 * cell_m)),
-                        to_screen(CityPoint2::new(x, (gy + 1) as f32 * cell_m)),
-                    ],
-                    stroke,
-                );
+            let a = u8::from(plan.surface[gy * gw + gx].is_water());
+            let b = u8::from(plan.surface[gy * gw + gx + 1].is_water());
+            let c = u8::from(plan.surface[(gy + 1) * gw + gx + 1].is_water());
+            let d = u8::from(plan.surface[(gy + 1) * gw + gx].is_water());
+            let code = (a << 3) | (b << 2) | (c << 1) | d;
+            if code == 0 || code == 15 {
+                continue;
             }
-            if w0 != w2 {
-                let y = (gy + 1) as f32 * cell_m;
-                painter.line_segment(
-                    [
-                        to_screen(CityPoint2::new(gx as f32 * cell_m, y)),
-                        to_screen(CityPoint2::new((gx + 1) as f32 * cell_m, y)),
-                    ],
-                    stroke,
-                );
+            let x0 = (gx as f32 + 0.5) * cell_m;
+            let y0 = (gy as f32 + 0.5) * cell_m;
+            let top = CityPoint2::new(x0 + 0.5 * cell_m, y0);
+            let right = CityPoint2::new(x0 + cell_m, y0 + 0.5 * cell_m);
+            let bot = CityPoint2::new(x0 + 0.5 * cell_m, y0 + cell_m);
+            let left = CityPoint2::new(x0, y0 + 0.5 * cell_m);
+            let seg = |p1: CityPoint2, p2: CityPoint2| {
+                painter.line_segment([to_screen(p1), to_screen(p2)], stroke);
+            };
+            match code {
+                1 | 14 => seg(left, bot),
+                2 | 13 => seg(bot, right),
+                3 | 12 => seg(left, right),
+                4 | 11 => seg(top, right),
+                5 => {
+                    seg(left, top);
+                    seg(bot, right);
+                }
+                6 | 9 => seg(top, bot),
+                7 | 8 => seg(left, top),
+                10 => {
+                    seg(left, bot);
+                    seg(top, right);
+                }
+                _ => {}
             }
         }
     }
@@ -713,7 +931,7 @@ fn paint_farms(
         } else {
             rgba(pal.farm_ochre)
         };
-        painter.add(Shape::convex_polygon(poly.clone(), fill, Stroke::NONE));
+        paint_polygon_filled(painter, &poly, fill, Stroke::NONE);
 
         // Exact Watabou-style parallel hatched furrows clipped strictly inside each field polygon,
         // oriented along Sekai's real terrain elevation contour!
@@ -850,14 +1068,36 @@ fn paint_parks(
     let bed_stroke = Stroke::new(0.75_f32, rgba(pal.park_border));
     let tree_fill = rgba(pal.tree_canopy);
     let tree_shadow = rgba(pal.roof_shadow);
+    let woodland_outline = Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(92, 110, 76, 175));
+    let woodland_fill = Color32::from_rgba_unmultiplied(156, 174, 132, 224);
 
     for park in &plan.parks {
+        if park.beds.is_empty() {
+            // Watabou v0.11.4 double-stroke canopy union: shadows -> outer ink -> unified foliage
+            // fill so overlapping grove circles fuse into billowing hand-inked forest silhouettes!
+            for &(center, radius_m) in &park.trees {
+                let c = to_screen(center);
+                let r = (radius_m * scale).clamp(2.8, 12.0);
+                painter.circle_filled(pos2(c.x + 1.8, c.y + 2.2), r, tree_shadow);
+            }
+            for &(center, radius_m) in &park.trees {
+                let c = to_screen(center);
+                let r = (radius_m * scale).clamp(2.8, 12.0);
+                painter.circle(c, r, Color32::TRANSPARENT, woodland_outline);
+            }
+            for &(center, radius_m) in &park.trees {
+                let c = to_screen(center);
+                let r = (radius_m * scale).clamp(2.8, 12.0);
+                painter.circle_filled(c, r, woodland_fill);
+            }
+            continue;
+        }
         for bed in &park.beds {
             if bed.len() < 3 {
                 continue;
             }
             let poly: Vec<Pos2> = bed.iter().map(|&p| to_screen(p)).collect();
-            painter.add(Shape::convex_polygon(poly, bed_fill, bed_stroke));
+            paint_polygon_filled(painter, &poly, bed_fill, bed_stroke);
         }
         for &(center, radius_m) in &park.trees {
             let c = to_screen(center);
@@ -907,11 +1147,12 @@ fn paint_plaza(
             continue;
         }
         let poly: Vec<Pos2> = lm.polygon.iter().map(|&p| to_screen(p)).collect();
-        painter.add(Shape::convex_polygon(
-            poly,
+        paint_polygon_filled(
+            painter,
+            &poly,
             rgb(pal.plaza_fill),
             Stroke::new(0.85_f32, rgb(pal.quay_outer)),
-        ));
+        );
         // Watabou `Market.hx` offset fountain / market hall inside the paved square.
         for part in &lm.parts {
             if part.len() < 3 {
@@ -919,12 +1160,8 @@ fn paint_plaza(
             }
             let p_scr: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
             let sh: Vec<Pos2> = p_scr.iter().map(|&p| pos2(p.x + 1.4, p.y + 1.6)).collect();
-            painter.add(Shape::convex_polygon(sh, shadow_fill, Stroke::NONE));
-            painter.add(Shape::convex_polygon(
-                p_scr,
-                rgb(pal.landmark_gold),
-                outline,
-            ));
+            paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
+            paint_pitched_roof(painter, &p_scr, rgb(pal.landmark_gold), outline, 155);
         }
     }
 }
@@ -985,14 +1222,10 @@ fn paint_buildings(
                 pos2(s.x + sh_dx, s.y + sh_dy)
             })
             .collect();
-        painter.add(Shape::convex_polygon(
-            shadow_poly,
-            shadow_fill,
-            Stroke::NONE,
-        ));
+        paint_polygon_filled(painter, &shadow_poly, shadow_fill, Stroke::NONE);
     }
 
-    // 2. Standalone buildings (`compound_id == 0`).
+    // 2. Standalone buildings (`compound_id == 0`) with 2.5D pitched-roof shading & ridge crest.
     let mut compound_indices: Vec<usize> = Vec::new();
     for (idx, b) in plan.buildings.iter().enumerate() {
         if b.footprint.len() < 3 {
@@ -1004,26 +1237,26 @@ fn paint_buildings(
         }
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
         let fill = roof_fill_for_building(b.zone, b.tone);
-        painter.add(Shape::convex_polygon(poly, fill, outline));
+        if b.zone == CityBuildingZone::NomadTent {
+            paint_polygon_filled(painter, &poly, fill, outline);
+        } else {
+            paint_pitched_roof(painter, &poly, fill, outline, 128);
+        }
     }
 
     // 3. Compound buildings (`compound_id > 0`) rendered via Watabou's double-stroke union trick:
-    //    stroke all sub-rectangles first, then fill all sub-rectangles without stroke so internal
+    //    stroke all sub-rectangles first, then fill pitched roofs without stroke so internal
     //    joints vanish into ONE seamless L/U/T-shaped manor or farmstead silhouette!
     for &idx in &compound_indices {
         let b = &plan.buildings[idx];
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
-        painter.add(Shape::convex_polygon(
-            poly,
-            Color32::TRANSPARENT,
-            compound_outline,
-        ));
+        painter.add(Shape::closed_line(poly, compound_outline));
     }
     for &idx in &compound_indices {
         let b = &plan.buildings[idx];
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
         let fill = roof_fill_for_building(b.zone, b.tone);
-        painter.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+        paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 138);
     }
 }
 
@@ -1049,11 +1282,7 @@ fn paint_upper_landmarks(
                     } else {
                         Stroke::NONE
                     };
-                    painter.add(Shape::convex_polygon(
-                        yard,
-                        rgb(pal.plaza_fill),
-                        yard_stroke,
-                    ));
+                    paint_polygon_filled(painter, &yard, rgb(pal.plaza_fill), yard_stroke);
                 }
 
                 // Watabou double-stroke silhouette fusion for multi-wing Castle Keep / Cathedral!
@@ -1073,25 +1302,21 @@ fn paint_upper_landmarks(
                             pos2(s.x + 2.0 * zoom_w, s.y + 2.3 * zoom_w)
                         })
                         .collect();
-                    painter.add(Shape::convex_polygon(sh, shadow_fill, Stroke::NONE));
+                    paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
                 }
                 for part in &lm.parts {
                     if part.len() < 3 {
                         continue;
                     }
                     let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
-                    painter.add(Shape::convex_polygon(
-                        poly,
-                        Color32::TRANSPARENT,
-                        compound_outline,
-                    ));
+                    painter.add(Shape::closed_line(poly, compound_outline));
                 }
                 for part in &lm.parts {
                     if part.len() < 3 {
                         continue;
                     }
                     let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
-                    painter.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+                    paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 165);
                 }
             }
             CityLandmarkKind::Plaza => {}
@@ -1134,6 +1359,15 @@ fn paint_walls_and_gates(
         let c = to_screen(gate.position);
         let cos = gate.angle_rad.cos();
         let sin = gate.angle_rad.sin();
+        // Clean archway pass-through so the main avenue visibly flows between the twin towers!
+        let pass_half = 5.2 * zoom_w;
+        painter.line_segment(
+            [
+                pos2(c.x - cos * pass_half, c.y - sin * pass_half),
+                pos2(c.x + cos * pass_half, c.y + sin * pass_half),
+            ],
+            Stroke::new(3.6 * zoom_w, rgb(pal.road_major_core)),
+        );
         let off = 5.4 * zoom_w;
         for side in [-1.0_f32, 1.0_f32] {
             let tc = pos2(c.x - sin * side * off, c.y + cos * side * off);

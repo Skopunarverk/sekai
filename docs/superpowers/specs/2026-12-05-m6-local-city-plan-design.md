@@ -143,3 +143,47 @@
   2. **内环街道原地平滑**：除城门至广场主干道外，对距城墙一街区深度的同心内环共享顶点同步执行原地拉顺；
   3. **两阶段历史切分**：阶段 A（`carve_organic_subblocks`）先沿弧形城墙内侧切出 `17.5–23.5 m` 同心弧带，再用带 `±14°–35°` 倾角的中世纪曲巷将大块破成细长不规则梯形/熨斗形次街区；阶段 B（`slice_strip_to_rowhouses`）仅对 2 屋进深的细长条带做脊线对分与沿街切屋，彻底消除块内棋盘格。
 - **实测（Seed 42 Draft Release）**：4 座聚落 **903–2,047 栋**，单城耗时 **17.9–25.0 ms**，原生与 `wasm32-unknown-unknown` 均 0 警告编译通过。
+
+### 修订 R7（2026-12-05）：弧形主干道拓扑展开、等距斜接内缩与错缝椭圆规划城
+
+- **动机**：R6 红蓝主干道诊断发现两处结构性僵硬：（1）`PlannedGrid` 的笛卡尔行列撒种仍拉出纵横直道；（2）城内主干道仅有 3–4 顶点，且纯半平面凸裁剪（`inset_convex_per_edge`）与严格的凸性守卫会把弧形大道内凹一侧削平并锁死原始 75°–100° Voronoi 折角。
+- **改进项（[city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)）**：
+  1. **错缝椭圆同心环规划城**：`CityMorphology::PlannedGrid` 改用沿海岸/河谷主轴舒展的椭圆同心环 + 奇偶环半扇区错缝撒种，并同步享有 2 遍弧墙切角与最终弧度松弛，保留宏大规划格局同时彻底消除直角十字走廊；
+  2. **先展开折角、再细分样条、后解析弧化**：先对未细分主干道与同心内环执行 6 遍原地松弛展开尖锐 Voronoi 折角，再对 `>= 22 m` 共享干道边拓扑插入共享中点（同步更新两侧街区）、执行 8 遍 B 样条松弛，最后对仍过直（`sinuosity < 1.08`）的干道施加 `sin(πt)` 解析弧化与 1 遍衔接平滑，防止拉普拉斯衰减将短干道重新拉直；
+  3. **Watabou 式等距斜接内缩（`inset_polygon_per_edge`，对齐 `Polygon.hx` `inset`）**：以相邻偏移边求交（近共线平滑均值 + 尖角限幅 + 退化回退）替代纯半平面凸裁剪，并将 `is_gently_curved` 放宽至 `sin_ang >= -0.52`（~31°），令弯曲主干道（半宽提升至 `MAIN_STREET_HALF_M = 3.15 m`）凸凹两侧建筑立面均严丝合缝贴合弧线；城外官道同步增加 1 遍固定端点 Chaikin 细分。
+- **实测（Seed 42 Draft Release）**：4 座聚落 **909–1,845 栋**，单城耗时 **16.2–24.9 ms**，全部干陆/坡度/边界不变式通过，原生与 `wasm32-unknown-unknown` 双目标 0 警告编译通过。
+
+### 修订 R8（2026-12-06）：滨河/滨海驳岸曲线贴合、2.5D 坡屋顶受光与港口码头修复
+
+- **动机**：视觉审视发现 R7 存在四处可显著跃迁的细节：（1）三处弧墙平滑因一刀切跳过 `is_waterfront_wall_vertex` 导致近河/临海驳岸仍残留粗 Voronoi 折线；（2）良港 `乌科尔穆` 因墙海间夹窄滩导致 `piers = 0`；（3）实时 UI 的 `paint_shoreline_ink` 仍画锯齿网格边、凹多边形街区误用 `Shape::convex_polygon`，且建筑为纯平单色多边形、相邻街区色差跳变显露 Voronoi 接缝、城门被实线城墙截断。
+- **改进项（[city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)、[src/ui/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/ui/city_plan.rs)、[src/view/palette.rs](file:///D:/hemifuture/sekai-cities-roads/src/view/palette.rs)）**：
+  1. **统一环城弧墙与滨水驳岸曲线引擎（R8/R8b）**：删去原先零散的单街区切角特判，改为对**整条外城墙环（陆地城墙 + 滨河/滨海驳岸）**统一执行 2 遍 `>= 22 m` 共享中点拓扑细分 + 14 遍按曲率驱动的全环松弛（放开 `allow_gentle_inner_curve = true` 并配合 3 遍防御凹袋吸收，同步拉直内凹 V 缺口、打圆所有 `> 15°` 单/双街区墙角与陆水转角，滨水段沿 `dist_water_m` 距离场梯度收敛到 `~7.5 m` 干陆驳岸带）；
+  2. **海岸步进码头与河港栈桥**：`build_harbor_piers_on_quays` 对任意距水 `<= 42 m` 的临水外墙沿外法向步进定位真实水陆岸线，支持海港长码头与河港短栈桥；
+  3. **实时 UI 渲染跃迁**：`paint_shoreline_ink` 升级为 Marching Squares 斜向岸线；新增耳切法凹多边形填充 `paint_polygon_filled`；新增 Watabou v0.11.0 风格 2.5D 坡屋顶受光面与屋脊细线 `paint_pitched_roof`（覆盖独栋、复合院落与城堡/圣殿/集市厅）；双塔城门间切出清晰白底拱道豁口；`CITY_PLAN_PALETTE` 屋顶色系收敛为统一温润的暖陶/赭石/灰褐体系消除街区色块断层。
+- **实测（Seed 42 Draft Release）**：4 座聚落 **1,082–2,119 栋**（奥尔图托尔 5 码头、乌科尔穆 6 码头、科斯多斯 8 河埠，全环城墙顶点中位转角仅 `4.2°–6.9°`），单城耗时 **19.0–28.3 ms**，原生与 `wasm32-unknown-unknown` 双目标 0 警告编译通过。
+
+### 修订 R9（2026-12-06）：干岸坡度、桥头通路与驳岸标注
+
+- 干陆坡度在岸线上按轴使用同侧干陆单边差分。该轴两侧均无干陆样本时，梯度记零。码头按最终基座的水陆和 `CITY_PLAN_MAX_HARBOR_SLOPE_DEG` 选址。差分模板沿用规则格内部中心差分和边界单边差分的工业实现，岸线作为干陆梯度的定义域边界。[NumPy `gradient` 文档](https://numpy.org/doc/stable/reference/generated/numpy.gradient.html)
+- 外路发布前确定实际出口和桥头。补充外路的窗缘落点需在干陆可建坡度内，真实入境道路沿用来路方位和海边回缩。补建桥经共享城门接入广场路网，由现有城门图层绘制通道。桥头沿道路在两侧干陆各延伸至少一个局部栅格间距，复用可建坡度条件。依据为上文 Hart 等（1968）的地形寻路、Watabou 共享拓扑，以及本轮 Seed 42 实测中厘米量级桥头干陆段与不可达的陡坡出口。
+- 弧墙松弛继续沿用 R8 距离场。发布驳岸标记时，对边的两端和中点应用既有 `CITY_PLAN_QUAY_EDGE_DISTANCE_M`，使连续水岸地形和线型一致。依据为 R8 岸线分类及本轮实测的离岸误标。
+- `CITY_PLAN_GENERATOR_VERSION` 提升并进入城图及其地形纹理缓存身份。推演地形种子独立保留，以同一片高程和水陆栅格比较修复前后的地形依从。
+
+### 修订 R10（2026-12-06）：消除城内陡坡空坑、连片谷地耕田与山坡有机林团
+
+- **动机**：消除 R9 中三类非刻意空白：（1）城墙凹袋吸收把陡坡街区圈入城内后被建筑坡度剔除留下的裸白空坑（如科斯多斯要塞旁）；（2）城外仅 0–4 块孤立农田且缺少丘陵林地导致外圈留白过大；（3）贵族/兵营偏高空地率与 `comp >= 0.20` 在墙角/要塞旁留下小块三角空隙。
+- **改进项（[city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)、[src/ui/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/ui/city_plan.rs)、[src/world/human/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/city_plan.rs)）**：
+  1. **城内陡坡治理与边角密合**：`classify_patch_terrain` 收紧悬崖判别（陡坡占比 `> 30%`），凹袋吸收拒绝高坡街区；城内仍保留的局部陡坡岩肩自动转为紧凑崖坡树丛；适当收紧 `Patriciate` / `Military` 空地率（`0.08 / 0.09`）与角屋紧致度（`>= 0.16`）；
+  2. **连片等高线农田**：`build_restrained_countryside_farms` 扩展至所有满足 `<= CITY_PLAN_MAX_ARABLE_SLOPE_DEG` 的城外干陆乡村街区（含边界裁剪），按低频空间聚簇形成连片谷地农田拼图（避让官道与外郭建筑）；
+  3. **Watabou v0.11.4 风格双遍融合有机林团**：零新增 schema 复用 `CityParkPatch { beds: [], trees }`，`build_hillside_and_cliff_woodlands` 按 M4 文化生态类型（游牧稀疏、林地/高原/水乡丰茂）在城外丘陵与河岸生长 3–9 块紧密重迭的云状森林团块，`paint_parks` 以“统一阴影 → 统一外墨线 → 统一内填色”无缝融合成古图林冠轮廓；`CITY_PLAN_GENERATOR_VERSION` 升至 `6`。
+- **实测（Seed 42 Draft Release）**：4 座聚落 **1,010–2,266 栋**、**3–53 块等高农田**、**8 处有机林团**，单城耗时 **21.0–31.4 ms**；`cargo fmt`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 与 `cargo check --target wasm32-unknown-unknown --all-features --lib` 均 0 错误 0 警告。
+
+### 修订 R11（2026-12-06）：滨河贴岸驳岸重构与城内边角空隙治理
+
+- **动机**：视觉审视与网格诊断发现两类结构性空隙：（1）跨河岸的 Voronoi 街区因水体占比 `> 34%` 被归为 `WardTerrain::Water` 剔除，且 `nudge_to_quay_contour` 在 `dist_water_m > 24 m` 即提前退出、又被未消费的外部 `Water` 街区面积检查阻挡，导致所有临河聚落（奥尔图托尔、乌科尔穆、科斯多斯、伊托洛尔）在城墙外与河岸间留下 `25–67 m` 凹湾/锯齿空地，并在科斯多斯/乌科尔穆出现脱离城墙的孤立码头；（2）城内边角空隙来自四处几何退化——细分弧墙上的园林按每条 14 m 短边做放射切片导致窄扇被丢弃、含微短边/尖针/小领结自交的凹街区在斜接内缩失败后回退到全局半平面凸裁切（`inset_convex_per_edge`）削平整个凹弯、`Patriciate`/`Administration`/`Military` 三角角地强制塞入内接正交复合体留白过大，以及窄长边角条带强制二分导致单屋级地块丢失。
+- **改进项（[city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)、[src/world/human/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/city_plan.rs)、[tests/m6_local_city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/tests/m6_local_city_plan.rs)）**：
+  1. **同岸干陆连通域与跨岸街区抢救**：以中心广场为种子做 4-连通干陆漫水（`compute_same_bank_mask`）精确隔离本岸与对岸；在城廓生长与吸附后增设两阶段滨水凹湾/楔块吸收（仅吸收本岸干陆面积充足的跨河街区与干陆占比 `>= 50%` 的残余岸边 V 楔）；`snap_inner_waterfront_vertices` 对与对岸干陆街区共享的跨河顶点自动拆点分离，使本岸街区精确贴回近岸而不拉扯对岸外郭或农田；
+  2. **双线性水距贴岸松弛与码头锚定**：`is_safe_vertex_move` 跳过不承载任何建筑/农田的外部 `Water` 街区，沿双线性插值水距场将驳岸收敛至 $\sqrt{2}\cdot\text{cell\_m}$（恰好避开 45° 斜向栅格水角、紧贴 Marching Squares 岸线墨线且满足 `CITY_PLAN_QUAY_EDGE_DISTANCE_M`），并在陆水转角维持角堡锚定不向内回缩；`build_harbor_piers_on_quays` 支持拆点后的滨水外边并将步进上限收紧至 `24 m` 杜绝悬空码头；
+  3. **多边形自交解结、渐进内缩与边角填实**：`clean_simple_polygon_with_insets` 在内缩前切除微短边、>160° 针尖折返与小角自交领结，`inset_polygon_per_edge` 采用渐进缩放斜接与角平分线凹安全回退（禁止对凹街区调用全局半平面凸裁切）；`build_watabou_parks` 按结构拐角（转角 `>= 20.6°`）切分放射花坛并保留整段弧墙外廓；仅对紧致度 `>= 0.56` 且覆盖率 `>= 52%` 的地块启用 `create_watabou_ortho_building`；单屋级角块与临街小角屋取消随机删空；
+  4. **版本提升与回归门禁**：`CITY_PLAN_GENERATOR_VERSION` 升至 `7`；`tests/m6_local_city_plan.rs` 新增码头贴墙距离（`<= 26 m`）与滨河驳岸覆盖/中位水距回归校验。
+- **依据与出处**：Watabou *TownGeneratorOS* (`Polygon.hx` `inset`、`wards/Park.hx` `Cutter.radial`)、经典 2D 偏移边折叠与平面自交解结几何（直骨架局部边退化处理），以及规则栅格 45° 对角邻域 $\sqrt{2}\cdot\text{cell\_m}$ 干岸间距分析与 Seed 42 四城实测。

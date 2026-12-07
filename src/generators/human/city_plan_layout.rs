@@ -23,9 +23,9 @@ use crate::world::human::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,
     CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier, CityLandmark, CityLandmarkKind,
     CityMorphology, CityParkPatch, CityPoint2, CityRoadKind, CityRoadPolyline, CitySurfaceKind,
-    CityWallChain, SettlementTier, CITY_PLAN_MAX_ARABLE_SLOPE_DEG,
+    CityWallChain, IncomingMacroRoad, SettlementTier, CITY_PLAN_MAX_ARABLE_SLOPE_DEG,
     CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG,
-    CITY_PLAN_WALL_TOWER_SPACING_M,
+    CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 
 const DIRS_8: [(isize, isize, f32); 8] = [
@@ -39,8 +39,8 @@ const DIRS_8: [(isize, isize, f32); 8] = [
     (1, 1, std::f32::consts::SQRT_2),
 ];
 
-/// Watabou `Ward.MAIN_STREET / 2` scaled to metric metres (`~4.9 m` main boulevards).
-const MAIN_STREET_HALF_M: f32 = 2.45;
+/// Watabou `Ward.MAIN_STREET / 2` scaled to metric metres (`~6.3 m` sweeping main boulevards).
+const MAIN_STREET_HALF_M: f32 = 3.15;
 /// Watabou `Ward.REGULAR_STREET / 2` scaled to metric metres (`~2.3 m` historic narrow lanes).
 const REGULAR_STREET_HALF_M: f32 = 1.15;
 /// Tight parapet clearance inside stone curtain walls and citadel walls.
@@ -331,6 +331,13 @@ impl SharedWardComplex {
             }
         }
         for &wid in incident_wards {
+            if !self.wards[wid].archetype.is_inner()
+                && self.wards[wid].terrain == WardTerrain::Water
+            {
+                // Unused water-classified Voronoi cells never host buildings, roads, or farms;
+                // do not let them block a waterfront quay from gliding flush to the riverbank.
+                continue;
+            }
             let vids = &self.wards[wid].vertex_ids;
             if vids.len() < 3 {
                 continue;
@@ -391,8 +398,8 @@ pub(super) fn build_watabou_city_layout(
     // 3. Watabou `Model.optimizeJunctions`: collapse sliver edges < MIN_JUNCTION_EDGE_M.
     optimize_junctions(&mut complex, MIN_JUNCTION_EDGE_M, terrain);
 
-    // 4. Single-connected inner city growth + hole filling + optional Citadel selection.
-    let (plaza_ward, citadel_ward, inner_radius) = grow_connected_inner_city(
+    // 4. Single-connected inner city growth + hole & riverbank rescue + optional Citadel selection.
+    let (plaza_ward, citadel_ward, inner_radius, same_bank) = grow_connected_inner_city(
         &mut complex,
         boundary,
         primary_axis,
@@ -401,35 +408,45 @@ pub(super) fn build_watabou_city_layout(
         terrain,
     );
 
-    // 5. Snap any inner-ward vertex protruding over water onto dry shoreline (in place!).
-    snap_inner_waterfront_vertices(&mut complex, terrain);
+    // 5. Snap any inner-ward vertex protruding over water or far bank onto near dry shoreline,
+    //    then absorb any tiny dry waterfront V-notch wedges revealed between snapped wards.
+    snap_inner_waterfront_vertices(&mut complex, plaza_ward, &same_bank, terrain);
+    absorb_post_snap_waterfront_notches(
+        &mut complex,
+        plaza_ward,
+        inner_radius,
+        &same_bank,
+        terrain,
+    );
 
     // 6. Extract single continuous curtain wall + IN-PLACE shared-vertex wall smoothing
     //    + real-road-aligned Gates + Watabou outer-ward gate splitting!
     let is_walled = boundary.has_tag(CityFeatureTag::Walled);
-    let (wall_loops, wall_edge_keys, gate_vids, citadel_wall_loop) =
+    let (wall_loops, wall_edge_keys, gate_candidates, citadel_wall_loop) =
         extract_and_smooth_walls_and_gates(
             &mut complex,
             boundary,
             plaza_ward,
             citadel_ward,
             is_walled,
+            &same_bank,
             terrain,
         );
 
     // 7. Route inner arteries on shared ward edges + IN-PLACE `smoothVertexEq(3.0)` boulevard
     //    smoothing (every adjacent ward bends cleanly with the street!) + outer terrain A*
     //    approach highways & stone bridges.
-    let (roads, arterial_edge_keys, bridges, outer_road_polylines) = route_and_smooth_streets(
-        &mut complex,
-        boundary,
-        plaza_ward,
-        citadel_ward,
-        &gate_vids,
-        &wall_edge_keys,
-        is_walled,
-        terrain,
-    );
+    let (roads, arterial_edge_keys, bridges, outer_road_polylines, gate_vids) =
+        route_and_smooth_streets(
+            &mut complex,
+            boundary,
+            plaza_ward,
+            citadel_ward,
+            &gate_candidates,
+            &wall_edge_keys,
+            wall_loops.first().map_or(&[], Vec::as_slice),
+            terrain,
+        );
 
     // 8. Build final `CityWallChain`s and `CityGatehouse`s AFTER all in-place smoothing so
     //    walls, towers, gates, roads, and blocks share the exact final coordinates!
@@ -475,7 +492,7 @@ pub(super) fn build_watabou_city_layout(
         terrain,
         rng,
     );
-    let parks = build_watabou_parks(
+    let mut parks = build_watabou_parks(
         &complex,
         &park_wards,
         &arterial_edge_keys,
@@ -500,9 +517,23 @@ pub(super) fn build_watabou_city_layout(
         inner_radius,
         &urban_dist_m,
         &outer_road_polylines,
+        &buildings,
         terrain,
         rng,
     );
+    let woodlands = build_hillside_and_cliff_woodlands(
+        &complex,
+        boundary,
+        &wall_chains,
+        &landmarks,
+        &parks,
+        &buildings,
+        &farms,
+        &outer_road_polylines,
+        terrain,
+        rng,
+    );
+    parks.extend(woodlands);
 
     GeneratedUrbanLayout {
         plaza_center,
@@ -589,66 +620,53 @@ fn generate_watabou_morphology_seeds(
 
     match morphology {
         CityMorphology::PlannedGrid => {
-            // Historic curvilinear imperial layout (sweeping grand avenues + staggered T-junctions
-            // like Constantinople / Rome / Paris-on-a-bend — structured dignity WITHOUT sterile
-            // ruler-straight 90-degree Cartesian corridors!).
-            let col_steps = [50.0_f32, 68.0, 56.0, 74.0, 52.0, 66.0];
-            let row_steps = [42.0_f32, 58.0, 46.0, 62.0, 44.0, 56.0];
-            let core_rx = terrain.world_w * 0.27;
-            let core_ry = terrain.world_h * 0.30;
-
-            let mut xs = vec![0.0_f32];
-            let (mut acc, mut k) = (0.0_f32, 0usize);
-            while acc < core_rx {
-                acc += col_steps[k % col_steps.len()] * scale;
-                xs.push(acc);
-                xs.push(-acc);
-                k += 1;
-            }
-            let mut ys = vec![0.0_f32];
-            let (mut acc, mut k) = (0.0_f32, 0usize);
-            while acc < core_ry {
-                acc += row_steps[k % row_steps.len()] * scale;
-                ys.push(acc);
-                ys.push(-acc);
-                k += 1;
-            }
-            let phase_x: f32 = rng.random_range(0.0..TAU);
-            let phase_y: f32 = rng.random_range(0.0..TAU);
-            for (row_i, &ly_raw) in ys.iter().enumerate() {
-                // Brick-stagger alternating rows to break monotonous 4-way crosshair intersections!
-                let stagger = if row_i % 2 == 1 { 18.0 * scale } else { 0.0 };
-                for &lx_raw in &xs {
-                    let lx_s = lx_raw + stagger;
-                    let norm_r = (lx_s / core_rx).hypot(ly_raw / core_ry);
-                    if norm_r > 1.05 {
-                        continue;
-                    }
-                    // Smooth low-frequency curvilinear warp so avenues sweep gracefully!
-                    let warp_x = (ly_raw / (105.0 * scale) + phase_x).sin() * (22.0 * scale);
-                    let warp_y = (lx_s / (115.0 * scale) + phase_y).sin() * (20.0 * scale);
-                    let jitter_amp = (0.14 + 0.16 * norm_r) * 48.0 * scale;
-                    let jx = rng.random_range(-jitter_amp..jitter_amp);
-                    let jy = rng.random_range(-jitter_amp..jitter_amp);
-                    let lx = lx_s + warp_x + jx;
-                    let ly = ly_raw + warp_y + jy;
-                    let px = core_center.x_m + lx * cos_a - ly * sin_a;
-                    let py = core_center.y_m + lx * sin_a + ly * cos_a;
+            // Imperial Planned Metropolis: concentric sweeping oval rings + brick-staggered
+            // radial sectors aligned to the coastal/valley axis (orderly planned hierarchy with
+            // graceful curving boulevards — ZERO rigid 90-degree Cartesian checkerboards!).
+            seeds.push(core_center);
+            let ring_steps = [54.0_f32, 62.0, 58.0, 68.0, 64.0, 72.0];
+            let mut r_acc = 0.0_f32;
+            let base_rot = primary_axis + rng.random_range(-0.18..0.18);
+            let aspect_x = 1.16_f32;
+            let aspect_y = 0.88_f32;
+            let phase_w: f32 = rng.random_range(0.0..TAU);
+            for (ri, &dr) in ring_steps.iter().enumerate() {
+                r_acc += dr * scale;
+                if r_acc > terrain.world_w.min(terrain.world_h) * 0.44 {
+                    break;
+                }
+                let circ = TAU * r_acc;
+                let target_arc = (52.0 + (ri as f32) * 4.5) * scale;
+                let n_sec = ((circ / target_arc).round() as usize).clamp(6, 26);
+                // Half-sector brick stagger on alternating rings breaks straight radial spokes
+                // while keeping concentric ring boulevards sweeping smoothly around the core!
+                let stagger = if ri % 2 == 1 { PI / n_sec as f32 } else { 0.0 };
+                for k in 0..n_sec {
+                    let theta =
+                        (k as f32 / n_sec as f32) * TAU + stagger + rng.random_range(-0.11..0.11);
+                    let r_wave = 1.0 + 0.08 * (theta * 2.0 + phase_w).sin();
+                    let r = r_acc * r_wave * rng.random_range(0.92..1.08);
+                    let lx = theta.cos() * r * aspect_x;
+                    let ly = theta.sin() * r * aspect_y;
+                    let px = core_center.x_m + lx * base_rot.cos() - ly * base_rot.sin();
+                    let py = core_center.y_m + lx * base_rot.sin() + ly * base_rot.cos();
+                    let cand = CityPoint2::new(px, py);
                     if px > margin
                         && px < terrain.world_w - margin
                         && py > margin
                         && py < terrain.world_h - margin
+                        && seeds.iter().all(|s| s.distance_to(cand) > 30.0 * scale)
                     {
-                        seeds.push(CityPoint2::new(px, py));
+                        seeds.push(cand);
                     }
                 }
             }
-            // Organic spiral outer framing outside the axial core.
+            // Organic spiral outer framing outside the imperial rings.
             let sa = rng.random_range(0.0..TAU);
-            for i in 10..135 {
+            for i in 12..140 {
                 let fi = i as f32;
                 let a = sa + fi.sqrt() * 5.0 + rng.random_range(-0.35..0.35);
-                let r = (36.0 * fi.sqrt() + fi * (2.2 + rng.random_range(0.0..1.4))) * scale;
+                let r = (38.0 * fi.sqrt() + fi * (2.2 + rng.random_range(0.0..1.4))) * scale;
                 let px = core_center.x_m + a.cos() * r;
                 let py = core_center.y_m + a.sin() * r;
                 if px > margin
@@ -657,7 +675,7 @@ fn generate_watabou_morphology_seeds(
                     && py < terrain.world_h - margin
                     && seeds
                         .iter()
-                        .all(|s| s.distance_to(CityPoint2::new(px, py)) > 44.0 * scale)
+                        .all(|s| s.distance_to(CityPoint2::new(px, py)) > 40.0 * scale)
                 {
                     seeds.push(CityPoint2::new(px, py));
                 }
@@ -914,7 +932,7 @@ fn grow_connected_inner_city(
     core_center: CityPoint2,
     target_inner: usize,
     terrain: &TerrainView<'_>,
-) -> (usize, Option<usize>, f32) {
+) -> (usize, Option<usize>, f32, Vec<bool>) {
     // Pick compact central buildable patch as Plaza (`Market`).
     let plaza_ward = (0..complex.wards.len())
         .filter(|&i| {
@@ -931,6 +949,8 @@ fn grow_connected_inner_city(
         .unwrap_or(0);
 
     let plaza_c = complex.wards[plaza_ward].centroid;
+    // 4-connected dry-land component of the plaza separates the city's bank from far banks across rivers.
+    let same_bank = compute_same_bank_mask(plaza_c, core_center, terrain);
     let cos_a = primary_axis.cos();
     let sin_a = primary_axis.sin();
 
@@ -943,6 +963,7 @@ fn grow_connected_inner_city(
     };
 
     let mut selected: HashSet<usize> = HashSet::new();
+    let mut rescued_water_wards: HashSet<usize> = HashSet::new();
     let mut heap = BinaryHeap::new();
     selected.insert(plaza_ward);
     for &nb in &complex.wards[plaza_ward].neighbors {
@@ -959,14 +980,15 @@ fn grow_connected_inner_city(
             break;
         };
         let wid = top.index;
+        let c = complex.wards[wid].centroid;
         if selected.contains(&wid)
             || complex.wards[wid].terrain != WardTerrain::Buildable
+            || !same_bank[terrain.idx(c.x_m, c.y_m)]
             || ward_touches_window_border(complex, wid, terrain)
         {
             continue;
         }
         // Keep the city well framed inside the canvas margin (leaving space for gates & suburbs).
-        let c = complex.wards[wid].centroid;
         if c.x_m < terrain.world_w * 0.10
             || c.x_m > terrain.world_w * 0.90
             || c.y_m < terrain.world_h * 0.09
@@ -987,46 +1009,84 @@ fn grow_connected_inner_city(
         }
     }
 
-    // Defensive perimeter convexification (2 passes): absorb any buildable ward tucked inside a
-    // concave wall pocket (bordering >= 2 inner wards and well within the city envelope) so land
-    // curtain walls form a taut, historically defensible medieval fortification with zero V-notches!
+    // Defensive perimeter convexification & riverbank/shoreline pocket rescue (3 passes):
+    // 1. Absorb buildable concave pockets & narrow dry strips wedged between the wall and water.
+    // 2. Rescue river/coast-straddling Voronoi wards that were classified `Water` only because
+    //    their far half overhangs the channel, yet contain a substantial flat dry bench on the
+    //    city's bank (eliminates 25-65 m empty bays/notches between the wall and the riverbank!).
     let mut approx_r = 120.0_f32;
     for &wid in &selected {
         approx_r = approx_r.max(complex.wards[wid].centroid.distance_to(plaza_c));
     }
-    for _pass in 0..2 {
-        let pockets: Vec<usize> = (0..complex.wards.len())
-            .filter(|&wid| {
-                if selected.contains(&wid)
-                    || complex.wards[wid].terrain != WardTerrain::Buildable
-                    || ward_touches_window_border(complex, wid, terrain)
+    for _pass in 0..3 {
+        let mut pockets: Vec<(usize, bool)> = Vec::new();
+        for wid in 0..complex.wards.len() {
+            if selected.contains(&wid) || ward_touches_window_border(complex, wid, terrain) {
+                continue;
+            }
+            let w = &complex.wards[wid];
+            let inner_nbs = w
+                .neighbors
+                .iter()
+                .filter(|nb| selected.contains(nb))
+                .count();
+            if inner_nbs == 0 {
+                continue;
+            }
+            if w.terrain == WardTerrain::Buildable {
+                let c = w.centroid;
+                if w.mean_slope > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG * 0.78
+                    || !same_bank[terrain.idx(c.x_m, c.y_m)]
+                    || c.x_m < terrain.world_w * 0.08
+                    || c.x_m > terrain.world_w * 0.92
+                    || c.y_m < terrain.world_h * 0.08
+                    || c.y_m > terrain.world_h * 0.92
                 {
-                    return false;
+                    continue;
                 }
-                let c = complex.wards[wid].centroid;
-                if c.x_m < terrain.world_w * 0.10
-                    || c.x_m > terrain.world_w * 0.90
-                    || c.y_m < terrain.world_h * 0.09
-                    || c.y_m > terrain.world_h * 0.91
-                {
-                    return false;
-                }
-                let inner_nbs = complex.wards[wid]
+                let all_inner = !w.neighbors.is_empty() && inner_nbs == w.neighbors.len();
+                let concave_pocket = inner_nbs >= 2 && c.distance_to(plaza_c) <= approx_r * 1.14;
+                let water_nbs = w
                     .neighbors
                     .iter()
-                    .filter(|nb| selected.contains(nb))
+                    .filter(|&&nb| complex.wards[nb].terrain == WardTerrain::Water)
                     .count();
-                let all_inner = !complex.wards[wid].neighbors.is_empty()
-                    && inner_nbs == complex.wards[wid].neighbors.len();
-                let concave_pocket = inner_nbs >= 2 && c.distance_to(plaza_c) <= approx_r * 1.04;
-                all_inner || concave_pocket
-            })
-            .collect();
+                let trapped_waterfront_strip = (water_nbs >= 1 || w.min_dist_water < 18.0)
+                    && (inner_nbs + water_nbs) >= 2
+                    && c.distance_to(plaza_c) <= approx_r * 0.96;
+                if all_inner || concave_pocket || trapped_waterfront_strip {
+                    pockets.push((wid, false));
+                }
+            } else if w.terrain == WardTerrain::Water {
+                let poly = complex.ward_polygon(wid);
+                let (dry_area_m2, buildable_ratio, dry_c) =
+                    ward_same_bank_dry_stats(&poly, &same_bank, terrain);
+                if buildable_ratio < 0.68
+                    || dry_c.x_m < terrain.world_w * 0.08
+                    || dry_c.x_m > terrain.world_w * 0.92
+                    || dry_c.y_m < terrain.world_h * 0.08
+                    || dry_c.y_m > terrain.world_h * 0.92
+                {
+                    continue;
+                }
+                let d_plaza = dry_c.distance_to(plaza_c);
+                let bay_notch =
+                    inner_nbs >= 2 && dry_area_m2 >= 360.0 && d_plaza <= approx_r * 1.22;
+                let bank_shelf =
+                    inner_nbs >= 1 && dry_area_m2 >= 1_100.0 && d_plaza <= approx_r * 0.96;
+                if bay_notch || bank_shelf {
+                    pockets.push((wid, true));
+                }
+            }
+        }
         if pockets.is_empty() {
             break;
         }
-        for wid in pockets {
+        for (wid, is_rescued) in pockets {
             selected.insert(wid);
+            if is_rescued {
+                rescued_water_wards.insert(wid);
+            }
         }
     }
 
@@ -1044,6 +1104,7 @@ fn grow_connected_inner_city(
             .copied()
             .filter(|&wid| {
                 wid != plaza_ward
+                    && !rescued_water_wards.contains(&wid)
                     && complex.wards[wid].compactness >= 0.56
                     && complex.wards[wid].neighbors.iter().any(|nb| {
                         !selected.contains(nb) && complex.wards[*nb].terrain != WardTerrain::Water
@@ -1073,7 +1134,106 @@ fn grow_connected_inner_city(
         }
     }
     let inner_radius = (max_r * 0.88).clamp(130.0, terrain.world_h * 0.44);
-    (plaza_ward, citadel_ward, inner_radius)
+    (plaza_ward, citadel_ward, inner_radius, same_bank)
+}
+
+/// 4-connected dry-land flood fill from `plaza_center`, separating the city's bank from
+/// water bodies and far banks across narrow rivers.
+fn compute_same_bank_mask(
+    plaza_center: CityPoint2,
+    core_center: CityPoint2,
+    terrain: &TerrainView<'_>,
+) -> Vec<bool> {
+    let gw = terrain.gw;
+    let gh = terrain.gh;
+    let mut mask = vec![false; gw * gh];
+    let mut seed = terrain.idx(plaza_center.x_m, plaza_center.y_m);
+    if terrain.surface[seed] != CitySurfaceKind::DryLand {
+        seed = terrain.idx(core_center.x_m, core_center.y_m);
+    }
+    if terrain.surface[seed] != CitySurfaceKind::DryLand {
+        if let Some(i) = terrain
+            .surface
+            .iter()
+            .position(|&s| s == CitySurfaceKind::DryLand)
+        {
+            seed = i;
+        } else {
+            return mask;
+        }
+    }
+    let mut q = VecDeque::new();
+    mask[seed] = true;
+    q.push_back(seed);
+    while let Some(cur) = q.pop_front() {
+        let cx = (cur % gw) as isize;
+        let cy = (cur / gw) as isize;
+        for (dx, dy) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || nx >= gw as isize || ny < 0 || ny >= gh as isize {
+                continue;
+            }
+            let ni = ny as usize * gw + nx as usize;
+            if !mask[ni] && terrain.surface[ni] == CitySurfaceKind::DryLand {
+                mask[ni] = true;
+                q.push_back(ni);
+            }
+        }
+    }
+    mask
+}
+
+/// Measures the buildable dry area (`m^2`), buildable fraction, and centroid of `poly`
+/// strictly on the city's `same_bank` dry-land component.
+fn ward_same_bank_dry_stats(
+    poly: &[CityPoint2],
+    same_bank: &[bool],
+    terrain: &TerrainView<'_>,
+) -> (f32, f32, CityPoint2) {
+    if poly.len() < 3 {
+        return (0.0, 0.0, CityPoint2::new(0.0, 0.0));
+    }
+    let (min_x, max_x, min_y, max_y) = poly_bounds(poly);
+    let gx0 =
+        ((min_x / terrain.cell_m).floor() as isize).clamp(0, terrain.gw as isize - 1) as usize;
+    let gx1 = ((max_x / terrain.cell_m).ceil() as isize).clamp(0, terrain.gw as isize - 1) as usize;
+    let gy0 =
+        ((min_y / terrain.cell_m).floor() as isize).clamp(0, terrain.gh as isize - 1) as usize;
+    let gy1 = ((max_y / terrain.cell_m).ceil() as isize).clamp(0, terrain.gh as isize - 1) as usize;
+
+    let mut same_bank_cells = 0usize;
+    let mut buildable_cells = 0usize;
+    let mut sx = 0.0_f32;
+    let mut sy = 0.0_f32;
+
+    for gy in gy0..=gy1 {
+        let wy = (gy as f32 + 0.5) * terrain.cell_m;
+        for gx in gx0..=gx1 {
+            let wx = (gx as f32 + 0.5) * terrain.cell_m;
+            let p = CityPoint2::new(wx, wy);
+            if !point_in_polygon(p, poly) {
+                continue;
+            }
+            let idx = gy * terrain.gw + gx;
+            if same_bank[idx] {
+                same_bank_cells += 1;
+                if terrain.slope_deg[idx] <= CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
+                    buildable_cells += 1;
+                    sx += wx;
+                    sy += wy;
+                }
+            }
+        }
+    }
+    if buildable_cells == 0 {
+        return (0.0, 0.0, CityPoint2::new(0.0, 0.0));
+    }
+    let cell_area = terrain.cell_m * terrain.cell_m;
+    let dry_area_m2 = buildable_cells as f32 * cell_area;
+    let ratio = buildable_cells as f32 / same_bank_cells.max(1) as f32;
+    let centroid = CityPoint2::new(sx / buildable_cells as f32, sy / buildable_cells as f32);
+    (dry_area_m2, ratio, centroid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,54 +1274,217 @@ fn ward_touches_window_border(
         .any(|&vid| is_near_window_border(complex.vertices[vid], terrain))
 }
 
-fn snap_inner_waterfront_vertices(complex: &mut SharedWardComplex, terrain: &TerrainView<'_>) {
-    let mut inner_verts: HashSet<usize> = HashSet::new();
-    for w in &complex.wards {
-        if w.archetype.is_inner() {
-            for &vid in &w.vertex_ids {
-                inner_verts.insert(vid);
+fn snap_inner_waterfront_vertices(
+    complex: &mut SharedWardComplex,
+    plaza_ward: usize,
+    same_bank: &[bool],
+    terrain: &TerrainView<'_>,
+) {
+    let mut inner_verts: Vec<usize> = {
+        let mut set: HashSet<usize> = HashSet::new();
+        for w in &complex.wards {
+            if w.archetype.is_inner() {
+                for &vid in &w.vertex_ids {
+                    set.insert(vid);
+                }
             }
         }
-    }
+        let mut v: Vec<usize> = set.into_iter().collect();
+        v.sort_unstable();
+        v
+    };
+    let plaza_c = complex.wards[plaza_ward].centroid;
+    let quay_snap_dw = terrain.cell_m * 1.05;
 
     let mut changed = false;
-    for vid in inner_verts {
+    for vid in inner_verts.drain(..) {
         let p = complex.vertices[vid];
         let ti = terrain.idx(p.x_m, p.y_m);
-        if !terrain.surface[ti].is_water() {
+        if same_bank[ti] {
             continue;
         }
-        // Pull vertex along the mean direction of its incident dry inner wards until strictly dry.
+        // Compute a strictly near-bank dry anchor from the incident inner wards so rescued
+        // riverbank-straddling wards always pull back to the city's bank, never across the river.
         let mut sx = 0.0_f32;
         let mut sy = 0.0_f32;
         let mut cnt = 0.0_f32;
-        for w in &complex.wards {
-            if w.archetype.is_inner() && w.vertex_ids.contains(&vid) {
-                sx += w.centroid.x_m;
-                sy += w.centroid.y_m;
+        for (wid, w) in complex.wards.iter().enumerate() {
+            if !w.archetype.is_inner() || !w.vertex_ids.contains(&vid) {
+                continue;
+            }
+            let mut wsx = 0.0_f32;
+            let mut wsy = 0.0_f32;
+            let mut wcnt = 0.0_f32;
+            for &other_vid in &w.vertex_ids {
+                let op = complex.vertices[other_vid];
+                if same_bank[terrain.idx(op.x_m, op.y_m)] {
+                    wsx += op.x_m;
+                    wsy += op.y_m;
+                    wcnt += 1.0;
+                }
+            }
+            if wcnt > 0.0 {
+                sx += wsx / wcnt;
+                sy += wsy / wcnt;
                 cnt += 1.0;
+            } else {
+                let poly = complex.ward_polygon(wid);
+                let (area, _, dry_c) = ward_same_bank_dry_stats(&poly, same_bank, terrain);
+                if area > 0.0 {
+                    sx += dry_c.x_m;
+                    sy += dry_c.y_m;
+                    cnt += 1.0;
+                }
             }
         }
-        if cnt <= 0.0 {
-            continue;
-        }
-        let target = CityPoint2::new(sx / cnt, sy / cnt);
-        for step in 1..=20 {
-            let t = step as f32 / 20.0;
+        let candidate_target = if cnt > 0.0 {
+            CityPoint2::new(sx / cnt, sy / cnt)
+        } else {
+            plaza_c
+        };
+        let target = if same_bank[terrain.idx(candidate_target.x_m, candidate_target.y_m)] {
+            candidate_target
+        } else {
+            plaza_c
+        };
+
+        // If any non-inner dry/far-bank ward also shares `vid`, detach a fresh vertex for inner
+        // wards so far-bank suburbs/farms are never dragged across the river channel!
+        let shared_with_outer_dry = complex.wards.iter().any(|w| {
+            !w.archetype.is_inner()
+                && w.terrain != WardTerrain::Water
+                && w.vertex_ids.contains(&vid)
+        });
+
+        let mut snapped: Option<CityPoint2> = None;
+        for step in 1..=48 {
+            let t = step as f32 / 48.0;
             let cand = CityPoint2::new(
                 p.x_m + (target.x_m - p.x_m) * t,
                 p.y_m + (target.y_m - p.y_m) * t,
             );
             let ci = terrain.idx(cand.x_m, cand.y_m);
-            if terrain.surface[ci] == CitySurfaceKind::DryLand && terrain.dist_water_m[ci] >= 3.5 {
-                complex.vertices[vid] = cand;
-                changed = true;
+            if same_bank[ci] && sample_dist_water_bilinear(cand, terrain) >= quay_snap_dw {
+                snapped = Some(cand);
                 break;
             }
         }
+        if snapped.is_none() {
+            for step in 1..=48 {
+                let t = step as f32 / 48.0;
+                let cand = CityPoint2::new(
+                    p.x_m + (target.x_m - p.x_m) * t,
+                    p.y_m + (target.y_m - p.y_m) * t,
+                );
+                if same_bank[terrain.idx(cand.x_m, cand.y_m)] {
+                    snapped = Some(cand);
+                    break;
+                }
+            }
+        }
+        let Some(cand) = snapped else {
+            continue;
+        };
+
+        if shared_with_outer_dry {
+            let new_vid = complex.vertices.len();
+            complex.vertices.push(cand);
+            for w in &mut complex.wards {
+                if w.archetype.is_inner() {
+                    for id in &mut w.vertex_ids {
+                        if *id == vid {
+                            *id = new_vid;
+                        }
+                    }
+                }
+            }
+        } else {
+            complex.vertices[vid] = cand;
+        }
+        changed = true;
     }
+
     if changed {
         complex.refresh_geometry(terrain);
+        // Drop any rescued straddling ward that collapsed into a degenerate sliver after snapping.
+        let mut dropped_any = false;
+        for wid in 0..complex.wards.len() {
+            if wid == plaza_ward || !complex.wards[wid].archetype.is_inner() {
+                continue;
+            }
+            let poly = complex.ward_polygon(wid);
+            let c = complex.wards[wid].centroid;
+            let all_on_bank = poly
+                .iter()
+                .all(|&pt| same_bank[terrain.idx(pt.x_m, pt.y_m)]);
+            if signed_area(&poly) < 200.0
+                || !all_on_bank
+                || polygon_self_intersects(&poly)
+                || !same_bank[terrain.idx(c.x_m, c.y_m)]
+            {
+                complex.wards[wid].archetype = WardArchetype::Water;
+                dropped_any = true;
+            }
+        }
+        if dropped_any {
+            complex.refresh_geometry(terrain);
+        }
+    }
+}
+
+/// After `snap_inner_waterfront_vertices` pulls shared vertices onto the near shoreline,
+/// small straddling `Water` wedges wedged between two inner wards and the river/coast shrink
+/// into tiny dry triangles (flipping to `Buildable`). Absorbing those concave waterfront wedges
+/// eliminates residual V-notches along the quay without protruding past the city envelope.
+fn absorb_post_snap_waterfront_notches(
+    complex: &mut SharedWardComplex,
+    plaza_ward: usize,
+    inner_radius: f32,
+    same_bank: &[bool],
+    terrain: &TerrainView<'_>,
+) {
+    let plaza_c = complex.wards[plaza_ward].centroid;
+    for _pass in 0..2 {
+        let mut to_absorb: Vec<usize> = Vec::new();
+        for wid in 0..complex.wards.len() {
+            let w = &complex.wards[wid];
+            if w.archetype.is_inner() || ward_touches_window_border(complex, wid, terrain) {
+                continue;
+            }
+            let inner_nbs = w
+                .neighbors
+                .iter()
+                .filter(|&&nb| complex.wards[nb].archetype.is_inner())
+                .count();
+            if inner_nbs < 2 {
+                continue;
+            }
+            let poly = complex.ward_polygon(wid);
+            let (dry_area_m2, buildable_ratio, dry_c) =
+                ward_same_bank_dry_stats(&poly, same_bank, terrain);
+            if dry_area_m2 < 180.0
+                || dry_area_m2 < w.area * 0.50
+                || buildable_ratio < 0.65
+                || dry_c.distance_to(plaza_c) > inner_radius * 1.32
+            {
+                continue;
+            }
+            let near_water = w.terrain == WardTerrain::Water
+                || w.min_dist_water < 28.0
+                || w.neighbors
+                    .iter()
+                    .any(|&nb| complex.wards[nb].terrain == WardTerrain::Water);
+            if near_water {
+                to_absorb.push(wid);
+            }
+        }
+        if to_absorb.is_empty() {
+            break;
+        }
+        for wid in to_absorb {
+            complex.wards[wid].archetype = WardArchetype::Craftsmen;
+        }
+        snap_inner_waterfront_vertices(complex, plaza_ward, same_bank, terrain);
     }
 }
 
@@ -1169,11 +1492,16 @@ fn snap_inner_waterfront_vertices(complex: &mut SharedWardComplex, terrain: &Ter
 // Stage 4: Curtain Wall Extraction, In-Place Shared-Vertex Smoothing & Gates
 // ============================================================================
 
-/// Wall loops, wall edge keys, gate vertex ids, and optional citadel wall loop.
+struct GateCandidate {
+    vertex: usize,
+    incoming: Option<IncomingMacroRoad>,
+}
+
+/// Wall loops, wall edge keys, gate candidates, and optional citadel wall loop.
 type WallsAndGates = (
     Vec<Vec<usize>>,
     HashSet<(usize, usize)>,
-    Vec<usize>,
+    Vec<GateCandidate>,
     Option<Vec<usize>>,
 );
 
@@ -1183,6 +1511,7 @@ fn extract_and_smooth_walls_and_gates(
     plaza_ward: usize,
     citadel_ward: Option<usize>,
     is_walled: bool,
+    same_bank: &[bool],
     terrain: &TerrainView<'_>,
 ) -> WallsAndGates {
     // 1. Collect directed outer boundary edges of all inner wards (inner ward on left / positive winding).
@@ -1243,208 +1572,92 @@ fn extract_and_smooth_walls_and_gates(
         }
     }
 
-    let inner_count = complex
-        .wards
-        .iter()
-        .filter(|w| w.archetype.is_inner())
-        .count()
-        .max(1);
-
-    // 2. Watabou-style sweeping arc curtain walls:
-    //    (a) 5 passes of in-place shared-vertex arc smoothing (allowing gentle reflex curvature on
-    //        outer countryside wards so protruding Voronoi spikes actually pull into smooth arcs!),
-    //    (b) 2 passes of topological Chaikin corner-chamfering on sharp protruding land corners
-    //        (`inner_touching == 1`, `turn > 24 deg`) directly in the shared vertex complex so
-    //        both the curtain wall AND the adjacent urban blocks curve seamlessly along the arc!
+    // 2. Unified Curvilinear Curtain-Wall & Embankment Arc Engine:
+    //    Replaces ad-hoc corner chamfering with ONE clean topological algorithm on ALL outer wall
+    //    edges (1-ward corners, 2-ward junctions, concave notches, AND land<->waterfront corners!):
+    //    (a) 2-pass topological midpoint subdivision of every outer wall edge >= 22 m directly in
+    //        `SharedWardComplex` so NO 60-85 m straight Voronoi ruler segments remain!
+    //    (b) 14-pass curvature-driven arc relaxation with `allow_gentle_inner_curve = true`
+    //        (supported natively by miter-based `inset_polygon_per_edge` + ear-clipping UI),
+    //        aggressively pulling inward V-notches taut, rounding every corner > 15 deg into a
+    //        sweeping arc, blending land<->waterfront transitions smoothly, and fitting waterfront
+    //        quays cleanly along the dry river/coastal contour (`dist_water_m ~ 7.5 m`, >= 4.5 m).
     if is_walled {
-        let base_f = if boundary.morphology == CityMorphology::PlannedGrid {
-            1.2
-        } else {
-            (28.0 / inner_count as f32).clamp(0.35, 0.85)
-        };
         let citadel_verts: HashSet<usize> = citadel_wall_loop.iter().flatten().copied().collect();
-        for _pass in 0..5 {
-            for lp in &wall_loops {
-                let n = lp.len();
-                if n < 5 {
-                    continue;
-                }
-                let updates: Vec<(usize, CityPoint2)> = (0..n)
-                    .filter_map(|i| {
-                        let prev_id = lp[(i + n - 1) % n];
-                        let vid = lp[i];
-                        let next_id = lp[(i + 1) % n];
-                        if citadel_verts.contains(&vid)
-                            || is_waterfront_wall_vertex(complex, prev_id, vid, next_id, terrain)
-                        {
-                            return None;
-                        }
-                        let p0 = complex.vertices[prev_id];
-                        let p1 = complex.vertices[vid];
-                        let p2 = complex.vertices[next_id];
-                        let cross = (p1.x_m - p0.x_m) * (p2.y_m - p1.y_m)
-                            - (p1.y_m - p0.y_m) * (p2.x_m - p1.x_m);
-                        let f = if cross < 0.0 { 0.15 } else { base_f };
-                        let cand = CityPoint2::new(
-                            (p0.x_m + p1.x_m * f + p2.x_m) / (2.0 + f),
-                            (p0.y_m + p1.y_m * f + p2.y_m) / (2.0 + f),
-                        );
-                        Some((vid, cand))
-                    })
-                    .collect();
+        // Bilinear distance target (`sqrt(2) * cell_m`): clears diagonal raster water corners
+        // across 45-degree riverbanks so front-row buildings stay strictly dry while the stone quay
+        // hugs the Marching Squares shoreline ink (~0.9 cell inland, well under 18 m quay limit).
+        let quay_target_dw = terrain.cell_m * 1.42;
+        let quay_min_dw = terrain.cell_m * 1.12;
 
-                for (vid, cand) in updates {
-                    if complex.is_safe_vertex_move(
-                        vid,
-                        cand,
-                        &vert_wards[vid],
-                        true,
-                        true,
-                        false,
-                        terrain,
-                    ) {
-                        complex.vertices[vid] = cand;
-                    }
-                }
-            }
-            complex.refresh_geometry(terrain);
-        }
-
-        // Topological Chaikin corner-chamfering on sharp protruding land wall corners!
-        let chamfer_passes = if boundary.morphology == CityMorphology::PlannedGrid {
-            1
-        } else {
-            2
-        };
-        let chamfer_frac = if boundary.morphology == CityMorphology::PlannedGrid {
-            0.16_f32
-        } else {
-            0.25_f32
-        };
-        for _cpass in 0..chamfer_passes {
+        // 2a. Subdivide EVERY long outer wall edge (both land walls & waterfront quays!) in place.
+        for &min_seg_len in &[28.0_f32, 22.0_f32] {
             if let Some(main_lp) = wall_loops.first_mut() {
-                let mut did_chamfer = false;
                 let snapshot = main_lp.clone();
                 let n = snapshot.len();
                 let mut new_lp = Vec::with_capacity(n * 2);
+                let mut did_split = false;
 
                 for i in 0..n {
-                    let prev_id = snapshot[(i + n - 1) % n];
-                    let vid = snapshot[i];
-                    let next_id = snapshot[(i + 1) % n];
-
-                    let inner_touching: Vec<usize> = complex
-                        .wards
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, w)| w.archetype.is_inner() && w.vertex_ids.contains(&vid))
-                        .map(|(wid, _)| wid)
-                        .collect();
-
-                    let mut chamfered = false;
-                    if inner_touching.len() == 1
-                        && !citadel_verts.contains(&vid)
-                        && !is_waterfront_wall_vertex(complex, prev_id, vid, next_id, terrain)
-                    {
-                        let p0 = complex.vertices[prev_id];
-                        let p1 = complex.vertices[vid];
-                        let p2 = complex.vertices[next_id];
-                        let l1 = p0.distance_to(p1);
-                        let l2 = p1.distance_to(p2);
-                        if l1 >= 20.0 && l2 >= 20.0 {
-                            let d1 = norm2(p1.x_m - p0.x_m, p1.y_m - p0.y_m);
-                            let d2 = norm2(p2.x_m - p1.x_m, p2.y_m - p1.y_m);
-                            let dot = (d1.0 * d2.0 + d1.1 * d2.1).clamp(-1.0, 1.0);
-                            let turn = dot.acos();
-                            let cross = d1.0 * d2.1 - d1.1 * d2.0;
-                            // Only chamfer sharp convex protruding corners (`cross > 0`, `turn > 22 deg`).
-                            if cross > 0.0 && turn > 0.38 {
-                                let cut1 = (l1 * chamfer_frac).min(20.0);
-                                let cut2 = (l2 * chamfer_frac).min(20.0);
-                                let pa = CityPoint2::new(
-                                    p1.x_m + (p0.x_m - p1.x_m) * (cut1 / l1),
-                                    p1.y_m + (p0.y_m - p1.y_m) * (cut1 / l1),
-                                );
-                                let pb = CityPoint2::new(
-                                    p1.x_m + (p2.x_m - p1.x_m) * (cut2 / l2),
-                                    p1.y_m + (p2.y_m - p1.y_m) * (cut2 / l2),
-                                );
-                                if terrain.is_dry_buildable(pa, 5.0)
-                                    && terrain.is_dry_buildable(pb, 5.0)
-                                {
-                                    let id_a = complex.vertices.len();
-                                    complex.vertices.push(pa);
-                                    let id_b = complex.vertices.len();
-                                    complex.vertices.push(pb);
-
-                                    // Update the single inner corner ward: replace `vid` -> `id_a, id_b`!
-                                    let iw = inner_touching[0];
-                                    let old_vids = &complex.wards[iw].vertex_ids;
-                                    let mut updated_inner = Vec::with_capacity(old_vids.len() + 1);
-                                    for &k in old_vids {
-                                        if k == vid {
-                                            updated_inner.push(id_a);
-                                            updated_inner.push(id_b);
-                                        } else {
-                                            updated_inner.push(k);
-                                        }
-                                    }
-                                    complex.wards[iw].vertex_ids = updated_inner;
-
-                                    // Keep outer wards sharing `(prev_id, vid)` or `(vid, next_id)` watertight:
-                                    // outer winding traverses wall edges in reverse (`next_id -> vid -> prev_id`).
-                                    for ow in 0..complex.wards.len() {
-                                        if complex.wards[ow].archetype.is_inner()
-                                            || !complex.wards[ow].vertex_ids.contains(&vid)
-                                        {
-                                            continue;
-                                        }
-                                        let ov = complex.wards[ow].vertex_ids.clone();
-                                        let om = ov.len();
-                                        let mut updated_outer = Vec::with_capacity(om + 1);
-                                        for oi in 0..om {
-                                            let cur = ov[oi];
-                                            if cur != vid {
-                                                updated_outer.push(cur);
-                                            } else {
-                                                let oprev = ov[(oi + om - 1) % om];
-                                                let onext = ov[(oi + 1) % om];
-                                                if oprev == next_id && onext == prev_id {
-                                                    updated_outer.push(id_b);
-                                                    updated_outer.push(id_a);
-                                                } else if oprev == next_id {
-                                                    updated_outer.push(id_b);
-                                                    updated_outer.push(vid);
-                                                } else if onext == prev_id {
-                                                    updated_outer.push(vid);
-                                                    updated_outer.push(id_a);
-                                                } else {
-                                                    updated_outer.push(cur);
-                                                }
-                                            }
-                                        }
-                                        complex.wards[ow].vertex_ids = updated_outer;
-                                    }
-
-                                    wall_edge_keys.remove(&edge_key(prev_id, vid));
-                                    wall_edge_keys.remove(&edge_key(vid, next_id));
-                                    wall_edge_keys.insert(edge_key(prev_id, id_a));
-                                    wall_edge_keys.insert(edge_key(id_a, id_b));
-                                    wall_edge_keys.insert(edge_key(id_b, next_id));
-
-                                    new_lp.push(id_a);
-                                    new_lp.push(id_b);
-                                    chamfered = true;
-                                    did_chamfer = true;
-                                }
+                    let u = snapshot[i];
+                    let v = snapshot[(i + 1) % n];
+                    new_lp.push(u);
+                    if citadel_verts.contains(&u) && citadel_verts.contains(&v) {
+                        continue;
+                    }
+                    let pu = complex.vertices[u];
+                    let pv = complex.vertices[v];
+                    if pu.distance_to(pv) < min_seg_len {
+                        continue;
+                    }
+                    let is_wf = is_waterfront_wall_edge(complex, u, v, terrain);
+                    let raw_mid = CityPoint2::new((pu.x_m + pv.x_m) * 0.5, (pu.y_m + pv.y_m) * 0.5);
+                    let mid = if is_wf {
+                        nudge_to_quay_contour(
+                            raw_mid,
+                            quay_target_dw,
+                            quay_min_dw,
+                            52.0,
+                            same_bank,
+                            terrain,
+                        )
+                    } else {
+                        raw_mid
+                    };
+                    let mi = terrain.idx(mid.x_m, mid.y_m);
+                    if !same_bank[mi] {
+                        continue;
+                    }
+                    let key = edge_key(u, v);
+                    let mid_id = complex.vertices.len();
+                    complex.vertices.push(mid);
+                    for ward in &mut complex.wards {
+                        let m = ward.vertex_ids.len();
+                        if m < 3 {
+                            continue;
+                        }
+                        let mut patched = Vec::with_capacity(m + 1);
+                        let mut changed = false;
+                        for k in 0..m {
+                            let a = ward.vertex_ids[k];
+                            let b = ward.vertex_ids[(k + 1) % m];
+                            patched.push(a);
+                            if edge_key(a, b) == key {
+                                patched.push(mid_id);
+                                changed = true;
                             }
                         }
+                        if changed {
+                            ward.vertex_ids = patched;
+                        }
                     }
-                    if !chamfered {
-                        new_lp.push(vid);
-                    }
+                    wall_edge_keys.remove(&key);
+                    wall_edge_keys.insert(edge_key(u, mid_id));
+                    wall_edge_keys.insert(edge_key(mid_id, v));
+                    new_lp.push(mid_id);
+                    did_split = true;
                 }
-                if did_chamfer {
+                if did_split {
                     *main_lp = new_lp;
                     complex.refresh_geometry(terrain);
                 } else {
@@ -1453,7 +1666,7 @@ fn extract_and_smooth_walls_and_gates(
             }
         }
 
-        // Refresh incident-ward lookup after chamfering added new shared arc vertices.
+        // Refresh incident-ward lookup after topological perimeter subdivision.
         vert_wards = vec![Vec::new(); complex.vertices.len()];
         for (wid, w) in complex.wards.iter().enumerate() {
             for &vid in &w.vertex_ids {
@@ -1461,8 +1674,8 @@ fn extract_and_smooth_walls_and_gates(
             }
         }
 
-        // One final light arc-relaxation pass so the chamfered vertices flow as a silky curve!
-        if boundary.morphology != CityMorphology::PlannedGrid {
+        // 2b. 16 passes of unified curvature-driven spline relaxation across the ENTIRE wall loop!
+        for _pass in 0..16 {
             for lp in &wall_loops {
                 let n = lp.len();
                 if n < 6 {
@@ -1473,31 +1686,83 @@ fn extract_and_smooth_walls_and_gates(
                         let prev_id = lp[(i + n - 1) % n];
                         let vid = lp[i];
                         let next_id = lp[(i + 1) % n];
-                        if citadel_verts.contains(&vid)
-                            || is_waterfront_wall_vertex(complex, prev_id, vid, next_id, terrain)
-                        {
+                        if citadel_verts.contains(&vid) {
                             return None;
                         }
                         let p0 = complex.vertices[prev_id];
                         let p1 = complex.vertices[vid];
                         let p2 = complex.vertices[next_id];
-                        let cand = CityPoint2::new(
-                            (p0.x_m + p1.x_m * 1.5 + p2.x_m) / 3.5,
-                            (p0.y_m + p1.y_m * 1.5 + p2.y_m) / 3.5,
-                        );
+                        let prev_wf = is_waterfront_wall_edge(complex, prev_id, vid, terrain);
+                        let next_wf = is_waterfront_wall_edge(complex, vid, next_id, terrain);
+
+                        let d1 = norm2(p1.x_m - p0.x_m, p1.y_m - p0.y_m);
+                        let d2 = norm2(p2.x_m - p1.x_m, p2.y_m - p1.y_m);
+                        let dot = (d1.0 * d2.0 + d1.1 * d2.1).clamp(-1.0, 1.0);
+                        let turn = dot.acos();
+                        let cross = d1.0 * d2.1 - d1.1 * d2.0;
+
+                        let cand = if prev_wf && next_wf {
+                            // Pure river/coastal quay: smooth tangentially & glide flush to riverbank!
+                            let sm = CityPoint2::new(
+                                (p0.x_m + p1.x_m * 1.4 + p2.x_m) / 3.4,
+                                (p0.y_m + p1.y_m * 1.4 + p2.y_m) / 3.4,
+                            );
+                            nudge_to_quay_contour(
+                                sm,
+                                quay_target_dw,
+                                quay_min_dw,
+                                52.0,
+                                same_bank,
+                                terrain,
+                            )
+                        } else if prev_wf || next_wf {
+                            // Land<->waterfront bastion corner: keep pinned squarely to the bank
+                            // instead of rounding inland and leaving a triangular corner beach!
+                            let sm = CityPoint2::new(
+                                (p0.x_m + p1.x_m * 3.0 + p2.x_m) / 5.0,
+                                (p0.y_m + p1.y_m * 3.0 + p2.y_m) / 5.0,
+                            );
+                            nudge_to_quay_contour(
+                                sm,
+                                quay_target_dw,
+                                quay_min_dw,
+                                38.0,
+                                same_bank,
+                                terrain,
+                            )
+                        } else {
+                            // Pure land curtain wall: unfold inward V-notches aggressively,
+                            // melt every sharp corner > 15 deg into a broad sweeping arc,
+                            // and lightly tension gentle arcs without shrinking the city!
+                            let f = if cross < -0.02 {
+                                0.25_f32
+                            } else if turn > 0.26 {
+                                0.65_f32
+                            } else {
+                                2.4_f32
+                            };
+                            CityPoint2::new(
+                                (p0.x_m + p1.x_m * f + p2.x_m) / (2.0 + f),
+                                (p0.y_m + p1.y_m * f + p2.y_m) / (2.0 + f),
+                            )
+                        };
                         Some((vid, cand))
                     })
                     .collect();
+
                 for (vid, cand) in updates {
-                    if complex.is_safe_vertex_move(
-                        vid,
-                        cand,
-                        &vert_wards[vid],
-                        true,
-                        true,
-                        false,
-                        terrain,
-                    ) {
+                    let ci = terrain.idx(cand.x_m, cand.y_m);
+                    if same_bank[ci]
+                        && complex.is_safe_vertex_move(
+                            vid,
+                            cand,
+                            &vert_wards[vid],
+                            true,
+                            true,
+                            true,
+                            terrain,
+                        )
+                    {
                         complex.vertices[vid] = cand;
                     }
                 }
@@ -1530,7 +1795,7 @@ fn extract_and_smooth_walls_and_gates(
         land_candidates.push((vid, ang));
     }
 
-    let mut gate_vids: Vec<usize> = Vec::new();
+    let mut gates: Vec<GateCandidate> = Vec::new();
     let mut gate_angles: Vec<f32> = Vec::new();
     let min_sep = 0.62_f32; // ~35.5 deg minimum separation between gates
 
@@ -1539,30 +1804,37 @@ fn extract_and_smooth_walls_and_gates(
         if let Some(&(best_vid, best_ang)) = land_candidates
             .iter()
             .filter(|&&(vid, ang)| {
-                !gate_vids.contains(&vid)
+                !gates.iter().any(|gate| gate.vertex == vid)
                     && gate_angles.iter().all(|&ga| angle_diff(ang, ga) >= min_sep)
             })
             .min_by(|a, b| {
                 angle_diff(a.1, road.bearing_rad).total_cmp(&angle_diff(b.1, road.bearing_rad))
             })
         {
-            gate_vids.push(best_vid);
+            gates.push(GateCandidate {
+                vertex: best_vid,
+                incoming: Some(*road),
+            });
             gate_angles.push(best_ang);
         }
     }
 
-    // Guarantee at least 2 gates on land walls so the city has a natural thoroughfare!
-    while gate_vids.len() < 2 && land_candidates.len() >= 2 {
+    // Add the opposite approach when it has a dry exit from the window.
+    while gates.len() < 2 && land_candidates.len() >= 2 {
         let target_ang = gate_angles.first().map_or(0.0, |&a| wrap_angle(a + PI));
         if let Some(&(best_vid, best_ang)) = land_candidates
             .iter()
             .filter(|&&(vid, ang)| {
-                !gate_vids.contains(&vid)
+                !gates.iter().any(|gate| gate.vertex == vid)
                     && gate_angles.iter().all(|&ga| angle_diff(ang, ga) >= min_sep)
+                    && ray_to_window_border(complex.vertices[vid], ang, false, terrain).is_some()
             })
             .min_by(|a, b| angle_diff(a.1, target_ang).total_cmp(&angle_diff(b.1, target_ang)))
         {
-            gate_vids.push(best_vid);
+            gates.push(GateCandidate {
+                vertex: best_vid,
+                incoming: None,
+            });
             gate_angles.push(best_ang);
         } else {
             break;
@@ -1572,7 +1844,8 @@ fn extract_and_smooth_walls_and_gates(
     // 4. Watabou `CurtainWall` gate smoothing (straighten wall flanks at each gate) +
     //    outer-ward splitting when a gate only borders 1 outer ward (`CurtainWall.hx` L63-87).
     if is_walled && n_main >= 4 {
-        for &gvid in &gate_vids {
+        for gate in &gates {
+            let gvid = gate.vertex;
             if let Some(pos) = main_loop.iter().position(|&v| v == gvid) {
                 let p0 = complex.vertices[main_loop[(pos + n_main - 1) % n_main]];
                 let p1 = complex.vertices[gvid];
@@ -1597,7 +1870,8 @@ fn extract_and_smooth_walls_and_gates(
         complex.refresh_geometry(terrain);
 
         // Split any single outer ward touching a gate so a road edge radiates straight outward!
-        for &gvid in &gate_vids {
+        for gate in &gates {
+            let gvid = gate.vertex;
             let outer_touching: Vec<usize> = complex
                 .wards
                 .iter()
@@ -1666,7 +1940,7 @@ fn extract_and_smooth_walls_and_gates(
         complex.refresh_geometry(terrain);
     }
 
-    (wall_loops, wall_edge_keys, gate_vids, citadel_wall_loop)
+    (wall_loops, wall_edge_keys, gates, citadel_wall_loop)
 }
 
 fn is_waterfront_wall_vertex(
@@ -1686,6 +1960,10 @@ fn is_waterfront_wall_edge(
     v: usize,
     terrain: &TerrainView<'_>,
 ) -> bool {
+    let pa = complex.vertices[u];
+    let pb = complex.vertices[v];
+    let mid = CityPoint2::new((pa.x_m + pb.x_m) * 0.5, (pa.y_m + pb.y_m) * 0.5);
+    let mid_dw = terrain.dist_water_m[terrain.idx(mid.x_m, mid.y_m)];
     let key = edge_key(u, v);
     if let Some(e) = complex.vertex_edges[u]
         .iter()
@@ -1702,34 +1980,127 @@ fn is_waterfront_wall_edge(
         if has_water_nb {
             return true;
         }
+        // Detached riverfront edge after splitting from a far-bank ward has `ward_b == None`.
+        if e.ward_b.is_none() && mid_dw < 48.0 {
+            return true;
+        }
     }
-    let pa = complex.vertices[u];
-    let pb = complex.vertices[v];
-    let mid = CityPoint2::new((pa.x_m + pb.x_m) * 0.5, (pa.y_m + pb.y_m) * 0.5);
-    terrain.dist_water_m[terrain.idx(mid.x_m, mid.y_m)] < 14.0
+    mid_dw < CITY_PLAN_QUAY_EDGE_DISTANCE_M
+}
+
+/// Bilinearly interpolated water-distance field across grid cell centers (`0.5 * cell_m` aligns
+/// with the rendered Marching Squares shoreline ink).
+fn sample_dist_water_bilinear(p: CityPoint2, terrain: &TerrainView<'_>) -> f32 {
+    let fx = (p.x_m / terrain.cell_m - 0.5).clamp(0.0, (terrain.gw - 1) as f32);
+    let fy = (p.y_m / terrain.cell_m - 0.5).clamp(0.0, (terrain.gh - 1) as f32);
+    let x0 = (fx.floor() as usize).min(terrain.gw - 1);
+    let y0 = (fy.floor() as usize).min(terrain.gh - 1);
+    let x1 = (x0 + 1).min(terrain.gw - 1);
+    let y1 = (y0 + 1).min(terrain.gh - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let gw = terrain.gw;
+    let d00 = terrain.dist_water_m[y0 * gw + x0];
+    let d10 = terrain.dist_water_m[y0 * gw + x1];
+    let d01 = terrain.dist_water_m[y1 * gw + x0];
+    let d11 = terrain.dist_water_m[y1 * gw + x1];
+    let top = d00 + (d10 - d00) * tx;
+    let bot = d01 + (d11 - d01) * tx;
+    top + (bot - top) * ty
+}
+
+/// Nudges a waterfront embankment point along the continuous bilinear `dist_water_m` gradient
+/// toward `target_dw` while staying strictly on `same_bank` dry land (zero bare strip outside
+/// the quay and zero overshoot into the river channel).
+fn nudge_to_quay_contour(
+    p: CityPoint2,
+    target_dw: f32,
+    min_dw: f32,
+    max_capture_dw: f32,
+    same_bank: &[bool],
+    terrain: &TerrainView<'_>,
+) -> CityPoint2 {
+    let mut cur = p;
+    let eps = terrain.cell_m * 0.75;
+    for _ in 0..6 {
+        let i = terrain.idx(cur.x_m, cur.y_m);
+        let on_bank = same_bank[i];
+        let dw = sample_dist_water_bilinear(cur, terrain);
+        if on_bank && dw > max_capture_dw {
+            break;
+        }
+        let err = if !on_bank {
+            target_dw + terrain.cell_m * 0.5
+        } else {
+            target_dw - dw
+        };
+        if on_bank && err.abs() < 0.55 && dw >= min_dw {
+            break;
+        }
+        let d_xp = sample_dist_water_bilinear(
+            CityPoint2::new((cur.x_m + eps).min(terrain.world_w - 2.0), cur.y_m),
+            terrain,
+        );
+        let d_xm =
+            sample_dist_water_bilinear(CityPoint2::new((cur.x_m - eps).max(2.0), cur.y_m), terrain);
+        let d_yp = sample_dist_water_bilinear(
+            CityPoint2::new(cur.x_m, (cur.y_m + eps).min(terrain.world_h - 2.0)),
+            terrain,
+        );
+        let d_ym =
+            sample_dist_water_bilinear(CityPoint2::new(cur.x_m, (cur.y_m - eps).max(2.0)), terrain);
+        let (gx, gy) = norm2(d_xp - d_xm, d_yp - d_ym);
+        if gx.abs() < 1e-4 && gy.abs() < 1e-4 {
+            break;
+        }
+        let mut step = (err * 0.65).clamp(-6.5, 6.5);
+        let mut next = CityPoint2::new(
+            (cur.x_m + gx * step).clamp(12.0, terrain.world_w - 12.0),
+            (cur.y_m + gy * step).clamp(12.0, terrain.world_h - 12.0),
+        );
+        // If `cur` is already on `same_bank`, halve step if it would dip into water or cross banks.
+        if on_bank && !same_bank[terrain.idx(next.x_m, next.y_m)] {
+            for _ in 0..3 {
+                step *= 0.5;
+                next = CityPoint2::new(
+                    (cur.x_m + gx * step).clamp(12.0, terrain.world_w - 12.0),
+                    (cur.y_m + gy * step).clamp(12.0, terrain.world_h - 12.0),
+                );
+                if same_bank[terrain.idx(next.x_m, next.y_m)] {
+                    break;
+                }
+            }
+            if !same_bank[terrain.idx(next.x_m, next.y_m)] {
+                break;
+            }
+        }
+        cur = next;
+    }
+    cur
 }
 
 // ============================================================================
 // Stage 5: Watabou Arterials + In-Place Boulevard Smoothing + Outer Highways
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-/// Inner roads, arterial edge keys, bridges, and outer approach polylines.
+/// Roads, arterial edge keys, bridges, outer approach polylines, and active gate vertices.
 type RoutedStreets = (
     Vec<CityRoadPolyline>,
     HashSet<(usize, usize)>,
     Vec<CityBridgeSegment>,
     Vec<Vec<CityPoint2>>,
+    Vec<usize>,
 );
 
+#[allow(clippy::too_many_arguments)]
 fn route_and_smooth_streets(
     complex: &mut SharedWardComplex,
     boundary: &CityBoundaryConditions,
     plaza_ward: usize,
     citadel_ward: Option<usize>,
-    gate_vids: &[usize],
+    gate_candidates: &[GateCandidate],
     wall_edge_keys: &HashSet<(usize, usize)>,
-    is_walled: bool,
+    outer_wall: &[usize],
     terrain: &TerrainView<'_>,
 ) -> RoutedStreets {
     let plaza_targets: HashSet<usize> = complex.wards[plaza_ward]
@@ -1745,19 +2116,110 @@ fn route_and_smooth_streets(
         .collect();
     let wall_verts: HashSet<usize> = wall_edge_keys.iter().flat_map(|&(u, v)| [u, v]).collect();
 
-    // 1. Trace shortest path inside the city from every gate (and citadel corner) to the plaza.
-    let mut inner_artery_chains: Vec<Vec<usize>> = Vec::new();
-    let mut arterial_edge_keys: HashSet<(usize, usize)> = HashSet::new();
+    let plaza_center = complex.wards[plaza_ward].centroid;
+    let path_to_plaza = |vid| {
+        shortest_vertex_path_inner(complex, vid, &plaza_targets, &inner_verts, wall_edge_keys)
+    };
+    let inner_mask = rasterize_inner_ward_mask(complex, terrain);
+    let mut approaches = Vec::new();
+    let mut gate_vids = Vec::new();
+    let mut inner_artery_chains = Vec::new();
 
-    for &gvid in gate_vids {
-        if let Some(path) =
-            shortest_vertex_path_inner(complex, gvid, &plaza_targets, &inner_verts, wall_edge_keys)
+    for gate in gate_candidates {
+        let point = complex.vertices[gate.vertex];
+        let bearing = gate.incoming.map_or_else(
+            || (point.y_m - plaza_center.y_m).atan2(point.x_m - plaza_center.x_m),
+            |road| road.bearing_rad,
+        );
+        if let Some(approach) =
+            trace_outer_approach(point, bearing, gate.incoming, &inner_mask, terrain)
         {
-            for w in path.windows(2) {
-                arterial_edge_keys.insert(edge_key(w[0], w[1]));
-            }
-            inner_artery_chains.push(path);
+            approaches.push(approach);
+            gate_vids.push(gate.vertex);
+            inner_artery_chains.extend(path_to_plaza(gate.vertex));
         }
+    }
+
+    if boundary.river.is_some() && approaches.iter().all(|(_, bridges)| bridges.is_empty()) {
+        let citadel_verts =
+            citadel_ward.map_or(&[][..], |wid| complex.wards[wid].vertex_ids.as_slice());
+        let mut crossings = Vec::new();
+        for &vid in outer_wall {
+            let point = complex.vertices[vid];
+            if citadel_verts.contains(&vid)
+                || gate_vids.contains(&vid)
+                || !terrain.is_dry_buildable(point, 0.0)
+            {
+                continue;
+            }
+            let outward = (point.y_m - plaza_center.y_m).atan2(point.x_m - plaza_center.x_m);
+            for offset in [0.0_f32, 0.35, -0.35, 0.70, -0.70] {
+                let bearing = wrap_angle(outward + offset);
+                if ray_to_window_border(point, bearing, false, terrain).is_none() {
+                    continue;
+                }
+                let (dy, dx) = bearing.sin_cos();
+                // The river must lie between the wall and dry land in the exit direction.
+                let mut seen_river = false;
+                for step in 1..=16 {
+                    let distance = step as f32 * 10.0;
+                    let p = CityPoint2::new(point.x_m + dx * distance, point.y_m + dy * distance);
+                    if p.x_m < 14.0
+                        || p.x_m > terrain.world_w - 14.0
+                        || p.y_m < 14.0
+                        || p.y_m > terrain.world_h - 14.0
+                    {
+                        break;
+                    }
+                    match terrain.surface[terrain.idx(p.x_m, p.y_m)] {
+                        CitySurfaceKind::Ocean | CitySurfaceKind::Lake => break,
+                        CitySurfaceKind::River => seen_river = true,
+                        CitySurfaceKind::DryLand if seen_river => {
+                            let score = point.distance_to(plaza_center) + offset.abs() * 60.0;
+                            crossings.push((score, vid, bearing));
+                            break;
+                        }
+                        CitySurfaceKind::DryLand => {}
+                    }
+                }
+            }
+        }
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, vid, bearing) in crossings {
+            let Some(path) = path_to_plaza(vid).filter(|path| path.len() >= 2) else {
+                continue;
+            };
+            let point = complex.vertices[vid];
+            let Some(approach) = trace_outer_approach(point, bearing, None, &inner_mask, terrain)
+                .filter(|(_, bridges)| !bridges.is_empty())
+            else {
+                continue;
+            };
+            approaches.push(approach);
+            gate_vids.push(vid);
+            inner_artery_chains.push(path);
+            break;
+        }
+    }
+
+    // Unwalled settlements can connect directly from the plaza.
+    if !boundary.has_tag(CityFeatureTag::Walled) && approaches.is_empty() {
+        let unmasked = vec![false; terrain.gw * terrain.gh];
+        approaches.extend(boundary.incoming_roads.iter().filter_map(|road| {
+            trace_outer_approach(
+                plaza_center,
+                road.bearing_rad,
+                Some(*road),
+                &unmasked,
+                terrain,
+            )
+        }));
+    }
+
+    // All connected gates share the same interior path and insetting machinery.
+    let mut arterial_edge_keys = HashSet::new();
+    for chain in &inner_artery_chains {
+        arterial_edge_keys.extend(chain.windows(2).map(|w| edge_key(w[0], w[1])));
     }
 
     if let Some(cw) = citadel_ward {
@@ -1782,13 +2244,117 @@ fn route_and_smooth_streets(
         }
     }
 
-    // 2. Topological arterial subdivision + organic S-curve bowing + multi-pass spline smoothing!
-    //    Why: raw Gate->Plaza Voronoi paths only have 3-4 vertices, so naive Laplacian smoothing
-    //    pulls them into a straight ruler! Subdividing every arterial edge > 22 m directly in the
-    //    shared vertex complex (updating BOTH adjacent wards cleanly!) produces 7-12 vertex sweeping
-    //    curved boulevards that bend organically through the entire city!
+    // 2. Top-level topological arterial curve unfolding + subdivision + spline smoothing!
+    //    Order matters mathematically:
+    //    (2a) Unfold sharp 75-100 deg raw Voronoi zigzags BEFORE subdivision so corner junctions
+    //         swing smoothly into sweeping arcs instead of freezing behind adjacent midpoints!
+    //    (2b) Subdivide long interior arterial edges (>= 22 m) directly in SharedWardComplex
+    //         (updating BOTH adjacent wards cleanly) to give 7-12 vertex sweeping curves.
+    //    (2c) Apply coherent gentle lateral bowing (`sin(pi * t)`) to overly ruler-straight chains.
+    //    (2d) Run 10 passes of cubic B-spline relaxation on BOTH arteries and the concentric inner
+    //         ring, supported by miter-based concave-safe ward insetting (`inset_polygon_per_edge`).
     {
-        // 2a. Topologically subdivide long interior arterial edges shared by two inner wards.
+        let build_vert_wards = |complex: &SharedWardComplex| -> Vec<Vec<usize>> {
+            let mut vw = vec![Vec::new(); complex.vertices.len()];
+            for (wid, w) in complex.wards.iter().enumerate() {
+                for &vid in &w.vertex_ids {
+                    vw[vid].push(wid);
+                }
+            }
+            vw
+        };
+
+        // Identify concentric inner ring edges (bordering perimeter wall-wards vs core wards).
+        let collect_ring_edges = |complex: &SharedWardComplex,
+                                  wall_keys: &HashSet<(usize, usize)>|
+         -> Vec<(usize, usize)> {
+            let is_perim: Vec<bool> = complex
+                .wards
+                .iter()
+                .map(|w| {
+                    w.archetype.is_inner()
+                        && (0..w.vertex_ids.len()).any(|i| {
+                            wall_keys.contains(&edge_key(
+                                w.vertex_ids[i],
+                                w.vertex_ids[(i + 1) % w.vertex_ids.len()],
+                            ))
+                        })
+                })
+                .collect();
+            let mut ring = Vec::new();
+            for e in &complex.edges {
+                if let (Some(a), Some(b)) = (e.ward_a, e.ward_b) {
+                    if complex.wards[a].archetype.is_inner()
+                        && complex.wards[b].archetype.is_inner()
+                        && is_perim[a] != is_perim[b]
+                    {
+                        ring.push((e.u, e.v));
+                    }
+                }
+            }
+            ring
+        };
+
+        // 2a. Unfold sharp raw Voronoi elbows BEFORE subdividing edges (6 passes)!
+        let vert_wards_raw = build_vert_wards(complex);
+        let ring_raw = collect_ring_edges(complex, wall_edge_keys);
+        for _pass in 0..6 {
+            let mut proposed: BTreeMap<usize, (f32, f32, f32)> = BTreeMap::new();
+            for chain in &inner_artery_chains {
+                if chain.len() < 3 {
+                    continue;
+                }
+                for i in 1..(chain.len() - 1) {
+                    let prev_id = chain[i - 1];
+                    let vid = chain[i];
+                    let next_id = chain[i + 1];
+                    if wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
+                        continue;
+                    }
+                    let p0 = complex.vertices[prev_id];
+                    let p1 = complex.vertices[vid];
+                    let p2 = complex.vertices[next_id];
+                    let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
+                    entry.0 += (p0.x_m + p1.x_m + p2.x_m) / 3.0;
+                    entry.1 += (p0.y_m + p1.y_m + p2.y_m) / 3.0;
+                    entry.2 += 1.0;
+                }
+            }
+            let mut ring_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &(u, v) in &ring_raw {
+                ring_adj.entry(u).or_default().push(v);
+                ring_adj.entry(v).or_default().push(u);
+            }
+            for (vid, nbs) in ring_adj {
+                if nbs.len() != 2 || wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
+                    continue;
+                }
+                let p0 = complex.vertices[nbs[0]];
+                let p1 = complex.vertices[vid];
+                let p2 = complex.vertices[nbs[1]];
+                let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
+                entry.0 += (p0.x_m + p1.x_m * 1.5 + p2.x_m) / 3.5;
+                entry.1 += (p0.y_m + p1.y_m * 1.5 + p2.y_m) / 3.5;
+                entry.2 += 1.0;
+            }
+            for (vid, (sx, sy, cnt)) in proposed {
+                let cand = CityPoint2::new(sx / cnt, sy / cnt);
+                if complex.is_safe_vertex_move(
+                    vid,
+                    cand,
+                    &vert_wards_raw[vid],
+                    true,
+                    true,
+                    true,
+                    terrain,
+                ) {
+                    complex.vertices[vid] = cand;
+                }
+            }
+        }
+        complex.refresh_geometry(terrain);
+
+        // 2b. Topologically subdivide long interior arterial edges (>= 22 m) in SharedWardComplex.
         let mut subdivided_map: HashMap<(usize, usize), usize> = HashMap::new();
         for chain in &mut inner_artery_chains {
             if chain.len() < 2 {
@@ -1849,15 +2415,68 @@ fn route_and_smooth_streets(
             complex.refresh_geometry(terrain);
         }
 
-        let mut vert_wards: Vec<Vec<usize>> = vec![Vec::new(); complex.vertices.len()];
-        for (wid, w) in complex.wards.iter().enumerate() {
-            for &vid in &w.vertex_ids {
-                vert_wards[vid].push(wid);
+        let vert_wards = build_vert_wards(complex);
+        let ring_directed = collect_ring_edges(complex, wall_edge_keys);
+
+        // 2c. 8 passes of cubic B-spline relaxation on BOTH arteries and concentric inner ring
+        //     (melts every remaining Voronoi elbow into a smooth curve BEFORE checking straightness!).
+        for _pass in 0..8 {
+            let mut proposed: BTreeMap<usize, (f32, f32, f32)> = BTreeMap::new();
+            for chain in &inner_artery_chains {
+                if chain.len() < 3 {
+                    continue;
+                }
+                for i in 1..(chain.len() - 1) {
+                    let prev_id = chain[i - 1];
+                    let vid = chain[i];
+                    let next_id = chain[i + 1];
+                    if wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
+                        continue;
+                    }
+                    let p0 = complex.vertices[prev_id];
+                    let p1 = complex.vertices[vid];
+                    let p2 = complex.vertices[next_id];
+                    let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
+                    entry.0 += (p0.x_m + p1.x_m * 1.6 + p2.x_m) / 3.6;
+                    entry.1 += (p0.y_m + p1.y_m * 1.6 + p2.y_m) / 3.6;
+                    entry.2 += 1.0;
+                }
+            }
+            let mut ring_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &(u, v) in &ring_directed {
+                ring_adj.entry(u).or_default().push(v);
+                ring_adj.entry(v).or_default().push(u);
+            }
+            for (vid, nbs) in ring_adj {
+                if nbs.len() != 2 || wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
+                    continue;
+                }
+                let p0 = complex.vertices[nbs[0]];
+                let p1 = complex.vertices[vid];
+                let p2 = complex.vertices[nbs[1]];
+                let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
+                entry.0 += (p0.x_m + p1.x_m * 2.0 + p2.x_m) * 0.25;
+                entry.1 += (p0.y_m + p1.y_m * 2.0 + p2.y_m) * 0.25;
+                entry.2 += 1.0;
+            }
+            for (vid, (sx, sy, cnt)) in proposed {
+                let cand = CityPoint2::new(sx / cnt, sy / cnt);
+                if complex.is_safe_vertex_move(
+                    vid,
+                    cand,
+                    &vert_wards[vid],
+                    true,
+                    true,
+                    true,
+                    terrain,
+                ) {
+                    complex.vertices[vid] = cand;
+                }
             }
         }
 
-        // 2b. Apply a coherent gentle lateral bow (`sin(pi * t) * amp`) to interior artery vertices
-        //     so short straight paths naturally curve like medieval thoroughfares instead of rulers!
+        // 2d. Analytical C-infinity arc bow (`sin(pi * t)`) applied AFTER spline smoothing so the
+        //     Laplacian heat decay never flattens short 5-7 vertex chains back into straight rulers!
         let mut bowed: HashSet<usize> = HashSet::new();
         for (ci, chain) in inner_artery_chains.iter().enumerate() {
             let n = chain.len();
@@ -1870,10 +2489,18 @@ fn route_and_smooth_streets(
             if chord < 40.0 {
                 continue;
             }
+            let arc_len: f32 = chain
+                .windows(2)
+                .map(|w| complex.vertices[w[0]].distance_to(complex.vertices[w[1]]))
+                .sum();
+            let sinuosity = arc_len / chord.max(1.0);
+            if sinuosity >= 1.08 {
+                continue;
+            }
             let (dx, dy) = norm2(p_end.x_m - p_start.x_m, p_end.y_m - p_start.y_m);
             let (nx, ny) = (-dy, dx);
             let sign = if ci % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-            let amp = (chord * 0.085).clamp(7.0, 15.0) * sign;
+            let amp = (chord * 0.085).clamp(8.0, 16.0) * sign;
             for (i, &vid) in chain.iter().enumerate().take(n - 1).skip(1) {
                 if wall_verts.contains(&vid) || plaza_targets.contains(&vid) || !bowed.insert(vid) {
                     continue;
@@ -1895,72 +2522,26 @@ fn route_and_smooth_streets(
                 }
             }
         }
-
-        // Build inner ring chain: edges separating wall-touching inner wards from core inner wards.
-        let is_perimeter_ward: Vec<bool> = complex
-            .wards
-            .iter()
-            .map(|w| {
-                w.archetype.is_inner()
-                    && (0..w.vertex_ids.len()).any(|i| {
-                        wall_edge_keys.contains(&edge_key(
-                            w.vertex_ids[i],
-                            w.vertex_ids[(i + 1) % w.vertex_ids.len()],
-                        ))
-                    })
-            })
-            .collect();
-        let mut ring_directed: Vec<(usize, usize)> = Vec::new();
-        for e in &complex.edges {
-            if let (Some(a), Some(b)) = (e.ward_a, e.ward_b) {
-                if complex.wards[a].archetype.is_inner()
-                    && complex.wards[b].archetype.is_inner()
-                    && is_perimeter_ward[a] != is_perimeter_ward[b]
-                {
-                    ring_directed.push((e.u, e.v));
-                }
-            }
-        }
-
-        // 2c. 6 passes of smooth spline relaxation on BOTH arteries and concentric inner ring!
-        for _pass in 0..6 {
+        // One gentle continuity pass to blend any junction where bowed & unbowed chains meet.
+        {
             let mut proposed: BTreeMap<usize, (f32, f32, f32)> = BTreeMap::new();
             for chain in &inner_artery_chains {
                 if chain.len() < 3 {
                     continue;
                 }
                 for i in 1..(chain.len() - 1) {
-                    let prev_id = chain[i - 1];
                     let vid = chain[i];
-                    let next_id = chain[i + 1];
                     if wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
                         continue;
                     }
-                    let p0 = complex.vertices[prev_id];
+                    let p0 = complex.vertices[chain[i - 1]];
                     let p1 = complex.vertices[vid];
-                    let p2 = complex.vertices[next_id];
+                    let p2 = complex.vertices[chain[i + 1]];
                     let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
-                    entry.0 += (p0.x_m + p1.x_m * 2.0 + p2.x_m) * 0.25;
-                    entry.1 += (p0.y_m + p1.y_m * 2.0 + p2.y_m) * 0.25;
+                    entry.0 += (p0.x_m + p1.x_m * 3.0 + p2.x_m) * 0.2;
+                    entry.1 += (p0.y_m + p1.y_m * 3.0 + p2.y_m) * 0.2;
                     entry.2 += 1.0;
                 }
-            }
-            let mut ring_adj: HashMap<usize, Vec<usize>> = HashMap::new();
-            for &(u, v) in &ring_directed {
-                ring_adj.entry(u).or_default().push(v);
-                ring_adj.entry(v).or_default().push(u);
-            }
-            for (vid, nbs) in ring_adj {
-                if nbs.len() != 2 || wall_verts.contains(&vid) || plaza_targets.contains(&vid) {
-                    continue;
-                }
-                let p0 = complex.vertices[nbs[0]];
-                let p1 = complex.vertices[vid];
-                let p2 = complex.vertices[nbs[1]];
-                let entry = proposed.entry(vid).or_insert((0.0, 0.0, 0.0));
-                entry.0 += (p0.x_m + p1.x_m * 2.4 + p2.x_m) / 4.4;
-                entry.1 += (p0.y_m + p1.y_m * 2.4 + p2.y_m) / 4.4;
-                entry.2 += 1.0;
             }
             for (vid, (sx, sy, cnt)) in proposed {
                 let cand = CityPoint2::new(sx / cnt, sy / cnt);
@@ -1993,143 +2574,47 @@ fn route_and_smooth_streets(
         }
     }
 
-    // 4. Route outer approach highways from each Gate to the exact window border along Sekai's
-    //    real `incoming_roads` bearings via terrain-cost grid A* (avoiding steep cliffs, crossing
-    //    rivers cleanly with stone bridges!).
-    let plaza_c = complex.wards[plaza_ward].centroid;
-    let mut bridges: Vec<CityBridgeSegment> = Vec::new();
-    let mut outer_road_polylines: Vec<Vec<CityPoint2>> = Vec::new();
-
-    // Precompute inner-city raster mask so outer approach highways never cut back through walls.
-    let inner_mask = rasterize_inner_ward_mask(complex, terrain);
-
-    for (gi, &gvid) in gate_vids.iter().enumerate() {
-        let gp = complex.vertices[gvid];
-        let gate_ang = (gp.y_m - plaza_c.y_m).atan2(gp.x_m - plaza_c.x_m);
-        // Match closest incoming macro road for label & exact exit bearing.
-        let matched = boundary.incoming_roads.iter().min_by(|a, b| {
-            angle_diff(a.bearing_rad, gate_ang).total_cmp(&angle_diff(b.bearing_rad, gate_ang))
-        });
-        let (target_bearing, entry_label) = match matched {
-            Some(r) if angle_diff(r.bearing_rad, gate_ang) < 0.85 => {
-                (r.bearing_rad, Some(r.label_zh().to_owned()))
-            }
-            _ => (
-                gate_ang,
-                if gi < 3 {
-                    Some(directional_road_label(gate_ang).to_owned())
-                } else {
-                    None
-                },
-            ),
-        };
-
-        let border_pt = ray_to_window_border(gp, target_bearing, terrain);
-        let raw_pts = astar_outer_approach(gp, border_pt, &inner_mask, terrain);
-        if raw_pts.len() >= 2 {
-            let smoothed = smooth_polyline_pinned(&raw_pts, 3);
-            collect_river_bridges(&smoothed, terrain, &mut bridges);
-            outer_road_polylines.push(smoothed.clone());
-            roads.push(CityRoadPolyline {
-                kind: CityRoadKind::MajorArterial,
-                points: smoothed,
-                entry_label,
-            });
-        }
+    let mut bridges = Vec::new();
+    let mut outer_road_polylines = Vec::with_capacity(approaches.len());
+    for (road, road_bridges) in approaches {
+        outer_road_polylines.push(road.points.clone());
+        roads.push(road);
+        bridges.extend(road_bridges);
     }
+    (
+        roads,
+        arterial_edge_keys,
+        bridges,
+        outer_road_polylines,
+        gate_vids,
+    )
+}
 
-    // Guarantee at least one real stone bridge across the river whenever a river borders the
-    // city and dry buildable land lies across the channel (never starting inside the Citadel!).
-    let citadel_verts_set: HashSet<usize> = citadel_ward
-        .map(|cw| complex.wards[cw].vertex_ids.iter().copied().collect())
-        .unwrap_or_default();
-    if boundary.river.is_some() && bridges.is_empty() {
-        let mut best_bridge: Option<(usize, f32, f32)> = None;
-        for &(u, v) in wall_edge_keys {
-            for vid in [u, v] {
-                if citadel_verts_set.contains(&vid) {
-                    continue;
-                }
-                let p = complex.vertices[vid];
-                let d_from_plaza = p.distance_to(plaza_c);
-                // Probe outward from plaza along 8 directions to find a river crossing to dry land.
-                let base_ang = (p.y_m - plaza_c.y_m).atan2(p.x_m - plaza_c.x_m);
-                for off in [0.0_f32, 0.35, -0.35, 0.70, -0.70] {
-                    let ang = wrap_angle(base_ang + off);
-                    let mut saw_river = false;
-                    let mut saw_far_dry = false;
-                    for step in 1..=16 {
-                        let dist = step as f32 * 10.0;
-                        let q = CityPoint2::new(p.x_m + ang.cos() * dist, p.y_m + ang.sin() * dist);
-                        if q.x_m < 14.0
-                            || q.x_m > terrain.world_w - 14.0
-                            || q.y_m < 14.0
-                            || q.y_m > terrain.world_h - 14.0
-                        {
-                            break;
-                        }
-                        let surf = terrain.surface[terrain.idx(q.x_m, q.y_m)];
-                        if matches!(surf, CitySurfaceKind::Ocean | CitySurfaceKind::Lake) {
-                            saw_river = false;
-                            break;
-                        }
-                        if surf == CitySurfaceKind::River {
-                            saw_river = true;
-                        } else if saw_river && surf == CitySurfaceKind::DryLand {
-                            saw_far_dry = true;
-                            break;
-                        }
-                    }
-                    if saw_river && saw_far_dry {
-                        let score = d_from_plaza + off.abs() * 60.0;
-                        if best_bridge.is_none_or(|b| score < b.2) {
-                            best_bridge = Some((vid, ang, score));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((bvid, bang, _)) = best_bridge {
-            let bp = complex.vertices[bvid];
-            let border_pt = ray_to_window_border(bp, bang, terrain);
-            let raw_pts = astar_outer_approach(bp, border_pt, &inner_mask, terrain);
-            if raw_pts.len() >= 2 {
-                let smoothed = smooth_polyline_pinned(&raw_pts, 3);
-                collect_river_bridges(&smoothed, terrain, &mut bridges);
-                outer_road_polylines.push(smoothed.clone());
-                roads.push(CityRoadPolyline {
-                    kind: CityRoadKind::MajorArterial,
-                    points: smoothed,
-                    entry_label: Some(directional_road_label(bang).to_owned()),
-                });
-            }
-        }
+fn trace_outer_approach(
+    start: CityPoint2,
+    bearing: f32,
+    incoming: Option<IncomingMacroRoad>,
+    inner_mask: &[bool],
+    terrain: &TerrainView<'_>,
+) -> Option<(CityRoadPolyline, Vec<CityBridgeSegment>)> {
+    let goal = ray_to_window_border(start, bearing, incoming.is_some(), terrain)?;
+    let raw = astar_outer_approach(start, goal, inner_mask, terrain);
+    let end = raw.last()?;
+    if raw.len() < 2
+        || (incoming.is_none() && terrain.idx(end.x_m, end.y_m) != terrain.idx(goal.x_m, goal.y_m))
+    {
+        return None;
     }
-
-    // If unwalled and no gates were found (e.g. tiny nomadic island), still emit approach tracks.
-    if !is_walled && outer_road_polylines.is_empty() {
-        for r in &boundary.incoming_roads {
-            let border_pt = ray_to_window_border(plaza_c, r.bearing_rad, terrain);
-            let raw_pts = astar_outer_approach(
-                plaza_c,
-                border_pt,
-                &vec![false; terrain.gw * terrain.gh],
-                terrain,
-            );
-            if raw_pts.len() >= 2 {
-                let smoothed = smooth_polyline_pinned(&raw_pts, 3);
-                collect_river_bridges(&smoothed, terrain, &mut bridges);
-                outer_road_polylines.push(smoothed.clone());
-                roads.push(CityRoadPolyline {
-                    kind: CityRoadKind::MajorArterial,
-                    points: smoothed,
-                    entry_label: Some(r.label_zh().to_owned()),
-                });
-            }
-        }
-    }
-
-    (roads, arterial_edge_keys, bridges, outer_road_polylines)
+    let points = smooth_polyline_pinned(&raw, 3);
+    let bridges = collect_river_bridges(&points, terrain)?;
+    let entry_label =
+        incoming.map_or_else(|| directional_road_label(bearing), |road| road.label_zh());
+    let road = CityRoadPolyline {
+        kind: CityRoadKind::MajorArterial,
+        points,
+        entry_label: Some(entry_label.to_owned()),
+    };
+    Some((road, bridges))
 }
 
 fn shortest_vertex_path_inner(
@@ -2331,7 +2816,12 @@ fn astar_outer_approach(
     decimated
 }
 
-fn ray_to_window_border(origin: CityPoint2, angle: f32, terrain: &TerrainView<'_>) -> CityPoint2 {
+fn ray_to_window_border(
+    origin: CityPoint2,
+    angle: f32,
+    allow_coastal_end: bool,
+    terrain: &TerrainView<'_>,
+) -> Option<CityPoint2> {
     let dx = angle.cos();
     let dy = angle.sin();
     let pad = terrain.cell_m * 1.5;
@@ -2347,57 +2837,71 @@ fn ray_to_window_border(origin: CityPoint2, angle: f32, terrain: &TerrainView<'_
         t_max = t_max.min((pad - origin.y_m) / dy);
     }
     let t = t_max.clamp(20.0, terrain.world_w.max(terrain.world_h));
-    let mut end = CityPoint2::new(
+    let end = CityPoint2::new(
         (origin.x_m + dx * t).clamp(pad, terrain.world_w - pad),
         (origin.y_m + dy * t).clamp(pad, terrain.world_h - pad),
     );
-    // If the border point hits ocean/lake, pull back to the nearest dry land point along the ray.
-    if matches!(
-        terrain.surface[terrain.idx(end.x_m, end.y_m)],
-        CitySurfaceKind::Ocean | CitySurfaceKind::Lake
-    ) {
-        for s in (1..=20).rev() {
+    if !allow_coastal_end {
+        // A generated approach can choose an outlet off the cliffs.
+        return terrain.is_dry_buildable(end, 0.0).then_some(end);
+    }
+    if terrain.surface[terrain.idx(end.x_m, end.y_m)] == CitySurfaceKind::DryLand {
+        return Some(end);
+    }
+    // The world road still has a bearing when its exact local endpoint is offshore.
+    (1..20)
+        .rev()
+        .map(|s| {
             let f = s as f32 / 20.0;
-            let cand = CityPoint2::new(
+            CityPoint2::new(
                 origin.x_m + (end.x_m - origin.x_m) * f,
                 origin.y_m + (end.y_m - origin.y_m) * f,
-            );
-            if terrain.surface[terrain.idx(cand.x_m, cand.y_m)] == CitySurfaceKind::DryLand {
-                end = cand;
-                break;
-            }
-        }
-    }
-    end
+            )
+        })
+        .find(|p| terrain.surface[terrain.idx(p.x_m, p.y_m)] == CitySurfaceKind::DryLand)
 }
 
 fn collect_river_bridges(
     pts: &[CityPoint2],
     terrain: &TerrainView<'_>,
-    bridges: &mut Vec<CityBridgeSegment>,
-) {
-    let mut current: Vec<CityPoint2> = Vec::new();
+) -> Option<Vec<CityBridgeSegment>> {
+    let mut bridges = Vec::new();
+    let mut river_start = None;
     for (i, &p) in pts.iter().enumerate() {
-        let on_river = terrain.surface[terrain.idx(p.x_m, p.y_m)] == CitySurfaceKind::River;
-        if on_river {
-            if current.is_empty() && i > 0 {
-                current.push(pts[i - 1]);
+        match terrain.surface[terrain.idx(p.x_m, p.y_m)] {
+            CitySurfaceKind::Ocean | CitySurfaceKind::Lake => return None,
+            CitySurfaceKind::River => {
+                river_start.get_or_insert(i);
             }
-            current.push(p);
-        } else if !current.is_empty() {
-            current.push(p);
-            if current.len() >= 2 {
-                bridges.push(CityBridgeSegment {
-                    points: std::mem::take(&mut current),
-                });
-            } else {
-                current.clear();
+            CitySurfaceKind::DryLand => {
+                if let Some(start) = river_start.take() {
+                    let near = bridge_landing(pts, (0..start).rev(), terrain)?;
+                    let far = bridge_landing(pts, i..pts.len(), terrain)?;
+                    bridges.push(CityBridgeSegment {
+                        points: pts[near..=far].to_vec(),
+                    });
+                }
             }
         }
     }
-    if current.len() >= 2 {
-        bridges.push(CityBridgeSegment { points: current });
-    }
+    river_start.is_none().then_some(bridges)
+}
+
+fn bridge_landing(
+    pts: &[CityPoint2],
+    mut indices: impl Iterator<Item = usize>,
+    terrain: &TerrainView<'_>,
+) -> Option<usize> {
+    let bank = pts[indices.next()?];
+    // Require one resolved cell of dry approach past the first dry point.
+    indices
+        .take_while(|&i| {
+            let p = pts[i];
+            terrain.surface[terrain.idx(p.x_m, p.y_m)] == CitySurfaceKind::DryLand
+        })
+        .find(|&i| {
+            bank.distance_to(pts[i]) >= terrain.cell_m && terrain.is_dry_buildable(pts[i], 0.0)
+        })
 }
 
 fn smooth_polyline_pinned(pts: &[CityPoint2], passes: usize) -> Vec<CityPoint2> {
@@ -2524,6 +3028,13 @@ fn build_wall_chain_from_loop(
     let mut points = Vec::with_capacity(n + 1);
     let mut waterfront_flags = Vec::with_capacity(n);
     let mut towers = Vec::new();
+    let is_quay = |a: CityPoint2, b: CityPoint2| {
+        let mid = CityPoint2::new((a.x_m + b.x_m) * 0.5, (a.y_m + b.y_m) * 0.5);
+        !is_citadel
+            && [a, mid, b].iter().all(|p| {
+                terrain.dist_water_m[terrain.idx(p.x_m, p.y_m)] < CITY_PLAN_QUAY_EDGE_DISTANCE_M
+            })
+    };
 
     for i in 0..n {
         let u = lp[i];
@@ -2531,15 +3042,14 @@ fn build_wall_chain_from_loop(
         let pu = complex.vertices[u];
         let pv = complex.vertices[v];
         points.push(pu);
-        let is_wf = !is_citadel && is_waterfront_wall_edge(complex, u, v, terrain);
+        let is_wf = is_quay(pu, pv);
         waterfront_flags.push(is_wf);
 
         // Place round masonry watchtowers cleanly spaced along land wall arcs (avoiding
         // bunching two towers right next to each other across short chamfered arc segments!).
         if !is_wf {
-            let prev_wf =
-                !is_citadel && is_waterfront_wall_edge(complex, lp[(i + n - 1) % n], u, terrain);
-            let min_tower_sep = if is_citadel { 22.0 } else { 30.0 };
+            let prev_wf = is_quay(complex.vertices[lp[(i + n - 1) % n]], pu);
+            let min_tower_sep = if is_citadel { 22.0 } else { 42.0 };
             if !gate_set.contains(&u)
                 && !prev_wf
                 && towers
@@ -2998,7 +3508,7 @@ fn compute_ward_block(
         };
         insets.push(d);
     }
-    inset_convex_per_edge(&poly, &insets)
+    inset_polygon_per_edge(&poly, &insets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3142,36 +3652,139 @@ fn build_watabou_parks(
         if area.abs() < 350.0 {
             continue;
         }
-        // Watabou `Cutter.radial`: slice park radially from center to edge midpoints with clean walkways.
+        // Watabou `Cutter.radial` adapted to subdivided curved walls: place radial walkways
+        // between structural corners (preserving all curved wall vertices along each bed's arc)
+        // instead of slicing skinny dropped pizza wedges for every 14 m subdivided wall segment!
         let m = block.len();
-        let mids: Vec<CityPoint2> = (0..m)
-            .map(|i| {
-                let a = block[i];
-                let b = block[(i + 1) % m];
-                CityPoint2::new((a.x_m + b.x_m) * 0.5, (a.y_m + b.y_m) * 0.5)
-            })
-            .collect();
+        let mut corners: Vec<usize> = Vec::new();
+        for i in 0..m {
+            let prev = block[(i + m - 1) % m];
+            let curr = block[i];
+            let next = block[(i + 1) % m];
+            let d1 = norm2(curr.x_m - prev.x_m, curr.y_m - prev.y_m);
+            let d2 = norm2(next.x_m - curr.x_m, next.y_m - curr.y_m);
+            let turn = (d1.0 * d2.0 + d1.1 * d2.1).clamp(-1.0, 1.0).acos();
+            if turn >= 0.36 {
+                let too_close = corners
+                    .last()
+                    .is_some_and(|&prev_c| block[prev_c].distance_to(curr) < 16.0);
+                if !too_close {
+                    corners.push(i);
+                }
+            }
+        }
+        if corners.len() >= 2
+            && block[*corners.first().unwrap_or(&0)]
+                .distance_to(block[*corners.last().unwrap_or(&0)])
+                < 16.0
+        {
+            corners.pop();
+        }
+        if corners.len() < 3 {
+            let k = m.min(5);
+            corners = (0..k).map(|j| (j * m) / k).collect();
+            corners.dedup();
+        }
+        if corners.len() < 3 {
+            continue;
+        }
+
+        // Compute the midpoint along each curved arc between consecutive structural corners.
+        let nc = corners.len();
+        let mut arc_mids: Vec<(CityPoint2, Vec<CityPoint2>, Vec<CityPoint2>)> =
+            Vec::with_capacity(nc);
+        for k in 0..nc {
+            let i0 = corners[k];
+            let i1 = corners[(k + 1) % nc];
+            let mut chain: Vec<CityPoint2> = vec![block[i0]];
+            let mut idx = i0;
+            while idx != i1 {
+                idx = (idx + 1) % m;
+                chain.push(block[idx]);
+                if chain.len() > m + 1 {
+                    break;
+                }
+            }
+            let total_len: f32 = chain.windows(2).map(|w| w[0].distance_to(w[1])).sum();
+            let half = total_len * 0.5;
+            let mut acc = 0.0_f32;
+            let mut mid_pt = chain[chain.len() / 2];
+            let mut first_half: Vec<CityPoint2> = vec![chain[0]];
+            let mut second_half: Vec<CityPoint2> = Vec::new();
+            let mut split_done = false;
+            for w in chain.windows(2) {
+                let seg = w[0].distance_to(w[1]);
+                if !split_done && acc + seg >= half && seg > 1e-4 {
+                    let t = ((half - acc) / seg).clamp(0.0, 1.0);
+                    mid_pt = CityPoint2::new(
+                        w[0].x_m + (w[1].x_m - w[0].x_m) * t,
+                        w[0].y_m + (w[1].y_m - w[0].y_m) * t,
+                    );
+                    second_half.push(w[1]);
+                    split_done = true;
+                } else if !split_done {
+                    first_half.push(w[1]);
+                } else {
+                    second_half.push(w[1]);
+                }
+                acc += seg;
+            }
+            arc_mids.push((mid_pt, first_half, second_half));
+        }
 
         let mut beds = Vec::new();
         let mut trees = Vec::new();
-        for i in 0..m {
-            let prev_mid = mids[(i + m - 1) % m];
-            let corner = block[i];
-            let next_mid = mids[i];
-            let mut sector = vec![center, prev_mid, corner, next_mid];
-            ensure_positive_winding(&mut sector);
-            let bed = inset_uniform_convex(&sector, 1.5);
+        for k in 0..nc {
+            let (prev_mid, _, ref prev_tail) = arc_mids[(k + nc - 1) % nc];
+            let (next_mid, ref next_head, _) = arc_mids[k];
+            let mut sector: Vec<CityPoint2> =
+                Vec::with_capacity(prev_tail.len() + next_head.len() + 3);
+            sector.push(center);
+            sector.push(prev_mid);
+            for &p in prev_tail {
+                if sector.last().is_none_or(|last| last.distance_to(p) > 0.4) {
+                    sector.push(p);
+                }
+            }
+            for &p in next_head {
+                if sector.last().is_none_or(|last| last.distance_to(p) > 0.4) {
+                    sector.push(p);
+                }
+            }
+            if sector
+                .last()
+                .is_none_or(|last| last.distance_to(next_mid) > 0.4)
+            {
+                sector.push(next_mid);
+            }
+            if sector.len() < 3 {
+                continue;
+            }
+            let reversed = signed_area(&sector) < 0.0;
+            if reversed {
+                sector.reverse();
+            }
+            // Inset internal walkway spokes by 1.25 m and outer perimeter (already street-inset) by 0.65 m.
+            let sm = sector.len();
+            let mut insets = vec![0.65_f32; sm];
+            if !reversed {
+                insets[0] = 1.25;
+                insets[sm - 1] = 1.25;
+            } else {
+                insets[0] = 1.25;
+                insets[1] = 1.25;
+            }
+            let bed = inset_polygon_per_edge(&sector, &insets);
             if bed.len() >= 3 {
                 let (ba, bc) = polygon_area_and_centroid(&bed);
-                if ba.abs() >= 65.0 && terrain.is_dry_buildable(bc, 5.0) {
-                    // Place 1-2 leafy trees inside each radial garden bed.
+                if ba.abs() >= 38.0 && terrain.is_dry_buildable(bc, 0.0) {
                     let n_trees = if ba.abs() > 260.0 { 2 } else { 1 };
                     for _ in 0..n_trees {
-                        let k = rng.random_range(0..bed.len());
+                        let vi = rng.random_range(0..bed.len());
                         let t = rng.random_range(0.22..0.52);
                         let tp = CityPoint2::new(
-                            bc.x_m + (bed[k].x_m - bc.x_m) * t,
-                            bc.y_m + (bed[k].y_m - bc.y_m) * t,
+                            bc.x_m + (bed[vi].x_m - bc.x_m) * t,
+                            bc.y_m + (bed[vi].y_m - bc.y_m) * t,
                         );
                         if point_in_polygon(tp, &bed) {
                             let r = rng.random_range(3.2..5.8);
@@ -3195,69 +3808,122 @@ fn build_harbor_piers_on_quays(
     terrain: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<CityHarborPier> {
-    if !boundary.has_tag(CityFeatureTag::SeaPort) && !boundary.has_tag(CityFeatureTag::RiverPort) {
+    let is_sea_port = boundary.has_tag(CityFeatureTag::SeaPort);
+    let is_river_port = boundary.has_tag(CityFeatureTag::RiverPort);
+    if !is_sea_port && !is_river_port {
         return Vec::new();
     }
     let mut piers: Vec<CityHarborPier> = Vec::new();
     for e in &complex.edges {
         let Some(wa) = e.ward_a else { continue };
-        let Some(wb) = e.ward_b else { continue };
-        let (inner_w, water_w) = match (
-            complex.wards[wa].archetype.is_inner(),
-            complex.wards[wb].archetype.is_inner(),
-        ) {
-            (true, false) if complex.wards[wb].terrain == WardTerrain::Water => (wa, wb),
-            (false, true) if complex.wards[wa].terrain == WardTerrain::Water => (wb, wa),
+        let inner_w = match (complex.wards[wa].archetype.is_inner(), e.ward_b) {
+            (true, None) => wa,
+            (true, Some(wb)) if !complex.wards[wb].archetype.is_inner() => wa,
+            (false, Some(wb)) if complex.wards[wb].archetype.is_inner() => wb,
             _ => continue,
         };
         let pa = complex.vertices[e.u];
         let pb = complex.vertices[e.v];
         let seg_len = pa.distance_to(pb);
-        if seg_len < 22.0 {
+        if seg_len < 10.0 {
             continue;
         }
         let mid = CityPoint2::new((pa.x_m + pb.x_m) * 0.5, (pa.y_m + pb.y_m) * 0.5);
         let mi = terrain.idx(mid.x_m, mid.y_m);
-        if terrain.slope_deg[mi] > CITY_PLAN_MAX_HARBOR_SLOPE_DEG {
+        if terrain.dist_water_m[mi] > 24.0 {
             continue;
         }
-        // Outward perpendicular toward water ward centroid.
+        // Outward perpendicular pointing away from the inner ward into the bay/river.
         let dx = pb.x_m - pa.x_m;
         let dy = pb.y_m - pa.y_m;
         let mut nx = -dy / seg_len;
         let mut ny = dx / seg_len;
-        let to_w = (
-            complex.wards[water_w].centroid.x_m - complex.wards[inner_w].centroid.x_m,
-            complex.wards[water_w].centroid.y_m - complex.wards[inner_w].centroid.y_m,
+        let to_out = (
+            mid.x_m - complex.wards[inner_w].centroid.x_m,
+            mid.y_m - complex.wards[inner_w].centroid.y_m,
         );
-        if nx * to_w.0 + ny * to_w.1 < 0.0 {
+        if nx * to_out.0 + ny * to_out.1 < 0.0 {
             nx = -nx;
             ny = -ny;
         }
         let ang = ny.atan2(nx);
-        let count = ((seg_len / 34.0).floor() as usize).clamp(1, 3);
+        let count = ((seg_len / 32.0).ceil() as usize).clamp(1, 3);
         for k in 0..count {
             let t = (k as f32 + 0.5) / count as f32;
-            let base = CityPoint2::new(pa.x_m + dx * t, pa.y_m + dy * t);
+            let wall_pt = CityPoint2::new(pa.x_m + dx * t, pa.y_m + dy * t);
+            // March outward up to 24 m to locate the shoreline transition attached directly to the quay.
+            let mut shore_d: Option<f32> = None;
+            let mut water_kind = CitySurfaceKind::DryLand;
+            for step in 1..=12 {
+                let d = step as f32 * 2.0;
+                let probe = CityPoint2::new(wall_pt.x_m + nx * d, wall_pt.y_m + ny * d);
+                if probe.x_m < 8.0
+                    || probe.x_m > terrain.world_w - 8.0
+                    || probe.y_m < 8.0
+                    || probe.y_m > terrain.world_h - 8.0
+                {
+                    break;
+                }
+                let surf = terrain.surface[terrain.idx(probe.x_m, probe.y_m)];
+                if surf.is_water() {
+                    shore_d = Some(d);
+                    water_kind = surf;
+                    break;
+                }
+            }
+            let Some(sd) = shore_d else {
+                continue;
+            };
+            let is_open_sea = matches!(water_kind, CitySurfaceKind::Ocean | CitySurfaceKind::Lake);
+            if !is_open_sea && !is_river_port {
+                continue;
+            }
+            // Anchor pier slightly on dry shoreline so it visually connects cleanly to the bank.
+            let anchor_d = (sd - 4.0).max(0.0);
+            let base = CityPoint2::new(wall_pt.x_m + nx * anchor_d, wall_pt.y_m + ny * anchor_d);
+            let bi = terrain.idx(base.x_m, base.y_m);
+            if terrain.surface[bi].is_water()
+                || terrain.slope_deg[bi] > CITY_PLAN_MAX_HARBOR_SLOPE_DEG
+            {
+                continue;
+            }
             if piers.iter().any(|p| p.base.distance_to(base) < 22.0) {
                 continue;
             }
-            let length_m = rng.random_range(26.0..48.0);
+            let length_m = if is_open_sea {
+                rng.random_range(28.0..48.0)
+            } else {
+                rng.random_range(12.0..18.0)
+            };
             let tip = CityPoint2::new(base.x_m + nx * length_m, base.y_m + ny * length_m);
             let mid_out = CityPoint2::new(
-                base.x_m + nx * (length_m * 0.55),
-                base.y_m + ny * (length_m * 0.55),
+                base.x_m + nx * (length_m * 0.62),
+                base.y_m + ny * (length_m * 0.62),
             );
-            if matches!(
-                terrain.surface[terrain.idx(tip.x_m, tip.y_m)],
-                CitySurfaceKind::Ocean | CitySurfaceKind::Lake
-            ) && terrain.surface[terrain.idx(mid_out.x_m, mid_out.y_m)].is_water()
+            if tip.x_m < 8.0
+                || tip.x_m > terrain.world_w - 8.0
+                || tip.y_m < 8.0
+                || tip.y_m > terrain.world_h - 8.0
             {
+                continue;
+            }
+            let tip_surf = terrain.surface[terrain.idx(tip.x_m, tip.y_m)];
+            let mid_surf = terrain.surface[terrain.idx(mid_out.x_m, mid_out.y_m)];
+            let valid_water = if is_open_sea {
+                matches!(tip_surf, CitySurfaceKind::Ocean | CitySurfaceKind::Lake)
+                    && mid_surf.is_water()
+            } else {
+                tip_surf == CitySurfaceKind::River && mid_surf == CitySurfaceKind::River
+            };
+            if valid_water {
                 piers.push(CityHarborPier {
                     base,
                     angle_rad: ang,
                     length_m,
                 });
+                if piers.len() >= 8 {
+                    return piers;
+                }
             }
         }
     }
@@ -3375,7 +4041,7 @@ fn build_watabou_buildings(
             continue;
         }
         let block_area = signed_area(&block);
-        if block_area < 120.0 {
+        if block_area < 45.0 {
             continue;
         }
 
@@ -3401,21 +4067,21 @@ fn build_watabou_buildings(
                 118.0 + 68.0 * rng.random::<f32>().powi(2),
                 0.10 + 0.18 * rng.random::<f32>(),
                 0.44,
-                0.14,
+                0.08,
                 CityBuildingZone::Patriciate,
             ),
             WardArchetype::Administration => (
                 136.0 + 66.0 * rng.random::<f32>().powi(2),
                 0.08 + 0.12 * rng.random::<f32>(),
                 0.30,
-                0.06,
+                0.05,
                 CityBuildingZone::Administration,
             ),
             WardArchetype::Military => (
                 96.0 + 54.0 * rng.random::<f32>(),
                 0.08 + 0.12 * rng.random::<f32>(),
                 0.28,
-                0.16,
+                0.09,
                 CityBuildingZone::Military,
             ),
             WardArchetype::Slum => (
@@ -3447,20 +4113,30 @@ fn build_watabou_buildings(
             grid_chaos *= 0.48;
         }
 
-        // Identify any curtain-wall edge on this ward so Stage A can carve a curved concentric
-        // wall-parallel street strip (Watabou's signature medieval ring-block geometry!).
+        // Identify the full contiguous curtain-wall frontage chord on this ward so Stage A carves
+        // a clean concentric wall-parallel street strip (not skewed to one short 14 m segment!).
         let wall_edge_seg: Option<(CityPoint2, CityPoint2)> = {
             let vids = &complex.wards[wid].vertex_ids;
+            let vm = vids.len();
+            let flags: Vec<bool> = (0..vm)
+                .map(|i| wall_edge_keys.contains(&edge_key(vids[i], vids[(i + 1) % vm])))
+                .collect();
             let mut best_seg: Option<(CityPoint2, CityPoint2, f32)> = None;
-            for i in 0..vids.len() {
-                let u = vids[i];
-                let v = vids[(i + 1) % vids.len()];
-                if wall_edge_keys.contains(&edge_key(u, v)) {
-                    let a = complex.vertices[u];
-                    let b = complex.vertices[v];
-                    let len = a.distance_to(b);
-                    if best_seg.is_none_or(|s| len > s.2) {
-                        best_seg = Some((a, b, len));
+            if flags.iter().any(|&f| f) && !flags.iter().all(|&f| f) {
+                for start in 0..vm {
+                    if flags[start] && !flags[(start + vm - 1) % vm] {
+                        let mut end = (start + 1) % vm;
+                        let mut steps = 1usize;
+                        while flags[end] && steps < vm {
+                            end = (end + 1) % vm;
+                            steps += 1;
+                        }
+                        let a = complex.vertices[vids[start]];
+                        let b = complex.vertices[vids[end]];
+                        let len = a.distance_to(b);
+                        if best_seg.is_none_or(|s| len > s.2) {
+                            best_seg = Some((a, b, len));
+                        }
                     }
                 }
             }
@@ -3546,16 +4222,20 @@ fn build_watabou_buildings(
                 continue;
             }
 
-            // Upgrade grand Patriciate villas & Administration halls into Watabou compound ortho silhouettes!
+            // Upgrade compact Patriciate villas & Administration halls into Watabou compound ortho
+            // silhouettes, while keeping triangular/wedge corner lots solid wall-to-wall buildings!
             let make_compound = matches!(
                 arch,
                 WardArchetype::Patriciate | WardArchetype::Administration | WardArchetype::Military
             ) && lot_area >= 135.0
+                && polygon_compactness(&lot, lot_area) >= 0.56
                 && rng.random::<f32>() < 0.68;
 
             if make_compound {
                 let parts = create_watabou_ortho_building(&lot, 42.0, 0.68, rng);
+                let parts_area: f32 = parts.iter().map(|p| signed_area(p).abs()).sum();
                 if parts.len() >= 2
+                    && parts_area >= lot_area * 0.52
                     && parts
                         .iter()
                         .all(|p| p.iter().all(|&v| terrain.is_dry_buildable(v, 3.5)))
@@ -3699,6 +4379,15 @@ fn slice_strip_to_rowhouses(
     if area < 14.0 {
         return;
     }
+    // If a compact corner/dockside sub-block is already single-house sized, keep it whole
+    // rather than slicing it into rejected slivers!
+    if depth == 0 && area <= min_sq * 1.45 {
+        let comp = polygon_compactness(poly, area);
+        if comp >= 0.13 && !is_needle_sliver_with(poly, 1.85, 6.2) {
+            out.push(poly.to_vec());
+            return;
+        }
+    }
 
     // If the strip is still >= 2 houses deep (`min_w > 13.5 m`) and elongated, split lengthwise
     // along its spine first into front & back townhouse rows (just like real medieval plots!).
@@ -3795,11 +4484,22 @@ fn slice_strip_to_rowhouses(
             let comp = polygon_compactness(&half, ha);
             let touches_street = polygon_touches_block_edge(&half, parent_block, 1.8);
             let effective_empty = if touches_street {
-                empty_prob * 0.40
+                // Never randomly punch missing-tooth holes into small street/wall corner wedges.
+                if ha < min_sq * 0.78 {
+                    0.0
+                } else {
+                    empty_prob * 0.15
+                }
             } else {
                 (empty_prob * 1.55).min(0.24)
             };
-            if rng.random::<f32>() > effective_empty && comp >= 0.20 && !is_needle_sliver(&half) {
+            let min_comp = if touches_street { 0.12 } else { 0.16 };
+            let sliver = if touches_street {
+                is_needle_sliver_with(&half, 1.55, 6.2)
+            } else {
+                is_needle_sliver(&half)
+            };
+            if rng.random::<f32>() > effective_empty && comp >= min_comp && !sliver {
                 out.push(half);
             }
         } else {
@@ -3969,26 +4669,60 @@ fn rects_are_connected(rects: &[[f32; 4]], skip: usize) -> bool {
     seen == n - 1
 }
 
-/// Clustered contour-aligned agricultural field mosaic on gentle arable slopes (`<= 13 deg`),
-/// subdividing selected rural wards into 2-4 irregular plowed fields (Watabou hatched-field style
-/// upgraded with Sekai's real terrain contours!).
+/// Cohesive contour-aligned agricultural field mosaic on gentle arable slopes (`<= 13 deg`),
+/// subdividing outer rural valley wards into clustered irregular plowed fields (Watabou
+/// hatched-field style upgraded with Sekai's real terrain contours!).
+#[allow(clippy::too_many_arguments)]
 fn build_restrained_countryside_farms(
     complex: &SharedWardComplex,
     plaza_center: CityPoint2,
     inner_radius: f32,
     urban_dist_m: &[f32],
     outer_roads: &[Vec<CityPoint2>],
+    buildings: &[CityBuildingFootprint],
     terrain: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<CityFarmPatch> {
     let mut farms = Vec::new();
+    let phase_x: f32 = rng.random_range(0.0..TAU);
+    let phase_y: f32 = rng.random_range(0.0..TAU);
+    let inset_box = [
+        CityPoint2::new(10.0, 10.0),
+        CityPoint2::new(terrain.world_w - 10.0, 10.0),
+        CityPoint2::new(terrain.world_w - 10.0, terrain.world_h - 10.0),
+        CityPoint2::new(10.0, terrain.world_h - 10.0),
+    ];
+
     for wid in 0..complex.wards.len() {
         let w = &complex.wards[wid];
-        if w.archetype != WardArchetype::Farmstead {
+        if !matches!(w.archetype, WardArchetype::Farmstead | WardArchetype::Wild)
+            || w.terrain == WardTerrain::Water
+            || w.mean_slope > CITY_PLAN_MAX_ARABLE_SLOPE_DEG * 1.20
+        {
             continue;
         }
-        let raw = complex.ward_polygon(wid);
-        let base = inset_uniform_convex(&raw, 4.5);
+        // Soft spatial clustering wave so plowed fields form natural valley patchworks while
+        // leaving room for hillside woodland groves on alternate rural flanks.
+        let cluster_wave = ((w.centroid.x_m * 0.0068 + phase_x).sin()
+            + (w.centroid.y_m * 0.0068 + phase_y).cos())
+            * 0.5;
+        if w.archetype == WardArchetype::Wild && cluster_wave < -0.15 {
+            continue;
+        }
+        let mut raw = complex.ward_polygon(wid);
+        if ward_touches_window_border(complex, wid, terrain) {
+            for k in 0..4 {
+                let a = inset_box[k];
+                let b = inset_box[(k + 1) % 4];
+                let len = a.distance_to(b).max(1.0);
+                let n = (-(b.y_m - a.y_m) / len, (b.x_m - a.x_m) / len);
+                raw = clip_convex_half_plane(&raw, a, n);
+                if raw.len() < 3 {
+                    break;
+                }
+            }
+        }
+        let base = inset_uniform_convex(&raw, 4.0);
         if base.len() < 3 {
             continue;
         }
@@ -3998,7 +4732,7 @@ fn build_restrained_countryside_farms(
             let mut next = Vec::new();
             for poly in parcels {
                 let area = signed_area(&poly);
-                if area < 2_200.0 || poly.len() < 3 {
+                if area < 2_000.0 || poly.len() < 3 {
                     next.push(poly);
                     continue;
                 }
@@ -4017,7 +4751,7 @@ fn build_restrained_countryside_farms(
                 let (_, c) = polygon_area_and_centroid(&poly);
                 let shift = rng.random_range(-10.0..10.0);
                 let mid = CityPoint2::new(c.x_m - dir.1 * shift, c.y_m + dir.0 * shift);
-                let (h1, h2) = cut_convex_with_gap(&poly, mid, dir, 3.2);
+                let (h1, h2) = cut_convex_with_gap(&poly, mid, dir, 3.0);
                 if h1.len() >= 3 {
                     next.push(h1);
                 }
@@ -4030,26 +4764,35 @@ fn build_restrained_countryside_farms(
 
         for poly in parcels {
             let (area, c) = polygon_area_and_centroid(&poly);
-            if area.abs() < 650.0
-                || c.distance_to(plaza_center) < inner_radius * 1.06
+            if area.abs() < 550.0
+                || c.distance_to(plaza_center) < inner_radius * 1.05
                 || outer_roads
                     .iter()
-                    .any(|r| dist_to_polyline(c.x_m, c.y_m, r) < 16.0)
+                    .any(|r| dist_to_polyline(c.x_m, c.y_m, r) < 14.0)
             {
                 continue;
             }
             if !poly.iter().all(|&p| {
                 let ti = terrain.idx(p.x_m, p.y_m);
                 terrain.surface[ti] == CitySurfaceKind::DryLand
+                    && terrain.dist_water_m[ti] >= 6.0
                     && terrain.slope_deg[ti] <= CITY_PLAN_MAX_ARABLE_SLOPE_DEG
                     && urban_dist_m[ti] >= inner_radius * 1.02
+            }) {
+                continue;
+            }
+            // Keep fields clear of suburban cottages & farmsteads.
+            if buildings.iter().any(|b| {
+                b.center.distance_to(c) < 38.0
+                    && (point_in_polygon(b.center, &poly)
+                        || poly.iter().any(|&v| b.center.distance_to(v) < 10.0))
             }) {
                 continue;
             }
             let ci = terrain.idx(c.x_m, c.y_m);
             let contour_ang = terrain.grad_y[ci].atan2(terrain.grad_x[ci])
                 + FRAC_PI_2
-                + rng.random_range(-0.18..0.18);
+                + rng.random_range(-0.14..0.14);
             farms.push(CityFarmPatch {
                 polygon: poly,
                 center: c,
@@ -4059,6 +4802,215 @@ fn build_restrained_countryside_farms(
         }
     }
     farms
+}
+
+/// Watabou v0.11.4-inspired organic hillside woodland blobs & inner-cliff groves (`beds = []`):
+/// grows 5-9 tightly-overlapping scalloped forest masses on hillsides and quiet riverbanks
+/// (fusing via double-stroke canopy union with ZERO polka-dot grid artifacts!) and tucks lush
+/// cliffside trees onto any unbuildable steep rock shoulder enclosed inside a fortress wall.
+#[allow(clippy::too_many_arguments)]
+fn build_hillside_and_cliff_woodlands(
+    complex: &SharedWardComplex,
+    boundary: &CityBoundaryConditions,
+    wall_chains: &[CityWallChain],
+    landmarks: &[CityLandmark],
+    existing_parks: &[CityParkPatch],
+    buildings: &[CityBuildingFootprint],
+    farms: &[CityFarmPatch],
+    outer_roads: &[Vec<CityPoint2>],
+    terrain: &TerrainView<'_>,
+    rng: &mut ChaCha8Rng,
+) -> Vec<CityParkPatch> {
+    use crate::world::human::CultureArchetype;
+
+    let target_groves: usize = match boundary.culture_archetype {
+        Some(CultureArchetype::Nomadic) => 3,
+        Some(CultureArchetype::Woodland) => 9,
+        Some(CultureArchetype::Highland) => 8,
+        Some(CultureArchetype::Riverine | CultureArchetype::Lacustrine) => 7,
+        Some(CultureArchetype::Maritime | CultureArchetype::Agrarian) => 6,
+        None => 6,
+    };
+
+    let main_wall_poly: Option<&[CityPoint2]> = wall_chains
+        .first()
+        .map(|c| c.points.as_slice())
+        .filter(|pts| pts.len() >= 4);
+
+    let inner_ward_polys: Vec<(CityPoint2, Vec<CityPoint2>)> = (0..complex.wards.len())
+        .filter(|&wid| complex.wards[wid].archetype.is_inner())
+        .map(|wid| (complex.wards[wid].centroid, complex.ward_polygon(wid)))
+        .collect();
+
+    let mut inner_cliff_trees: Vec<(CityPoint2, f32)> = Vec::new();
+
+    // 1. Inner-city unbuildable steep rock shoulders (e.g. hillside below Kosdos citadel):
+    //    tuck tightly-overlapping cliffside trees onto steep unbuilt pockets inside the wall.
+    let inner_step = 9.5_f32;
+    let mut y = 24.0_f32;
+    while y < terrain.world_h - 24.0 {
+        let mut x = 24.0_f32;
+        while x < terrain.world_w - 24.0 {
+            let cand = CityPoint2::new(
+                x + rng.random_range(-3.0..3.0),
+                y + rng.random_range(-3.0..3.0),
+            );
+            let ti = terrain.idx(cand.x_m, cand.y_m);
+            if terrain.surface[ti] == CitySurfaceKind::DryLand
+                && terrain.slope_deg[ti] > 16.0
+                && terrain.dist_water_m[ti] >= 6.0
+                && main_wall_poly.is_some_and(|w| point_in_polygon(cand, w))
+            {
+                let clear_of_urban = buildings.iter().all(|b| b.center.distance_to(cand) >= 7.2)
+                    && landmarks.iter().all(|lm| {
+                        lm.parts.iter().all(|part| !point_in_polygon(cand, part))
+                            && (lm.kind != CityLandmarkKind::Plaza
+                                || !point_in_polygon(cand, &lm.polygon))
+                    })
+                    && existing_parks
+                        .iter()
+                        .all(|pk| pk.beds.iter().all(|bed| !point_in_polygon(cand, bed)))
+                    && wall_chains
+                        .iter()
+                        .all(|wc| dist_to_polyline(cand.x_m, cand.y_m, &wc.points) >= 3.2)
+                    && inner_cliff_trees
+                        .iter()
+                        .all(|(p, _)| p.distance_to(cand) >= 4.4);
+                if clear_of_urban {
+                    let r = rng.random_range(4.2..6.8);
+                    inner_cliff_trees.push((cand, r));
+                }
+            }
+            x += inner_step;
+        }
+        y += inner_step;
+    }
+
+    // 2. Extramural hillside & riverbank organic woodland groves (compact billowing blobs, leaving
+    //    generous open meadows, hillshade relief, and valley farmland around the city!).
+    let is_valid_rural_tree = |cand: CityPoint2| -> bool {
+        if cand.x_m < 14.0
+            || cand.x_m > terrain.world_w - 14.0
+            || cand.y_m < 14.0
+            || cand.y_m > terrain.world_h - 14.0
+        {
+            return false;
+        }
+        let ti = terrain.idx(cand.x_m, cand.y_m);
+        if terrain.surface[ti] != CitySurfaceKind::DryLand
+            || terrain.dist_water_m[ti] < 7.0
+            || main_wall_poly.is_some_and(|w| point_in_polygon(cand, w))
+        {
+            return false;
+        }
+        outer_roads
+            .iter()
+            .all(|r| dist_to_polyline(cand.x_m, cand.y_m, r) >= 16.0)
+            && wall_chains
+                .iter()
+                .all(|wc| dist_to_polyline(cand.x_m, cand.y_m, &wc.points) >= 18.0)
+            && buildings.iter().all(|b| b.center.distance_to(cand) >= 14.0)
+            && farms
+                .iter()
+                .all(|f| f.center.distance_to(cand) > 78.0 || !point_in_polygon(cand, &f.polygon))
+            && !inner_ward_polys
+                .iter()
+                .any(|(c, poly)| c.distance_to(cand) < 85.0 && point_in_polygon(cand, poly))
+    };
+
+    // Score candidate grove anchors across outer hillsides and quiet riverbanks.
+    let mut anchors: Vec<(CityPoint2, f32)> = Vec::new();
+    let probe_step = 44.0_f32;
+    let mut py = 36.0_f32;
+    while py < terrain.world_h - 36.0 {
+        let mut px = 36.0_f32;
+        while px < terrain.world_w - 36.0 {
+            let cand = CityPoint2::new(
+                px + rng.random_range(-14.0..14.0),
+                py + rng.random_range(-14.0..14.0),
+            );
+            if is_valid_rural_tree(cand) {
+                let ti = terrain.idx(cand.x_m, cand.y_m);
+                let slope = terrain.slope_deg[ti];
+                let score = (slope * 0.45).min(12.0)
+                    + if terrain.dist_water_m[ti] < 36.0 {
+                        3.5
+                    } else {
+                        0.0
+                    }
+                    + rng.random_range(0.0..6.5);
+                anchors.push((cand, score));
+            }
+            px += probe_step;
+        }
+        py += probe_step;
+    }
+    anchors.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut chosen_centers: Vec<CityPoint2> = Vec::new();
+    let min_grove_sep = (terrain.world_w * 0.14).clamp(115.0, 175.0);
+    for (pt, _) in anchors {
+        if chosen_centers.len() >= target_groves {
+            break;
+        }
+        if chosen_centers
+            .iter()
+            .all(|c| c.distance_to(pt) >= min_grove_sep)
+        {
+            chosen_centers.push(pt);
+        }
+    }
+
+    let mut out = Vec::new();
+    if !inner_cliff_trees.is_empty() {
+        out.push(CityParkPatch {
+            beds: Vec::new(),
+            trees: inner_cliff_trees,
+        });
+    }
+
+    // Grow each grove as an organic multi-lobe cluster of heavily overlapping canopies (`40-55%`
+    // overlap so double-stroke union fuses them into cohesive hand-inked forest silhouettes!).
+    for center in chosen_centers {
+        let mut grove: Vec<(CityPoint2, f32)> = Vec::new();
+        let target_n = rng.random_range(16..34);
+        let major_ang = rng.random_range(0.0..TAU);
+        let elong = rng.random_range(1.15..1.65);
+        let (ca, sa) = (major_ang.cos(), major_ang.sin());
+        grove.push((center, rng.random_range(9.5..13.5)));
+
+        let mut attempts = 0usize;
+        while grove.len() < target_n && attempts < target_n * 14 {
+            attempts += 1;
+            let (parent, pr) = grove[rng.random_range(0..grove.len())];
+            let a = rng.random_range(0.0..TAU);
+            let step = rng.random_range(pr * 0.58..pr * 1.12);
+            let lx = a.cos() * step * elong;
+            let ly = a.sin() * step;
+            let cand = CityPoint2::new(
+                parent.x_m + lx * ca - ly * sa,
+                parent.y_m + lx * sa + ly * ca,
+            );
+            if cand.distance_to(center) > 95.0 {
+                continue;
+            }
+            let r = rng.random_range(7.2..12.8);
+            if grove
+                .iter()
+                .all(|(p, or)| p.distance_to(cand) >= (r + *or) * 0.42)
+                && is_valid_rural_tree(cand)
+            {
+                grove.push((cand, r));
+            }
+        }
+        if grove.len() >= 5 {
+            out.push(CityParkPatch {
+                beds: Vec::new(),
+                trees: grove,
+            });
+        }
+    }
+    out
 }
 
 fn rasterize_ward_urban_distance(
@@ -4271,8 +5223,8 @@ fn is_nearly_convex(poly: &[CityPoint2]) -> bool {
     true
 }
 
-/// Allows gentle inward boulevard curvature (up to ~14 deg reflex turn at subdivided artery
-/// midpoints) while rejecting sharp concave kinks or inverted vertices.
+/// Allows sweeping inward boulevard curvature (up to ~31 deg reflex turn per vertex) while
+/// rejecting sharp concave kinks or inverted vertices. Supported by miter-based `inset_polygon_per_edge`.
 fn is_gently_curved(poly: &[CityPoint2]) -> bool {
     let n = poly.len();
     if n < 3 {
@@ -4289,7 +5241,7 @@ fn is_gently_curved(poly: &[CityPoint2]) -> bool {
         }
         let cross = (b.x_m - a.x_m) * (c.y_m - b.y_m) - (b.y_m - a.y_m) * (c.x_m - b.x_m);
         let sin_ang = cross / (l1 * l2);
-        if sin_ang < -0.26 {
+        if sin_ang < -0.52 {
             return false;
         }
     }
@@ -4331,10 +5283,14 @@ fn segments_strictly_intersect(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: C
 }
 
 fn is_needle_sliver(poly: &[CityPoint2]) -> bool {
+    is_needle_sliver_with(poly, 2.2, 5.2)
+}
+
+fn is_needle_sliver_with(poly: &[CityPoint2], min_side_m: f32, max_aspect: f32) -> bool {
     let obb = compute_min_area_obb(poly);
     let min_side = obb.half_w.min(obb.half_h) * 2.0;
     let max_side = obb.half_w.max(obb.half_h) * 2.0;
-    min_side < 2.2 || max_side / min_side.max(0.1) > 5.2
+    min_side < min_side_m || max_side / min_side.max(0.1) > max_aspect
 }
 
 fn poly_bounds(poly: &[CityPoint2]) -> (f32, f32, f32, f32) {
@@ -4507,20 +5463,374 @@ fn inset_uniform_convex(poly: &[CityPoint2], d: f32) -> Vec<CityPoint2> {
     inset_convex_per_edge(poly, &insets)
 }
 
-fn inset_convex_per_edge(poly: &[CityPoint2], edge_insets: &[f32]) -> Vec<CityPoint2> {
-    if poly.len() < 3 || poly.len() != edge_insets.len() {
+/// Removes micro-edges, 180-degree hairpin spikes, and tiny corner self-intersection bowties
+/// (keeping the largest positive-area simple loop) while preserving per-edge inset alignment.
+fn clean_simple_polygon_with_insets(
+    poly: &[CityPoint2],
+    edge_insets: &[f32],
+) -> (Vec<CityPoint2>, Vec<f32>) {
+    let m = poly.len();
+    if m < 3 || m != edge_insets.len() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut pts = poly.to_vec();
+    let mut ins = edge_insets.to_vec();
+    if signed_area(&pts) < 0.0 {
+        pts.reverse();
+        let mut remapped = vec![0.0_f32; m];
+        for i in 0..m {
+            remapped[i] = edge_insets[(2 * m - 2 - i) % m];
+        }
+        ins = remapped;
+    }
+
+    // 1. Untangle any small corner bowtie by splitting at the crossing and keeping the larger loop.
+    for _pass in 0..4 {
+        let n = pts.len();
+        if n < 4 {
+            break;
+        }
+        let mut hit: Option<(usize, usize, CityPoint2)> = None;
+        'outer: for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let c = pts[j];
+                let d = pts[(j + 1) % n];
+                if let Some(ix) = segment_strict_intersection_point(a, b, c, d) {
+                    hit = Some((i, j, ix));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j, ix)) = hit else {
+            break;
+        };
+        // Loop A: ix -> pts[i+1..=j]
+        let mut pts_a = Vec::with_capacity(j - i + 1);
+        let mut ins_a = Vec::with_capacity(j - i + 1);
+        pts_a.push(ix);
+        ins_a.push(ins[i]);
+        for k in (i + 1)..=j {
+            pts_a.push(pts[k]);
+            ins_a.push(ins[k]);
+        }
+        // Loop B: ix -> pts[j+1..n] -> pts[0..=i]
+        let mut pts_b = Vec::with_capacity(n - (j - i) + 1);
+        let mut ins_b = Vec::with_capacity(n - (j - i) + 1);
+        pts_b.push(ix);
+        ins_b.push(ins[j]);
+        for k in (j + 1)..n {
+            pts_b.push(pts[k]);
+            ins_b.push(ins[k]);
+        }
+        for k in 0..=i {
+            pts_b.push(pts[k]);
+            ins_b.push(ins[k]);
+        }
+        let area_a = signed_area(&pts_a);
+        let area_b = signed_area(&pts_b);
+        if area_a >= area_b && pts_a.len() >= 3 {
+            pts = pts_a;
+            ins = ins_a;
+        } else if pts_b.len() >= 3 {
+            pts = pts_b;
+            ins = ins_b;
+        } else {
+            break;
+        }
+    }
+
+    // 2. Collapse micro-edges (< 1.8 m) and sharp hairpin spikes (turn > 160 deg) that would
+    //    pinch any inward offset into a self-intersection.
+    for _pass in 0..8 {
+        let n = pts.len();
+        if n < 4 {
+            break;
+        }
+        let mut remove_idx: Option<usize> = None;
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let curr = pts[i];
+            let next = pts[(i + 1) % n];
+            let l1 = prev.distance_to(curr);
+            let l2 = curr.distance_to(next);
+            if l1 < 1.8 || l2 < 1.8 {
+                remove_idx = Some(i);
+                break;
+            }
+            let d1 = ((curr.x_m - prev.x_m) / l1, (curr.y_m - prev.y_m) / l1);
+            let d2 = ((next.x_m - curr.x_m) / l2, (next.y_m - curr.y_m) / l2);
+            if d1.0 * d2.0 + d1.1 * d2.1 < -0.94 {
+                remove_idx = Some(i);
+                break;
+            }
+        }
+        let Some(ri) = remove_idx else {
+            break;
+        };
+        let prev_i = (ri + n - 1) % n;
+        ins[prev_i] = ins[prev_i].max(ins[ri]);
+        pts.remove(ri);
+        ins.remove(ri);
+    }
+
+    (pts, ins)
+}
+
+fn segment_strict_intersection_point(
+    a: CityPoint2,
+    b: CityPoint2,
+    c: CityPoint2,
+    d: CityPoint2,
+) -> Option<CityPoint2> {
+    if !segments_strictly_intersect(a, b, c, d) {
+        return None;
+    }
+    let rx = b.x_m - a.x_m;
+    let ry = b.y_m - a.y_m;
+    let sx = d.x_m - c.x_m;
+    let sy = d.y_m - c.y_m;
+    let denom = rx * sy - ry * sx;
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let t = (((c.x_m - a.x_m) * sy - (c.y_m - a.y_m) * sx) / denom).clamp(0.0, 1.0);
+    Some(CityPoint2::new(a.x_m + rx * t, a.y_m + ry * t))
+}
+
+/// Watabou-style per-edge miter inset (`Polygon.hx` `inset`) that preserves BOTH convex outer
+/// bends and gently concave inner curved-boulevard frontages without chord chopping!
+fn inset_polygon_per_edge(poly: &[CityPoint2], edge_insets: &[f32]) -> Vec<CityPoint2> {
+    let (clean_poly, clean_ins) = clean_simple_polygon_with_insets(poly, edge_insets);
+    if clean_poly.len() < 3 {
         return Vec::new();
     }
-    let mut cur = poly.to_vec();
-    ensure_positive_winding(&mut cur);
+    if let Some(res) = inset_polygon_miter_core(&clean_poly, &clean_ins) {
+        return res;
+    }
+    // Progressive inset scaling preserves concave waterfront & curved-boulevard blocks cleanly
+    // instead of falling back to global half-plane clipping (which chops off concave lobes!).
+    for &scale in &[0.78_f32, 0.58, 0.42, 0.28] {
+        let scaled: Vec<f32> = clean_ins.iter().map(|&d| d * scale).collect();
+        if let Some(res) = inset_polygon_miter_core(&clean_poly, &scaled) {
+            return res;
+        }
+    }
+    for &scale in &[0.82_f32, 0.62, 0.44, 0.28, 0.16] {
+        let scaled: Vec<f32> = clean_ins.iter().map(|&d| d * scale).collect();
+        if let Some(res) = inset_polygon_bisector_fallback(&clean_poly, &scaled) {
+            return res;
+        }
+    }
+    if is_nearly_convex(&clean_poly) {
+        inset_convex_per_edge(&clean_poly, &clean_ins)
+    } else {
+        Vec::new()
+    }
+}
+
+fn inset_polygon_miter_core(poly: &[CityPoint2], edge_insets: &[f32]) -> Option<Vec<CityPoint2>> {
     let m = poly.len();
+    if m < 3 || m != edge_insets.len() {
+        return None;
+    }
+    // Verify positive winding (swap insets in lockstep if reversed).
+    let mut pts = poly.to_vec();
+    let mut ins = edge_insets.to_vec();
+    if signed_area(&pts) < 0.0 {
+        pts.reverse();
+        let mut remapped = vec![0.0_f32; m];
+        for i in 0..m {
+            remapped[i] = edge_insets[(2 * m - 2 - i) % m];
+        }
+        ins = remapped;
+    }
+
+    // Build inward-offset line `(origin, dir, shift_end)` for every edge.
+    let mut lines: Vec<(CityPoint2, (f32, f32), CityPoint2)> = Vec::with_capacity(m);
     for i in 0..m {
-        let d = edge_insets[i];
+        let a = pts[i];
+        let b = pts[(i + 1) % m];
+        let len = a.distance_to(b);
+        if len < 1e-4 {
+            return None;
+        }
+        let ux = (b.x_m - a.x_m) / len;
+        let uy = (b.y_m - a.y_m) / len;
+        let nx = -uy;
+        let ny = ux;
+        let d = ins[i].max(0.0);
+        let oa = CityPoint2::new(a.x_m + nx * d, a.y_m + ny * d);
+        let ob = CityPoint2::new(b.x_m + nx * d, b.y_m + ny * d);
+        lines.push((oa, (ux, uy), ob));
+    }
+
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let (p0, d0, e0) = lines[(i + m - 1) % m];
+        let (p1, d1, _) = lines[i];
+        let cross = d0.0 * d1.1 - d0.1 * d1.0;
+        let q = if cross.abs() < 0.08 {
+            CityPoint2::new((e0.x_m + p1.x_m) * 0.5, (e0.y_m + p1.y_m) * 0.5)
+        } else {
+            let rx = p1.x_m - p0.x_m;
+            let ry = p1.y_m - p0.y_m;
+            let t = (rx * d1.1 - ry * d1.0) / cross;
+            let cand = CityPoint2::new(p0.x_m + d0.0 * t, p0.y_m + d0.1 * t);
+            let max_d = ins[(i + m - 1) % m].max(ins[i]).max(1.5);
+            if cand.distance_to(pts[i]) > max_d * 3.4 {
+                CityPoint2::new((e0.x_m + p1.x_m) * 0.5, (e0.y_m + p1.y_m) * 0.5)
+            } else {
+                cand
+            }
+        };
+        if !q.x_m.is_finite() || !q.y_m.is_finite() {
+            return None;
+        }
+        out.push(q);
+    }
+
+    // Collapse any short subdivided edge that flipped direction during inward offset (maintaining
+    // strict index alignment between `out`, `active_pts`, and `active_lines` even when wrapping).
+    let mut active_pts = pts.clone();
+    let mut active_lines = lines;
+    for _collapse_pass in 0..10 {
+        let cur_n = out.len();
+        if cur_n < 4 {
+            break;
+        }
+        let mut flipped_idx: Option<usize> = None;
+        for i in 0..cur_n {
+            let orig_a = active_pts[i];
+            let orig_b = active_pts[(i + 1) % cur_n];
+            let off_a = out[i];
+            let off_b = out[(i + 1) % cur_n];
+            let dot = (orig_b.x_m - orig_a.x_m) * (off_b.x_m - off_a.x_m)
+                + (orig_b.y_m - orig_a.y_m) * (off_b.y_m - off_a.y_m);
+            if dot <= 0.0 {
+                flipped_idx = Some(i);
+                break;
+            }
+        }
+        let Some(fi) = flipped_idx else {
+            break;
+        };
+        let prev_i = (fi + cur_n - 1) % cur_n;
+        let next_i = (fi + 1) % cur_n;
+        let (p0, d0, e0) = active_lines[prev_i];
+        let (p1, d1, _) = active_lines[next_i];
+        let cross = d0.0 * d1.1 - d0.1 * d1.0;
+        let merged = if cross.abs() < 0.08 {
+            CityPoint2::new(
+                (out[fi].x_m + out[next_i].x_m) * 0.5,
+                (out[fi].y_m + out[next_i].y_m) * 0.5,
+            )
+        } else {
+            let rx = p1.x_m - p0.x_m;
+            let ry = p1.y_m - p0.y_m;
+            let t = (rx * d1.1 - ry * d1.0) / cross;
+            let cand = CityPoint2::new(p0.x_m + d0.0 * t, p0.y_m + d0.1 * t);
+            if cand.x_m.is_finite() && cand.y_m.is_finite() && cand.distance_to(e0) < 42.0 {
+                cand
+            } else {
+                CityPoint2::new(
+                    (out[fi].x_m + out[next_i].x_m) * 0.5,
+                    (out[fi].y_m + out[next_i].y_m) * 0.5,
+                )
+            }
+        };
+        if next_i == 0 {
+            out[0] = merged;
+            out.pop();
+            active_pts.pop();
+            active_lines.pop();
+        } else {
+            out[fi] = merged;
+            out.remove(next_i);
+            active_pts.remove(next_i);
+            active_lines.remove(fi);
+        }
+    }
+
+    let orig_area = signed_area(&pts).abs();
+    let new_area = signed_area(&out);
+    if out.len() < 3
+        || new_area < 36.0
+        || new_area > orig_area * 1.02
+        || polygon_self_intersects(&out)
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn inset_polygon_bisector_fallback(
+    poly: &[CityPoint2],
+    edge_insets: &[f32],
+) -> Option<Vec<CityPoint2>> {
+    let m = poly.len();
+    if m < 3 || m != edge_insets.len() {
+        return None;
+    }
+    let mut pts = poly.to_vec();
+    let mut ins = edge_insets.to_vec();
+    if signed_area(&pts) < 0.0 {
+        pts.reverse();
+        let mut remapped = vec![0.0_f32; m];
+        for i in 0..m {
+            remapped[i] = edge_insets[(2 * m - 2 - i) % m];
+        }
+        ins = remapped;
+    }
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let prev = pts[(i + m - 1) % m];
+        let curr = pts[i];
+        let next = pts[(i + 1) % m];
+        let l1 = prev.distance_to(curr).max(1e-3);
+        let l2 = curr.distance_to(next).max(1e-3);
+        let n1 = (-(curr.y_m - prev.y_m) / l1, (curr.x_m - prev.x_m) / l1);
+        let n2 = (-(next.y_m - curr.y_m) / l2, (next.x_m - curr.x_m) / l2);
+        let (bx, by) = norm2(n1.0 + n2.0, n1.1 + n2.1);
+        let d = ((ins[(i + m - 1) % m] + ins[i]) * 0.5).min(l1.min(l2) * 0.35);
+        out.push(CityPoint2::new(curr.x_m + bx * d, curr.y_m + by * d));
+    }
+    let orig_area = signed_area(&pts).abs();
+    let new_area = signed_area(&out);
+    if new_area < 36.0 || new_area > orig_area * 1.02 || polygon_self_intersects(&out) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn inset_convex_per_edge(poly: &[CityPoint2], edge_insets: &[f32]) -> Vec<CityPoint2> {
+    let m = poly.len();
+    if m < 3 || m != edge_insets.len() {
+        return Vec::new();
+    }
+    let mut pts = poly.to_vec();
+    let mut ins = edge_insets.to_vec();
+    if signed_area(&pts) < 0.0 {
+        pts.reverse();
+        let mut remapped = vec![0.0_f32; m];
+        for i in 0..m {
+            remapped[i] = edge_insets[(2 * m - 2 - i) % m];
+        }
+        ins = remapped;
+    }
+    let mut cur = pts.clone();
+    for i in 0..m {
+        let d = ins[i];
         if d <= 0.0 {
             continue;
         }
-        let a = poly[i];
-        let b = poly[(i + 1) % m];
+        let a = pts[i];
+        let b = pts[(i + 1) % m];
         let len = a.distance_to(b);
         if len < 1e-4 {
             continue;
@@ -4686,8 +5996,8 @@ fn classify_patch_terrain(
     let c_idx = terrain.idx(centroid.x_m, centroid.y_m);
     let t_class = if terrain.surface[c_idx].is_water() || (water_n as f32 / total) > 0.34 {
         WardTerrain::Water
-    } else if mean_slope > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG * 0.96
-        || (cliff_n as f32 / total) > 0.42
+    } else if mean_slope > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG * 0.88
+        || (cliff_n as f32 / total) > 0.30
     {
         WardTerrain::Cliff
     } else {
