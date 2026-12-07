@@ -45,6 +45,22 @@
 
 ---
 
-## 三、协作约束提醒
+## 三、分支全量收口状态（2026-12-07）
+
+本分支 `research/cities-and-roads` 已按原计划完成全部人文地理与制图导出里程碑，并已同步合入 `origin/main` 最新上游提交（`1845a86`）：
+
+| 阶段 | 核心交付 | 规格文档 | 状态 |
+|---|---|---|---|
+| **M1–M2** | 宜居度、行走阻力、关隘、聚落分层、陆路骨架与引力客流 | [2026-12-02-cities-and-roads-m1-m2-design.md](./2026-12-02-cities-and-roads-m1-m2-design.md) | 已交付 |
+| **M3a** | 通航内河、球面海运、港口换乘与多式联运引力流 | [2026-12-03-m3a-water-transport-design.md](./2026-12-03-m3a-water-transport-design.md) | 已交付 |
+| **M4** | 自然地理区、生态文化圈、主权政权、国界/边疆与双模式 UI | [2026-12-03-m4-civilization-design.md](./2026-12-03-m4-civilization-design.md) | 已交付 |
+| **M5a/b** | 文化音系双语地名、山河海命名与防碰撞制图注记 | [2026-12-04-m5-toponymy-design.md](./2026-12-04-m5-toponymy-design.md) | 已交付 |
+| **M6 (R1–R14)** | 按需局部地形适配城图、Watabou 共享顶点拓扑、实名坊区、M5 联动、图名框/图例与城图矢量 SVG 导出 | [2026-12-05-m6-local-city-plan-design.md](./2026-12-05-m6-local-city-plan-design.md) | 已交付 |
+| **M3b** | 矿藏-聚落归属、矿业支线、政权资源账本、Wilson/Brandes 资源商路（2D/3D 叠加与实时联动检视） | [2026-12-06-m3b-mineral-resource-trade-design.md](./2026-12-06-m3b-mineral-resource-trade-design.md) | 已实现，待用户 UI 终验 |
+| **全图导出** | 主地图顶栏「导出地图」2048 px 矢量 SVG（含细床浮雕山影底图、4 槽位复合叠加、全套矢量要素与 M5 地名） | `src/view/global_map_svg.rs`、`src/view/svg_util.rs` | 已实现，待用户 UI 终验 |
+
+---
+
+## 四、协作约束提醒
 - 任何改变已发布产物的阶段改动必须同步提升对应模型版本与 fingerprint（参见 `AGENTS.md` 唯一事实源与版本纪律）。
 - 算法交付须与 UI 同步验收（2D/3D、图层开关、图例、检视栏、WASM 构建兼容）。

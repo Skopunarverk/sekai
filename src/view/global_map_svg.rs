@@ -1601,6 +1601,11 @@ mod tests {
         };
 
         let opts = GlobalMapSvgOptions {
+            raster_width_px: if cfg!(debug_assertions) {
+                512
+            } else {
+                DEFAULT_RASTER_WIDTH_PX
+            },
             show_passes: true,
             show_deposits: true,
             show_resource_trade: true,

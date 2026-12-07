@@ -1005,10 +1005,15 @@ fn expanded_road_vertex(
     }
     let color = vec4<f32>(base_color.rgb, base_color.a * lod_alpha);
     let width = base_width * width_scale;
+    var output: CapsuleOutput;
     if frame.globe_silhouette_clip != 0u {
-        return globe_capsule_vertex(start, end, width, color, vertex);
+        output = globe_capsule_vertex(start, end, width, color, vertex);
+    } else {
+        output = expanded_capsule_vertex(start, end, width, color, vertex);
     }
-    return expanded_capsule_vertex(start, end, width, color, vertex);
+    output.dash_phase_px = arc_start_rad * px_per_rad;
+    output.dash_style = dash_style;
+    return output;
 }
 
 fn expanded_capsule_vertex(
@@ -1043,8 +1048,8 @@ fn expanded_capsule_vertex(
     output.local_px = vec2<f32>(along * pixel_length + end_sign * quad_half_w, side * quad_half_w);
     output.segment_len_px = pixel_length;
     output.half_width_px = half_w;
-    output.dash_phase_px = arc_start_rad * px_per_rad;
-    output.dash_style = dash_style;
+    output.dash_phase_px = 0.0;
+    output.dash_style = 0u;
     return output;
 }
 
@@ -1073,26 +1078,8 @@ fn vs_globe_road(
     @location(5) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
 ) -> CapsuleOutput {
-    var start_clip = frame.transform * vec4<f32>(start, 1.0);
-    var end_clip = frame.transform * vec4<f32>(end, 1.0);
-    let start_horizon = start_clip.w * 0.5;
-    let end_horizon = end_clip.w * 0.5;
-    let start_front = start_clip.z >= start_horizon;
-    let end_front = end_clip.z >= end_horizon;
-    if !start_front && !end_front {
-        return clipped_capsule(color);
-    }
-    if start_front != end_front {
-        let start_depth = start_clip.z - start_horizon;
-        let end_depth = end_clip.z - end_horizon;
-        let crossing = clamp(start_depth / (start_depth - end_depth), 0.0, 1.0);
-        let clipped = mix(start_clip, end_clip, crossing);
-        if !start_front {
-            start_clip = clipped;
-        } else {
-            end_clip = clipped;
-        }
-    }
+    let start_clip = frame.transform * vec4<f32>(start, 1.0);
+    let end_clip = frame.transform * vec4<f32>(end, 1.0);
     return expanded_road_vertex(
         start_clip,
         end_clip,
