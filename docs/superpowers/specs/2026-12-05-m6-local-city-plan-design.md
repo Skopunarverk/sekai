@@ -206,3 +206,10 @@
   2. **城内区域聚类与实名化（`CityDistrict`）**：`build_city_districts` 按共享拓扑邻接对同功能内城街区（`Merchant`/`Craftsmen`/`Patriciate`/`Administration`/`Military`/`Dockside`/`Slum`）及有建筑分布的外郭聚落做连通分量聚类（超大工坊区沿主轴二分、碎片单格在超 7 区时并入邻区、游牧营盘按中帐+四向牧营分区），锚点固定于核心成员街区质心确保永不漂入水体或崖坡；按方位、滨水/高台/邻堡/邻圣殿地形线索及 M4 文化类型生成确定性无重名中文坊名，同时赋予 `CityLandmark` 与 `CityGatehouse` 具象实名；
   3. **同源悬停读数与无碰撞制图注记**：`LocalCityPlan::sample_point` 返回 `place_name_zh` 与 `district_index`，悬停任意坊区、地标、城门、河道或海域均显示与图面完全同源的实名；`src/ui/city_plan.rs` 新增工具栏开关「地名标注」（`show_labels`，默认开启），`paint_labels_and_hud` 按「地标 > 入境路牌 > M5 河海名 > 城内坊区 > 码头 > 放大城门」优先级做贪心包围盒避让（同时预留比例尺与罗盘区域），坊区与水体采用羊皮纸/水雾柔光晕无框排版，配色全部归口 `CITY_PLAN_PALETTE`；`CITY_PLAN_GENERATOR_VERSION` 升至 `9`。
 - **依据与出处**：Imhof (1975) *Positioning Names on Maps*（分层优先级与无重叠点/面/水系注记规约）、Brewer (2016) *Designing Better Maps*（图底分离柔光晕注记）及 Sekai M5 权威地名真值契约（[src/world/human/toponymy/mod.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/toponymy/mod.rs)）。
+
+### 修订 R14（2026-12-06）：城图制图收口（复古图名框、可折叠图例、悬停坊区高亮与零依赖矢量 SVG 导出）
+
+- **纯呈现增强（不改变 `LocalCityPlan` 真值几何与版本号，仍为 `CITY_PLAN_GENERATOR_VERSION = 9`）**：
+  1. **悬停坊区高亮**：`src/ui/city_plan.rs` 单次调用 `plan.sample_point` 同时驱动底部同源读数与当前悬停坊区多边形柔金高亮（`CITY_PLAN_PALETTE.district_hover_fill / district_hover_stroke`）；
+  2. **复古双线图名框（Cartouche）与可折叠紧凑图例**：左上角在「地名标注」开启时渲染双细线羊皮纸图名框（中文名、拉丁名、形态、所属政权与基准海拔）；工具栏新增「图例」开关，展开右上角紧凑图例卡；二者边界均预注册至无碰撞标注避让表，避免被地名压盖；
+  3. **零新增依赖纯 Rust 矢量 SVG 导出**：新增 [src/view/city_plan_svg.rs](file:///D:/hemifuture/sekai-cities-roads/src/view/city_plan_svg.rs)（`render_city_plan_svg`），抽离并复用了唯一事实源地形栅格化与屋顶着色素（消除 UI/导出重复），内嵌零依赖无损 Stored-DEFLATE RGB PNG 地形山影底图与全矢量等高线/岸线/农田/道路/桥梁/码头/园林/建筑/城墙/无碰撞注记/图名框/比例尺/八向罗盘；Native 端写出至 `city-plans/*.svg`，WASM 端复制完整 SVG 文本至剪贴板。

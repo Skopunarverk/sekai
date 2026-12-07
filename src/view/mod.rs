@@ -1,5 +1,6 @@
 //! Renderer-neutral, read-only world presentation contracts.
 
+mod city_plan_svg;
 mod diagnostics;
 mod field;
 mod field_layers;
@@ -16,6 +17,8 @@ mod spherical_projection;
 mod spherical_source;
 mod state;
 
+pub(crate) use city_plan_svg::{city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb};
+pub use city_plan_svg::{render_city_plan_svg, CityPlanSvgOptions};
 pub use diagnostics::{
     CellDiagnosticRef, DiagnosticScope, OwnedViewDiagnostic, PreparedDiagnosticMask,
     ViewDiagnosticSeverity,

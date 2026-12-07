@@ -13,11 +13,14 @@ use egui::{
 
 use crate::generators::human::{extract_city_boundary_conditions, generate_local_city_plan};
 use crate::ui::theme::{self, DomainAccent};
-use crate::view::CITY_PLAN_PALETTE;
+use crate::view::{
+    city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb, render_city_plan_svg,
+    CityPlanSvgOptions, CITY_PLAN_PALETTE,
+};
 use crate::world::human::{
     CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
     CivilizationSnapshot, HabitatSnapshot, LocalCityPlan, SettlementId, SettlementRouteSnapshot,
-    ToponymySnapshot, CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
+    ToponymySnapshot, CITY_PLAN_GENERATOR_VERSION,
 };
 use crate::world::natural::AtlasTerrainSnapshot;
 use crate::world::spatial::UnitVector3;
@@ -38,6 +41,8 @@ pub(crate) struct CityPlanViewerState {
     show_buildings: bool,
     show_building_shading: bool,
     show_labels: bool,
+    show_legend: bool,
+    export_message: Option<String>,
     zoom: f32,
     pan_m: Vec2,
     terrain_texture: Option<TextureHandle>,
@@ -59,6 +64,8 @@ impl CityPlanViewerState {
             show_buildings: true,
             show_building_shading: false,
             show_labels: true,
+            show_legend: false,
+            export_message: None,
             zoom: 1.0,
             pan_m: Vec2::ZERO,
             terrain_texture: None,
@@ -124,6 +131,7 @@ impl CityPlanViewerState {
                 self.generation_ms = (web_or_std_now_ms() - started).max(0.0) as f32;
                 self.plan = Some(plan);
                 self.last_error = None;
+                self.export_message = None;
                 self.zoom = 1.0;
                 self.pan_m = Vec2::ZERO;
                 self.terrain_texture = None;
@@ -233,10 +241,24 @@ impl CityPlanViewerState {
             ui.checkbox(&mut self.show_buildings, "建筑轮廓");
             ui.checkbox(&mut self.show_building_shading, "建筑光影");
             ui.checkbox(&mut self.show_labels, "地名标注");
+            ui.checkbox(&mut self.show_legend, "图例");
             ui.separator();
             if ui.button("重置视图").clicked() {
                 self.zoom = 1.0;
                 self.pan_m = Vec2::ZERO;
+            }
+            if ui.button("导出 SVG").clicked() {
+                let opts = CityPlanSvgOptions {
+                    width_px: 1_280,
+                    show_contours: self.show_contours,
+                    show_unbuildable_slope: self.show_unbuildable_slope,
+                    show_zones: self.show_zones,
+                    show_buildings: self.show_buildings,
+                    show_building_shading: self.show_building_shading,
+                    show_labels: self.show_labels,
+                };
+                let svg = render_city_plan_svg(&plan, &opts);
+                self.export_message = Some(write_city_plan_svg(ctx, &plan, &svg));
             }
             ui.label(
                 egui::RichText::new("左键拖拽平移 · 滚轮缩放 · 按需局部推演（真值层 T 边界）")
@@ -244,6 +266,13 @@ impl CityPlanViewerState {
                     .color(theme::rgb(ui_palette.ink_muted)),
             );
         });
+        if let Some(msg) = &self.export_message {
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(11.0)
+                    .color(theme::rgb(ui_palette.status_ok)),
+            );
+        }
 
         ui.add_space(4.0);
 
@@ -365,10 +394,19 @@ impl CityPlanViewerState {
             paint_tensor_field(&painter, &plan, &world_to_screen);
         }
 
-        // 4e. Outer highways, bridges, piers, parks & plaza.
+        // Compute same-source hover reading once so district highlight & footer readout stay 100% in sync.
+        let hover_reading = response.hover_pos().filter(|&p| rect.contains(p)).map(|p| {
+            let w = screen_to_world(p);
+            plan.sample_point(w.x_m, w.y_m)
+        });
+
+        // 4e. Outer highways, bridges, piers, parks, hovered district highlight & plaza.
         paint_roads_and_bridges(&painter, &plan, scale, &world_to_screen);
         paint_harbor_piers(&painter, &plan, scale, &world_to_screen);
         paint_parks(&painter, &plan, scale, &world_to_screen);
+        if let Some(di) = hover_reading.as_ref().and_then(|r| r.district_index) {
+            paint_hovered_district(&painter, &plan, di, &world_to_screen);
+        }
         paint_plaza(
             &painter,
             &plan,
@@ -398,13 +436,14 @@ impl CityPlanViewerState {
         );
         paint_walls_and_gates(&painter, &plan, scale, &world_to_screen);
 
-        // 4i. Badges, districts, M5 water/road names, scale bar & north arrow.
+        // 4i. Cartouche, legend, collision-free labels, scale bar & compass rose.
         paint_labels_and_hud(
             &painter,
             rect,
             &plan,
             scale,
             self.show_labels,
+            self.show_legend,
             &world_to_screen,
         );
         painter.rect_stroke(
@@ -416,12 +455,8 @@ impl CityPlanViewerState {
 
         // 5. Same-source live hover readout bar.
         ui.add_space(4.0);
-        let readout = response
-            .hover_pos()
-            .filter(|&p| rect.contains(p))
-            .map(|p| {
-                let w = screen_to_world(p);
-                let r = plan.sample_point(w.x_m, w.y_m);
+        let readout = hover_reading
+            .map(|r| {
                 let surf = if r.is_unbuildable_slope {
                     "陡坡禁建区"
                 } else {
@@ -472,109 +507,20 @@ fn rgba(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
-fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [
-        f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * t,
-        f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * t,
-        f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * t,
-    ]
-}
-
 fn rasterize_terrain_image(
     plan: &LocalCityPlan,
     show_hillshade: bool,
     show_unbuildable_slope: bool,
     show_zones: bool,
 ) -> ColorImage {
-    let pal = &CITY_PLAN_PALETTE;
-    let gw = plan.grid_width;
-    let gh = plan.grid_height;
-    let mut pixels = Vec::with_capacity(gw * gh);
-
-    let (mut min_dry, mut max_dry) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (i, &s) in plan.surface.iter().enumerate() {
-        if s == CitySurfaceKind::DryLand {
-            let h = plan.elevation_m[i];
-            min_dry = min_dry.min(h);
-            max_dry = max_dry.max(h);
-        }
-    }
-    let dry_span = (max_dry - min_dry).max(30.0);
-
-    for idx in 0..gw * gh {
-        let surf = plan.surface[idx];
-        let h = plan.elevation_m[idx];
-        let sl = plan.slope_deg[idx];
-        let mut c = match surf {
-            CitySurfaceKind::Ocean => {
-                let depth = (-h / 26.0).clamp(0.0, 1.0);
-                let mut col = lerp_rgb(pal.ocean_shallow, pal.ocean_deep, depth);
-                // Delicate copperplate-atlas offshore ripple rings near the coastline.
-                if depth < 0.42 {
-                    let wave = ((depth * 24.0).sin()).abs();
-                    if wave < 0.24 {
-                        col[0] += 8.0;
-                        col[1] += 9.0;
-                        col[2] += 8.0;
-                    }
-                }
-                col
-            }
-            CitySurfaceKind::River => [
-                f32::from(pal.river_water[0]),
-                f32::from(pal.river_water[1]),
-                f32::from(pal.river_water[2]),
-            ],
-            CitySurfaceKind::Lake => [
-                f32::from(pal.lake_water[0]),
-                f32::from(pal.lake_water[1]),
-                f32::from(pal.lake_water[2]),
-            ],
-            CitySurfaceKind::DryLand => {
-                let t_elev = ((h - min_dry) / dry_span).clamp(0.0, 1.0);
-                let mut rgb_f = lerp_rgb(pal.land_low, pal.land_high, t_elev);
-
-                if plan.dist_water_m[idx] < 130.0 && sl < 8.5 {
-                    rgb_f[0] -= 7.0;
-                    rgb_f[1] += 4.0;
-                    rgb_f[2] -= 7.0;
-                }
-                if show_zones
-                    && plan.urban_dist_m[idx] <= plan.wall_radius_m
-                    && sl <= CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
-                {
-                    rgb_f[0] = rgb_f[0] * 0.85 + f32::from(pal.urban_tint[0]) * 0.15;
-                    rgb_f[1] = rgb_f[1] * 0.85 + f32::from(pal.urban_tint[1]) * 0.15;
-                    rgb_f[2] = rgb_f[2] * 0.85 + f32::from(pal.urban_tint[2]) * 0.15;
-                }
-                if show_hillshade {
-                    let nx = -plan.grad_x[idx];
-                    let ny = -plan.grad_y[idx];
-                    let nz = 1.0_f32;
-                    let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
-                    let dot = (nx * -0.58 + ny * -0.58 + nz * 0.57) * inv;
-                    let shade = (0.76 + dot * 0.38).clamp(0.58, 1.12);
-                    rgb_f[0] *= shade;
-                    rgb_f[1] *= shade;
-                    rgb_f[2] *= shade;
-                }
-                if show_unbuildable_slope && sl > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
-                    rgb_f[0] = rgb_f[0] * 0.45 + f32::from(pal.unbuildable_slope_tint[0]) * 0.55;
-                    rgb_f[1] = rgb_f[1] * 0.45 + f32::from(pal.unbuildable_slope_tint[1]) * 0.55;
-                    rgb_f[2] = rgb_f[2] * 0.45 + f32::from(pal.unbuildable_slope_tint[2]) * 0.55;
-                }
-                rgb_f
-            }
-        };
-        c[0] = c[0].clamp(0.0, 255.0);
-        c[1] = c[1].clamp(0.0, 255.0);
-        c[2] = c[2].clamp(0.0, 255.0);
-        pixels.push(Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8));
-    }
-
+    let rgb_bytes =
+        rasterize_city_plan_terrain_rgb(plan, show_hillshade, show_unbuildable_slope, show_zones);
+    let pixels = rgb_bytes
+        .chunks_exact(3)
+        .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+        .collect();
     ColorImage {
-        size: [gw, gh],
+        size: [plan.grid_width, plan.grid_height],
         pixels,
     }
 }
@@ -1208,33 +1154,28 @@ fn paint_plaza(
     }
 }
 
-fn roof_fill_for_building(zone: CityBuildingZone, tone: f32) -> Color32 {
-    let pal = &CITY_PLAN_PALETTE;
-    let base = match zone {
-        CityBuildingZone::Merchant => pal.roof_merchant,
-        CityBuildingZone::Craftsmen => {
-            if tone > 0.48 {
-                pal.roof_craftsmen_a
-            } else {
-                pal.roof_craftsmen_b
-            }
-        }
-        CityBuildingZone::Patriciate => pal.roof_patriciate,
-        CityBuildingZone::Administration => pal.roof_admin,
-        CityBuildingZone::Military => pal.roof_military,
-        CityBuildingZone::Slum => pal.roof_slum,
-        CityBuildingZone::Dockside => pal.roof_dock,
-        CityBuildingZone::Suburb => pal.roof_suburb,
-        CityBuildingZone::Farmstead => pal.roof_farmstead,
-        CityBuildingZone::NomadTent => pal.roof_nomad,
+fn paint_hovered_district(
+    painter: &egui::Painter,
+    plan: &LocalCityPlan,
+    district_index: usize,
+    to_screen: &impl Fn(CityPoint2) -> Pos2,
+) {
+    let Some(dist) = plan.districts.get(district_index) else {
+        return;
     };
-    // Subtle deterministic tonal modulation (+/- 6%) for hand-inked architectural warmth.
-    let delta = ((tone - 0.5) * 14.0) as i16;
-    Color32::from_rgb(
-        (i16::from(base[0]) + delta).clamp(0, 255) as u8,
-        (i16::from(base[1]) + delta).clamp(0, 255) as u8,
-        (i16::from(base[2]) + delta).clamp(0, 255) as u8,
-    )
+    let fill = rgba(CITY_PLAN_PALETTE.district_hover_fill);
+    let stroke = Stroke::new(1.25_f32, rgba(CITY_PLAN_PALETTE.district_hover_stroke));
+    for poly in &dist.polygons {
+        if poly.len() < 3 {
+            continue;
+        }
+        let scr: Vec<Pos2> = poly.iter().map(|&p| to_screen(p)).collect();
+        paint_polygon_filled(painter, &scr, fill, stroke);
+    }
+}
+
+fn roof_fill_for_building(zone: CityBuildingZone, tone: f32) -> Color32 {
+    rgb(city_plan_roof_fill_srgb(zone, tone))
 }
 
 fn paint_buildings(
@@ -1444,11 +1385,13 @@ fn paint_labels_and_hud(
     plan: &LocalCityPlan,
     scale: f32,
     show_labels: bool,
+    show_legend: bool,
     to_screen: &impl Fn(CityPoint2) -> Pos2,
 ) {
     let pal = &CITY_PLAN_PALETTE;
 
-    // Reserve HUD chrome bounds first so cartographic labels never overlap scale bar or compass.
+    // Reserve HUD chrome bounds first so cartographic labels never overlap cartouche, legend,
+    // scale bar, or compass rose.
     let bar_m = if scale * 400.0 > 180.0 {
         200.0_f32
     } else {
@@ -1463,8 +1406,75 @@ fn paint_labels_and_hud(
     let compass_cy = rect.bottom() - 40.0;
     let compass_rect = Rect::from_center_size(pos2(compass_cx, compass_cy), vec2(66.0, 74.0));
 
+    // Vintage Cartouche Title Block (top-left) when labels are shown.
+    let cartouche_rect = if show_labels {
+        let title_str = format!("{}  {}", plan.boundary.name_zh, plan.boundary.name_latin);
+        let subtitle_str = match &plan.boundary.polity_label {
+            Some(polity) => format!(
+                "{} · {} · {:.0} m",
+                plan.boundary.morphology.label_zh(),
+                polity,
+                plan.boundary.base_elevation_m
+            ),
+            None => format!(
+                "{} · {:.0} m",
+                plan.boundary.morphology.label_zh(),
+                plan.boundary.base_elevation_m
+            ),
+        };
+        let title_g =
+            painter.layout_no_wrap(title_str, FontId::proportional(14.5), rgb(pal.badge_ink));
+        let sub_g = painter.layout_no_wrap(
+            subtitle_str,
+            FontId::proportional(10.5),
+            rgb(pal.district_ink),
+        );
+        let cw = title_g.size().x.max(sub_g.size().x).max(140.0) + 24.0;
+        let ch = title_g.size().y + sub_g.size().y + 18.0;
+        let cr = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 12.0), vec2(cw, ch));
+        painter.rect(
+            cr,
+            CornerRadius::same(5),
+            rgba(pal.badge_bg),
+            Stroke::new(1.1_f32, rgba(pal.badge_border)),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            cr.shrink(3.0),
+            CornerRadius::same(3),
+            Stroke::new(0.6_f32, rgba(pal.badge_border)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(cr.left() + 12.0, cr.top() + 7.0),
+            title_g,
+            rgb(pal.badge_ink),
+        );
+        painter.galley(
+            pos2(cr.left() + 12.0, cr.bottom() - 19.0),
+            sub_g,
+            rgb(pal.district_ink),
+        );
+        Some(cr)
+    } else {
+        None
+    };
+
+    // Collapsible Compact Cartographic Legend (top-right).
+    let legend_rect = if show_legend {
+        Some(paint_city_plan_legend(painter, rect))
+    } else {
+        None
+    };
+
     if show_labels {
         let mut placed: Vec<Rect> = vec![hud_rect.expand(6.0), compass_rect.expand(6.0)];
+        if let Some(cr) = cartouche_rect {
+            placed.push(cr.expand(6.0));
+        }
+        if let Some(lr) = legend_rect {
+            placed.push(lr.expand(6.0));
+        }
         let inner_clip = rect.shrink(10.0);
 
         let try_place_badge =
@@ -1811,6 +1821,95 @@ fn paint_labels_and_hud(
         FontId::proportional(11.0),
         ink,
     );
+}
+
+fn paint_city_plan_legend(painter: &egui::Painter, rect: Rect) -> Rect {
+    let pal = &CITY_PLAN_PALETTE;
+    let items: [([u8; 3], &str); 10] = [
+        (pal.wall_outer, "石筑城墙 / 望塔"),
+        (pal.quay_outer, "滨水驳岸"),
+        (pal.landmark_stone, "要塞 / 堡垒"),
+        (pal.landmark_gold, "圣殿 / 集市堂"),
+        (pal.roof_merchant, "商肆 / 街区"),
+        (pal.roof_patriciate, "贵族宅邸"),
+        (pal.roof_admin, "官署 / 兵营"),
+        (pal.roof_dock, "港区货栈"),
+        (pal.park_fill, "园林 / 丘陵林团"),
+        (pal.river_water, "河道 / 海湾"),
+    ];
+    let row_h = 15.5_f32;
+    let w = 136.0_f32;
+    let h = 24.0 + items.len() as f32 * row_h + 6.0;
+    let lr = Rect::from_min_size(pos2(rect.right() - w - 12.0, rect.top() + 12.0), vec2(w, h));
+    painter.rect(
+        lr,
+        CornerRadius::same(5),
+        rgba(pal.badge_bg),
+        Stroke::new(1.0_f32, rgba(pal.badge_border)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(lr.left() + 10.0, lr.top() + 12.0),
+        Align2::LEFT_CENTER,
+        "城图图例",
+        FontId::proportional(11.5),
+        rgb(pal.badge_ink),
+    );
+    for (i, &(swatch, label)) in items.iter().enumerate() {
+        let y = lr.top() + 26.0 + i as f32 * row_h;
+        let sw = Rect::from_min_size(pos2(lr.left() + 10.0, y - 4.5), vec2(11.0, 9.0));
+        painter.rect(
+            sw,
+            CornerRadius::same(2),
+            rgb(swatch),
+            Stroke::new(0.7_f32, rgba(pal.roof_outline)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pos2(lr.left() + 27.0, y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.5),
+            rgb(pal.badge_ink),
+        );
+    }
+    lr
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_city_plan_svg(_ctx: &egui::Context, plan: &LocalCityPlan, svg: &str) -> String {
+    const EXPORT_DIR: &str = "city-plans";
+    let slug: String = plan
+        .boundary
+        .name_latin
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let filename = format!(
+        "city-plan-{}-s{}.svg",
+        slug.trim_matches('-'),
+        plan.boundary.settlement_id.raw()
+    );
+    let path = std::path::Path::new(EXPORT_DIR).join(filename);
+    match std::fs::create_dir_all(EXPORT_DIR).and_then(|()| std::fs::write(&path, svg.as_bytes())) {
+        Ok(()) => format!(
+            "已导出 SVG：{}",
+            std::path::absolute(&path).unwrap_or(path).display()
+        ),
+        Err(err) => format!("SVG 导出失败：{err}"),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_city_plan_svg(ctx: &egui::Context, _plan: &LocalCityPlan, svg: &str) -> String {
+    ctx.copy_text(svg.to_owned());
+    "已复制 SVG 矢量城图到剪贴板".to_owned()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
