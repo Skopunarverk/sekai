@@ -29,6 +29,7 @@ pub use field::{
     CellFillKind, FieldCatalog, FieldCatalogEntry, FieldPayloadRef, FieldValue, FieldView,
     FieldViewError,
 };
+pub(crate) use field_layers::AmplifiedFill;
 pub use field_layers::{
     classify_spherical_channel, prepare_edge_field, prepare_spherical_field_layers,
     prepare_vector_field, update_spherical_field_layers, FieldLayerError, FieldLayerRevisions,
@@ -57,6 +58,7 @@ pub use map_labels::{
     MapLabelCandidate, MapLabelFont, MapLabelStyle, MapLabelTarget, PlacedGlyph, PlacedMapLabel,
     PlacedMapLabels, PlacedTextLine, PreparedMapLabels, REGIONAL_LABEL_MIN_PX_PER_RAD,
 };
+pub(crate) use palette::LAKE_WATER_COLOR;
 pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,
     scalar_color, DisplayPrepareError, DisplayRangeMode, LinearRgba, PaletteId, PreparedCellField,
@@ -73,8 +75,9 @@ pub(crate) use palette::{
     mineral_backdrop_land_linear, mineral_backdrop_ocean_linear, mineral_category_rgb,
     mineral_category_shape, mineral_grade_marker_scale, mineral_province_swatch_linear,
     place_label_colors, sample_mineral_species_heatmap_linear, sample_mineral_species_heatmap_srgb,
-    terrain_water_color, MineralMarkerShape, ELEVATION_CONTOUR_LINEAR, FRONTIER_BORDER_LINEAR,
-    FROST_ISOLINE_LINEAR, MINERAL_BACKDROP_HEATMAP_ALPHA, MINERAL_BACKDROP_LAKE_LINEAR,
+    terrain_water_color, MineralMarkerShape, ELEVATION_CONTOUR_LEVELS_M, ELEVATION_CONTOUR_LINEAR,
+    ELEVATION_CONTOUR_WIDTH_PX, FRONTIER_BORDER_LINEAR, FROST_ISOLINE_LINEAR,
+    FROST_ISOLINE_WIDTH_PX, MINERAL_BACKDROP_HEATMAP_ALPHA, MINERAL_BACKDROP_LAKE_LINEAR,
     MINERAL_BACKDROP_MARKERS_ALPHA, MINERAL_DISPLAY_MIN_SUITABILITY, MINERAL_LABEL_FG_RGBA,
     MINERAL_LABEL_SHADOW_RGBA, MINERAL_LEGEND_STROKE_DARK_RGBA, MINERAL_LEGEND_STROKE_LIGHT_RGBA,
     MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA, MINERAL_MARKER_SHADOW_RGBA,
@@ -103,16 +106,15 @@ pub(crate) use river_selection::select_river_reaches;
 pub use spherical_camera::{
     GlobeCamera, MapCamera, MapScreenTransform, SphericalPresentationViewState, SphericalViewMode,
 };
-pub(crate) use spherical_mesh::encode_amplified_source;
+pub(crate) use spherical_mesh::{
+    encode_amplified_source, sample_amplified_triangle, AtlasDisplayCategories, AtlasDisplayVertex,
+    AtlasSeamSample, AtlasSiteSample,
+};
 pub use spherical_mesh::{
     project_amplified_map, project_unit_direction, river_width_vectors, AmplifiedMapVertex,
     AmplifiedSurfaceMesh, GlobeVertex, PreparedGlobeMesh, PreparedProjectedMap,
     ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment, RiverWidthVectors,
     SphericalMeshBudgets, SphericalMeshError,
-};
-#[cfg(test)]
-pub(crate) use spherical_mesh::{
-    AMPLIFIED_SOURCE_DRY_BASE, AMPLIFIED_SOURCE_LAKE, AMPLIFIED_SOURCE_OCEAN,
 };
 pub use spherical_picking::{
     intersect_unit_sphere, RayError, RaySphereHit, SphericalEntityLocator, SphericalPickingError,

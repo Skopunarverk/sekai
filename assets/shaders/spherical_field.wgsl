@@ -14,7 +14,11 @@ struct SphericalFrameUniform {
     fill_visible: u32,
     overlay_visible: u32,
     amplified_mode: u32,
-    _padding: u32,
+    hypsometric_len: u32,
+    hypsometric_inv_span: f32,
+    downscaled_category_mode: u32,
+    lapse_rate_c_per_m: f32,
+    atlas_lines: u32,
     // The camera-relative transform for rebased detail geometry (amplified
     // subdivision and rivers): identical scale columns, translation folded
     // with the rebase anchor in f64 on the CPU, so deep zooms stay crisp.
@@ -28,9 +32,47 @@ struct VertexOutput {
 
 struct AmplifiedOutput {
     @builtin(position) position: vec4<f32>,
-    // Flat interpolation reads the provoking vertex, so every subdivision
-    // triangle renders as one solid patch like the cell view's units.
+    // Formation retains the leaf's pre-lit, flat color. Atlas uses the
+    // interpolated bed, hillshade and two basin coverage masks.
     @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) source: vec2<u32>,
+    @location(2) terrain: vec4<f32>,
+    @location(3) @interpolate(flat) lake_surface_m: f32,
+    @location(4) thematic: vec2<f32>,
+    @location(5) @interpolate(flat) packed_categories: u32,
+}
+
+struct AmplifiedCompositeOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) source: vec2<u32>,
+    @location(1) terrain: vec4<f32>,
+    @location(2) @interpolate(flat) lake_surface_m: f32,
+    @location(3) annual_temp_c: f32,
+    @location(4) land: vec4<f32>,
+    @location(5) ocean: vec4<f32>,
+    @location(6) lake: vec4<f32>,
+}
+
+struct AmplifiedAttributes {
+    @location(1) color: vec4<f32>,
+    @location(2) dry_source: u32,
+    @location(3) owner_cell: u32,
+    @location(4) terrain: vec4<f32>,
+    @location(5) lake_and_precip: vec2<f32>,
+    @location(6) cells: vec3<u32>,
+    // Two source weights, the display bed's elevation delta, and the annual temperature.
+    @location(7) climate: vec4<f32>,
+    @location(8) packed_categories: u32,
+}
+
+struct SourceStencil {
+    cells: vec3<u32>,
+    weights: vec2<f32>,
+}
+
+struct SeamStencil {
+    source: SourceStencil,
+    fraction: f32,
 }
 
 struct OverlayOutput {
@@ -81,16 +123,26 @@ fn sample_palette(t: f32) -> vec4<f32> {
     return mix(fill_palette[lower], fill_palette[upper], scaled - f32(lower));
 }
 
+fn palette_range(offset: u32, len: u32, t: f32) -> vec4<f32> {
+    let scaled = clamp(t, 0.0, 1.0) * f32(len - 1u);
+    let lower = u32(floor(scaled));
+    let upper = min(lower + 1u, len - 1u);
+    return mix(fill_palette[offset + lower], fill_palette[offset + upper], scaled - f32(lower));
+}
+
+fn scalar_fill_color(value: f32) -> vec4<f32> {
+    let width = frame.display_max - frame.display_min;
+    var t = 0.5;
+    if width > 0.0 {
+        t = clamp((value - frame.display_min) / width, 0.0, 1.0);
+    }
+    return sample_palette(t);
+}
+
 fn decode_fill_color(cell: u32) -> vec4<f32> {
     let raw = fill_values[cell];
     if frame.field_kind == 0u {
-        let value = bitcast<f32>(raw);
-        let width = frame.display_max - frame.display_min;
-        var t = 0.5;
-        if width > 0.0 {
-            t = clamp((value - frame.display_min) / width, 0.0, 1.0);
-        }
-        return sample_palette(t);
+        return scalar_fill_color(bitcast<f32>(raw));
     }
     return fill_palette[raw % frame.palette_len];
 }
@@ -190,61 +242,251 @@ fn decode_amplified_composite(dry_source: u32, owner_cell: u32) -> vec4<f32> {
     return composite_colors[owner_cell * 4u + 1u];
 }
 
+fn source_weights(source: SourceStencil) -> vec3<f32> {
+    return vec3(source.weights, 1.0 - source.weights.x - source.weights.y);
+}
+
+fn source_scalar(source: SourceStencil) -> f32 {
+    return dot(source_weights(source), vec3(
+        bitcast<f32>(fill_values[source.cells.x]),
+        bitcast<f32>(fill_values[source.cells.y]),
+        bitcast<f32>(fill_values[source.cells.z]),
+    ));
+}
+
+fn no_seam() -> SeamStencil {
+    return SeamStencil(SourceStencil(vec3(0u), vec2(0.0)), 0.0);
+}
+
+fn amplified_vertex(position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamStencil) -> AmplifiedOutput {
+    var output: AmplifiedOutput;
+    output.position = frame.detail_transform * position;
+    output.color = attrs.color;
+    output.source = vec2(attrs.dry_source, attrs.owner_cell);
+    output.terrain = attrs.terrain;
+    output.lake_surface_m = attrs.lake_and_precip.x;
+    var scalar = 0.0;
+    if attrs.terrain.y != 0.0 && frame.downscaled_category_mode == 1u {
+        scalar = attrs.lake_and_precip.y;
+    } else if attrs.terrain.y != 0.0 && frame.field_kind == 0u && frame.amplified_mode != 1u {
+        scalar = source_scalar(SourceStencil(attrs.cells, attrs.climate.xy));
+        if seam.fraction > 0.0 {
+            scalar = mix(scalar, source_scalar(seam.source), seam.fraction);
+        }
+        scalar += frame.lapse_rate_c_per_m * attrs.climate.z;
+    }
+    output.thematic = vec2(scalar, attrs.climate.w);
+    output.packed_categories = attrs.packed_categories;
+    return output;
+}
+
 @vertex
 fn vs_map_amplified(
     @location(0) position: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
+    attrs: AmplifiedAttributes,
+    @location(9) seam_cells: vec3<u32>,
+    @location(10) seam_weights: vec3<f32>,
 ) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = leaf_color(color, dry_source, owner_cell);
-    return output;
+    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z);
+    return amplified_vertex(vec4<f32>(position, 0.0, 1.0), attrs, seam);
 }
 
 @vertex
 fn vs_globe_amplified(
     @location(0) position: vec3<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
+    attrs: AmplifiedAttributes,
 ) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 1.0);
-    output.color = leaf_color(color, dry_source, owner_cell);
+    return amplified_vertex(vec4<f32>(position, 1.0), attrs, no_seam());
+}
+
+fn premultiply(color: vec4<f32>) -> vec4<f32> {
+    return vec4(color.rgb * color.a, color.a);
+}
+
+fn unpremultiply(color: vec4<f32>) -> vec4<f32> {
+    if color.a > 0.0 {
+        return vec4(color.rgb / color.a, color.a);
+    }
+    return vec4(0.0);
+}
+
+fn source_composite(source: SourceStencil, slot: u32) -> vec4<f32> {
+    let indices = source.cells * 4u + vec3(slot);
+    let weights = source_weights(source);
+    return premultiply(composite_colors[indices.x]) * weights.x
+        + premultiply(composite_colors[indices.y]) * weights.y
+        + premultiply(composite_colors[indices.z]) * weights.z;
+}
+
+fn blended_composite(source: SourceStencil, seam: SeamStencil, slot: u32) -> vec4<f32> {
+    let color = source_composite(source, slot);
+    if seam.fraction > 0.0 {
+        return mix(color, source_composite(seam.source, slot), seam.fraction);
+    }
+    return color;
+}
+
+fn amplified_composite_vertex(
+    position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamStencil,
+) -> AmplifiedCompositeOutput {
+    var output: AmplifiedCompositeOutput;
+    output.position = frame.detail_transform * position;
+    output.source = vec2(attrs.dry_source, attrs.owner_cell);
+    output.terrain = attrs.terrain;
+    output.lake_surface_m = attrs.lake_and_precip.x;
+    output.annual_temp_c = attrs.climate.w;
+    if attrs.terrain.y != 0.0 {
+        let source = SourceStencil(attrs.cells, attrs.climate.xy);
+        output.land = blended_composite(source, seam, 0u);
+        output.ocean = blended_composite(source, seam, 1u);
+        output.lake = blended_composite(source, seam, 2u);
+    }
     return output;
 }
 
 @vertex
 fn vs_map_amplified_composite(
     @location(0) position: vec2<f32>,
-    @location(1) _color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
-) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = decode_amplified_composite(dry_source, owner_cell);
-    return output;
+    attrs: AmplifiedAttributes,
+    @location(9) seam_cells: vec3<u32>,
+    @location(10) seam_weights: vec3<f32>,
+) -> AmplifiedCompositeOutput {
+    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z);
+    return amplified_composite_vertex(vec4<f32>(position, 0.0, 1.0), attrs, seam);
 }
 
 @vertex
 fn vs_globe_amplified_composite(
     @location(0) position: vec3<f32>,
-    @location(1) _color: vec4<f32>,
-    @location(2) dry_source: u32,
-    @location(3) owner_cell: u32,
-) -> AmplifiedOutput {
-    var output: AmplifiedOutput;
-    output.position = frame.detail_transform * vec4<f32>(position, 1.0);
-    output.color = decode_amplified_composite(dry_source, owner_cell);
-    return output;
+    attrs: AmplifiedAttributes,
+) -> AmplifiedCompositeOutput {
+    return amplified_composite_vertex(vec4<f32>(position, 1.0), attrs, no_seam());
+}
+
+// Edge widths come from raster derivatives. A locally constant plane or mask
+// keeps the strict point rule used by the inspector.
+fn edge_coverage(signed_distance: f32, width: f32) -> f32 {
+    if width == 0.0 {
+        return select(0.0, 1.0, signed_distance > 0.0);
+    }
+    return smoothstep(-0.5 * width, 0.5 * width, signed_distance);
+}
+
+fn water_coverage(terrain: vec4<f32>, widths: vec4<f32>, lake_surface_m: f32) -> vec2<f32> {
+    let bed_m = terrain.x;
+    let marine = edge_coverage(terrain.z - 0.5, widths.z);
+    let lake = edge_coverage(terrain.w - 0.5, widths.w);
+    return vec2(
+        min(marine, edge_coverage(-bed_m, widths.x)),
+        min(lake, edge_coverage(lake_surface_m - bed_m, widths.x)),
+    );
+}
+
+fn contour_coverage(distance: f32, derivative: f32, width_px: f32) -> f32 {
+    if derivative == 0.0 {
+        return 0.0;
+    }
+    let half_width = 0.5 * width_px;
+    return 1.0 - smoothstep(max(0.0, half_width - 0.5), half_width + 0.5, abs(distance) / derivative);
+}
+
+fn over_premultiplied(bottom: vec4<f32>, top: vec4<f32>, coverage: f32) -> vec4<f32> {
+    return premultiply(top) * coverage + bottom * (1.0 - top.a * coverage);
+}
+
+fn atlas_isolines(
+    base: vec4<f32>, bed_m: f32, annual_temp_c: f32, widths: vec2<f32>, dry: f32,
+) -> vec4<f32> {
+    let swatches = frame.diagnostic_error_index + 1u + frame.hypsometric_len;
+    var color = base;
+    if (frame.atlas_lines & 1u) != 0u {
+        let style = fill_palette[swatches + 4u];
+        let contour = max(
+            contour_coverage(bed_m - style.x, widths.x, style.z),
+            contour_coverage(bed_m - style.y, widths.x, style.z),
+        );
+        color = over_premultiplied(color, fill_palette[swatches + 1u], contour * dry);
+        if (frame.atlas_lines & 2u) != 0u {
+            let frost = contour_coverage(annual_temp_c, widths.y, style.w);
+            color = over_premultiplied(color, fill_palette[swatches + 2u], frost);
+        }
+    }
+    return color;
+}
+
+// Same temperature-fastest binning and nibble order as world::natural::biome.
+fn whittaker_lut(temp_c: f32, precip_mm: f32, offset: u32) -> u32 {
+    let fraction = clamp(vec2((temp_c + 15.0) / 50.0, precip_mm / 4500.0), vec2(0.0), vec2(1.0));
+    let bins = min(vec2<u32>(fraction * 128.0), vec2(127u));
+    let index = bins.y * 128u + bins.x;
+    let word = u32(fill_palette[offset + index / 16u][(index / 4u) % 4u]);
+    return (word >> (4u * (index % 4u))) & 15u;
 }
 
 @fragment
 fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
-    return input.color;
+    let widths = fwidth(input.terrain);
+    let temp_width = fwidth(input.thematic.y);
+    let wet = water_coverage(input.terrain, widths, input.lake_surface_m);
+    let hillshade = input.terrain.y;
+    if hillshade == 0.0 {
+        return leaf_color(input.color, input.source.x, input.source.y);
+    }
+    let radius_t = 0.5 + input.terrain.x * frame.hypsometric_inv_span;
+    let offset = frame.diagnostic_error_index + 1u;
+    let len = frame.hypsometric_len;
+    let ocean_max = 0.5 - 1.0 / f32(len - 1u);
+    var ocean = palette_range(offset, len, min(radius_t, ocean_max));
+    var land = palette_range(offset, len, max(radius_t, 0.5));
+    var lake = fill_palette[offset + len];
+    var shade = hillshade;
+    if frame.amplified_mode == 2u {
+        if frame.field_kind == 0u {
+            land = scalar_fill_color(input.thematic.x);
+        } else if frame.downscaled_category_mode == 1u {
+            let category = whittaker_lut(input.thematic.y, input.thematic.x, offset + len + 5u);
+            land = fill_palette[category % frame.palette_len];
+        } else if frame.downscaled_category_mode == 2u {
+            let category = input.packed_categories >> 8u;
+            land = fill_palette[category % frame.palette_len];
+        } else {
+            land = decode_fill_color(input.source.y);
+        }
+        shade = mix(1.0, hillshade, 0.35);
+    } else if frame.amplified_mode == 3u {
+        ocean = scalar_fill_color(input.thematic.x);
+    } else if frame.amplified_mode == 4u {
+        land = scalar_fill_color(input.thematic.x);
+        ocean = land;
+        lake = land;
+        shade = mix(1.0, hillshade, 0.35);
+    }
+    let dry = (1.0 - wet.x) * (1.0 - wet.y);
+    let shaded = vec4(land.rgb * shade, land.a);
+    var color = premultiply(mix(mix(shaded, lake, wet.y), ocean, wet.x));
+    if frame.amplified_mode == 4u && (frame.atlas_lines & 4u) != 0u {
+        let shore = 4.0 * max(wet.x * (1.0 - wet.x), wet.y * (1.0 - wet.y));
+        color = over_premultiplied(color, fill_palette[offset + len + 3u], shore);
+    }
+    return unpremultiply(atlas_isolines(color, input.terrain.x, input.thematic.y,
+        vec2(widths.x, temp_width), dry));
+}
+
+@fragment
+fn fs_amplified_composite(input: AmplifiedCompositeOutput) -> @location(0) vec4<f32> {
+    let widths = fwidth(input.terrain);
+    let temp_width = fwidth(input.annual_temp_c);
+    let wet = water_coverage(input.terrain, widths, input.lake_surface_m);
+    if input.terrain.y == 0.0 {
+        return decode_amplified_composite(input.source.x, input.source.y);
+    }
+    var color = mix(mix(input.land, input.lake, wet.y), input.ocean, wet.x);
+    if frame.amplified_mode == 0u {
+        let dry = (1.0 - wet.x) * (1.0 - wet.y);
+        color = atlas_isolines(color, input.terrain.x, input.annual_temp_c,
+            vec2(widths.x, temp_width), dry);
+    }
+    return unpremultiply(color);
 }
 
 fn clipped_overlay(color: vec4<f32>, kind: u32) -> OverlayOutput {
@@ -423,29 +665,27 @@ fn vs_globe_overlay(
     return globe_overlay_from_clip(start_clip, end_clip, width, color, kind, vertex);
 }
 
-// Rivers ride the overlay expansion but through the camera-relative
-// detail transform: their instances are rebased with the amplified mesh
-// so the polylines stay put on the terrain at deep zoom.
+// River instances are rebased with the amplified mesh. The physical channel
+// width sets the capsule radius whenever it exceeds the raster floor.
 @vertex
 fn vs_map_river(
     @location(0) start: vec2<f32>,
     @location(1) end: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) width: f32,
-    @location(4) kind: u32,
+    @location(4) _kind: u32,
     @location(5) width_vector: vec2<f32>,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> CapsuleOutput {
     let start_clip = frame.detail_transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.detail_transform * vec4<f32>(end, 0.0, 1.0);
     let vector_clip = frame.detail_transform * vec4<f32>(width_vector, 0.0, 0.0);
     let physical_width = projected_vector_width_pixels((start_clip + end_clip) * 0.5, vector_clip);
-    return expanded_overlay_vertex(
+    return expanded_capsule_vertex(
         start_clip,
         end_clip,
         max(width, physical_width),
         color,
-        kind,
         vertex,
     );
 }
@@ -455,42 +695,28 @@ fn vs_globe_river(
     @location(0) start: vec3<f32>,
     @location(1) width: f32,
     @location(2) end_or_direction: vec3<f32>,
-    @location(3) arrow_length: f32,
+    @location(3) _arrow_length: f32,
     @location(4) color: vec4<f32>,
-    @location(5) kind: u32,
+    @location(5) _kind: u32,
     @location(6) width_vector: vec3<f32>,
     @builtin(vertex_index) vertex: u32,
-) -> OverlayOutput {
+) -> CapsuleOutput {
     let start_clip = frame.detail_transform * vec4<f32>(start, 1.0);
     let end_clip = frame.detail_transform * vec4<f32>(end_or_direction, 1.0);
     let vector_clip = frame.detail_transform * vec4<f32>(width_vector, 0.0);
     let physical_width = projected_vector_width_pixels((start_clip + end_clip) * 0.5, vector_clip);
-    return globe_overlay_from_clip(
+    return globe_capsule_vertex(
         start_clip,
         end_clip,
         max(width, physical_width),
         color,
-        kind,
         vertex,
     );
 }
 
-// River polylines share the overlay expansion but ignore the overlay
-// visibility switch and the vector animation: they belong to the terrain
-// presentation itself.
 @fragment
-fn fs_river(input: OverlayOutput) -> @location(0) vec4<f32> {
-    if frame.globe_silhouette_clip != 0u {
-        let radius = vec2<f32>(
-            length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
-            length(vec3<f32>(frame.transform[0].y, frame.transform[1].y, frame.transform[2].y)),
-        );
-        let normalized = input.local_ndc / radius;
-        if dot(normalized, normalized) > 1.0 {
-            discard;
-        }
-    }
-    return input.color;
+fn fs_river(input: CapsuleOutput) -> @location(0) vec4<f32> {
+    return capsule_color(input);
 }
 
 @fragment
@@ -619,6 +845,13 @@ fn vs_globe_marker(
 
 @fragment
 fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
+    // Evaluate screen-space derivatives in uniform control flow before any
+    // per-fragment branch or discard (required by WebGPU / WGSL uniformity).
+    let dist = abs(input.uv.x) + abs(input.uv.y);
+    let diamond_aa = max(fwidth(dist), 0.04);
+    let r = length(input.uv);
+    let aa = max(fwidth(r), 0.04);
+
     if frame.globe_silhouette_clip != 0u {
         let radius = vec2<f32>(
             length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
@@ -631,22 +864,18 @@ fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
     }
     if input.shape == 0u {
         // Shape 0: mountain-pass flat diamond (M1), minimalist hairline rim.
-        let dist = abs(input.uv.x) + abs(input.uv.y);
         if dist > 1.0 {
             discard;
         }
-        let aa = max(fwidth(dist), 0.06);
-        let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
-        let border_mix = smoothstep(0.76 - aa, 0.76 + aa, dist);
+        let edge_alpha = 1.0 - smoothstep(1.0 - diamond_aa, 1.0, dist);
+        let border_mix = smoothstep(0.76 - diamond_aa, 0.76 + diamond_aa, dist);
         let base_color = mix(input.fill_color, input.outline_color, border_mix);
         return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
     }
 
-    let r = length(input.uv);
     if r > 1.0 {
         discard;
     }
-    let aa = max(fwidth(r), 0.06);
     let outer_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, r);
 
     if input.shape == 1u {
@@ -696,7 +925,7 @@ fn view_px_per_rad() -> f32 {
     return abs(frame.transform[0].x) * frame.viewport_pixels.x * 0.5;
 }
 
-struct RoadOutput {
+struct CapsuleOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) local_ndc: vec2<f32>,
@@ -707,8 +936,8 @@ struct RoadOutput {
     @location(6) @interpolate(flat) dash_style: u32,
 }
 
-fn clipped_road(color: vec4<f32>) -> RoadOutput {
-    var output: RoadOutput;
+fn clipped_capsule(color: vec4<f32>) -> CapsuleOutput {
+    var output: CapsuleOutput;
     output.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     output.color = color;
     output.local_ndc = vec2<f32>(0.0);
@@ -728,8 +957,8 @@ fn expanded_road_vertex(
     lod_tier: u32,
     arc_start_rad: f32,
     vertex: u32,
-) -> RoadOutput {
-    // Presentation-only zoom LOD (synced with CPU picking gates):
+) -> CapsuleOutput {
+    // Presentation-only zoom LOD (synced with CPU picking gates & ROAD_LOCAL_FADE_START_PX_PER_RAD):
     //   0/1 (Trunk):    always visible, widens from 1.00x -> 1.42x on zoom
     //   2   (Regional): subordinate (0.46) at global scale -> full opacity by ~2x zoom
     //   3   (Local):    culled below 340 px/rad (~1.8x), fades in smoothly across 340..560
@@ -772,17 +1001,25 @@ fn expanded_road_vertex(
         dash_style = 4u;
     }
     if lod_alpha <= 0.001 {
-        return clipped_road(base_color);
+        return clipped_capsule(base_color);
     }
     let color = vec4<f32>(base_color.rgb, base_color.a * lod_alpha);
     let width = base_width * width_scale;
+    if frame.globe_silhouette_clip != 0u {
+        return globe_capsule_vertex(start, end, width, color, vertex);
+    }
+    return expanded_capsule_vertex(start, end, width, color, vertex);
+}
 
+fn expanded_capsule_vertex(
+    start: vec4<f32>, end: vec4<f32>, width: f32, color: vec4<f32>, vertex: u32,
+) -> CapsuleOutput {
     let start_ndc = start.xy / start.w;
     let end_ndc = end.xy / end.w;
     let delta_pixels = (end_ndc - start_ndc) * frame.viewport_pixels * 0.5;
     let pixel_length = length(delta_pixels);
     if pixel_length <= 0.0001 {
-        return clipped_road(color);
+        return clipped_capsule(color);
     }
     let direction_pixels = delta_pixels / pixel_length;
     let perpendicular_pixels = vec2<f32>(-direction_pixels.y, direction_pixels.x);
@@ -799,7 +1036,7 @@ fn expanded_road_vertex(
     let center = mix(start_ndc, end_ndc, along) + cap_ndc * end_sign;
     let ndc = center + perpendicular_ndc * side;
     let clip = mix(start, end, along);
-    var output: RoadOutput;
+    var output: CapsuleOutput;
     output.position = vec4<f32>(ndc * clip.w, clip.z, clip.w);
     output.color = color;
     output.local_ndc = ndc;
@@ -820,7 +1057,7 @@ fn vs_map_road(
     @location(4) lod_tier: u32,
     @location(5) arc_meta: vec2<f32>,
     @builtin(vertex_index) vertex: u32,
-) -> RoadOutput {
+) -> CapsuleOutput {
     let start_clip = frame.transform * vec4<f32>(start, 0.0, 1.0);
     let end_clip = frame.transform * vec4<f32>(end, 0.0, 1.0);
     return expanded_road_vertex(start_clip, end_clip, width, color, lod_tier, arc_meta.x, vertex);
@@ -835,7 +1072,7 @@ fn vs_globe_road(
     @location(4) color: vec4<f32>,
     @location(5) lod_tier: u32,
     @builtin(vertex_index) vertex: u32,
-) -> RoadOutput {
+) -> CapsuleOutput {
     var start_clip = frame.transform * vec4<f32>(start, 1.0);
     var end_clip = frame.transform * vec4<f32>(end, 1.0);
     let start_horizon = start_clip.w * 0.5;
@@ -843,7 +1080,7 @@ fn vs_globe_road(
     let start_front = start_clip.z >= start_horizon;
     let end_front = end_clip.z >= end_horizon;
     if !start_front && !end_front {
-        return clipped_road(color);
+        return clipped_capsule(color);
     }
     if start_front != end_front {
         let start_depth = start_clip.z - start_horizon;
@@ -867,8 +1104,38 @@ fn vs_globe_road(
     );
 }
 
+fn globe_capsule_vertex(
+    start: vec4<f32>, end: vec4<f32>, width: f32, color: vec4<f32>, vertex: u32,
+) -> CapsuleOutput {
+    var start_clip = start;
+    var end_clip = end;
+    let start_horizon = start_clip.w * 0.5;
+    let end_horizon = end_clip.w * 0.5;
+    let start_front = start_clip.z >= start_horizon;
+    let end_front = end_clip.z >= end_horizon;
+    if !start_front && !end_front {
+        return clipped_capsule(color);
+    }
+    if start_front != end_front {
+        let start_depth = start_clip.z - start_horizon;
+        let end_depth = end_clip.z - end_horizon;
+        let crossing = clamp(start_depth / (start_depth - end_depth), 0.0, 1.0);
+        let clipped = mix(start_clip, end_clip, crossing);
+        if !start_front {
+            start_clip = clipped;
+        } else {
+            end_clip = clipped;
+        }
+    }
+    return expanded_capsule_vertex(start_clip, end_clip, width, color, vertex);
+}
+
 @fragment
-fn fs_road(input: RoadOutput) -> @location(0) vec4<f32> {
+fn fs_road(input: CapsuleOutput) -> @location(0) vec4<f32> {
+    return capsule_color(input);
+}
+
+fn capsule_color(input: CapsuleOutput) -> vec4<f32> {
     if frame.globe_silhouette_clip != 0u {
         let radius = vec2<f32>(
             length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),

@@ -48,6 +48,37 @@ impl LakeMap {
         self.face_roots.len()
     }
 
+    /// Whether the face's reachability tree contains this lake.
+    pub(crate) fn face_contains_lake(&self, face: usize, lake: usize) -> bool {
+        self.find_face_lake(face, |id| id == lake).is_some()
+    }
+
+    /// Visits wet leaves until one matches. A dry root takes constant time.
+    pub(crate) fn find_face_lake(
+        &self,
+        face: usize,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        fn find(
+            nodes: &[u32],
+            entry: u32,
+            matches: &mut impl FnMut(usize) -> bool,
+        ) -> Option<usize> {
+            if entry == NO_LAKE {
+                return None;
+            }
+            if entry & LEAF_BIT != 0 {
+                let lake = (entry & !LEAF_BIT) as usize;
+                return matches(lake).then_some(lake);
+            }
+            let start = entry as usize;
+            nodes[start..start + 4]
+                .iter()
+                .find_map(|&child| find(nodes, child, matches))
+        }
+        find(&self.nodes, self.face_roots[face], &mut matches)
+    }
+
     /// Remaps leaf lake IDs through `remap`, clearing pruned lakes (`None`) to `NO_LAKE`
     /// and collapsing internal nodes whose children all became empty.
     pub(crate) fn remap_lakes(&mut self, remap: &[Option<usize>]) {

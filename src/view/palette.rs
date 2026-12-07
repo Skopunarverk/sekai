@@ -81,6 +81,9 @@ pub(crate) const SITE_REQUESTED_FOOTPRINT_SRGB: [u8; 3] = [255, 255, 255];
 pub const FROST_ISOLINE_LINEAR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
 /// Linear-space color for 1,500 m / 3,000 m highland elevation contours (subtle warm sepia).
 pub const ELEVATION_CONTOUR_LINEAR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
+pub(crate) const FROST_ISOLINE_WIDTH_PX: f32 = 1.75;
+pub(crate) const ELEVATION_CONTOUR_WIDTH_PX: f32 = 1.05;
+pub(crate) const ELEVATION_CONTOUR_LEVELS_M: [f32; 2] = [1_500.0, 3_000.0];
 
 /// Linear-space fill color for M1 mountain-pass flat diamond markers (neutral warm stone).
 pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.76, 0.72, 0.64, 0.92];
@@ -1105,7 +1108,8 @@ const LAND_OCEAN: [LinearRgba; 2] = [
 
 /// Published lakes are drawn lighter than the ocean so inland water reads as
 /// its own hydrology class, the usual atlas distinction between lakes and sea.
-const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.162, 0.292, 0.392, 1.0);
+/// Inland waters share one swatch across the cell and continuous-bed renderers.
+pub(crate) const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.162, 0.292, 0.392, 1.0);
 
 /// Linear-light color for an informational diagnostic.
 pub const DIAGNOSTIC_INFO_COLOR: LinearRgba = LinearRgba::new(0.130, 0.430, 0.720, 1.0);

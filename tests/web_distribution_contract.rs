@@ -105,3 +105,96 @@ fn page_recovers_from_hard_reload_when_worker_is_already_active() {
         "hard-reload recovery must be guarded by sessionStorage to prevent reload loops"
     );
 }
+
+#[test]
+fn pages_workflow_and_manifest_stay_host_agnostic() {
+    let workflow = workspace_file(".github/workflows/pages.yml");
+    let manifest = workspace_file("assets/manifest.json");
+
+    assert!(
+        workflow.contains("--public-url \"./\""),
+        "Pages build must emit relative asset URLs so repo renames or custom domains do not break asset and Service Worker loading"
+    );
+    assert!(
+        !workflow.contains("github.io"),
+        "Pages workflow must not bake an absolute github.io origin into dist/index.html"
+    );
+    assert!(
+        workflow.contains("workflow_dispatch:"),
+        "Pages workflow should allow manual redeployment without an empty push"
+    );
+    assert!(
+        manifest.contains("\"id\": \"./index.html\""),
+        "PWA manifest id must stay relative to the deployment subpath"
+    );
+    assert!(
+        manifest.contains("\"start_url\": \"./index.html\""),
+        "PWA manifest start_url must stay relative to the deployment subpath"
+    );
+}
+
+#[test]
+fn wgsl_derivative_calls_stay_in_uniform_control_flow() {
+    let shader = workspace_file("assets/shaders/spherical_field.wgsl");
+    let derivative_builtins = [
+        "fwidth(",
+        "dpdx(",
+        "dpdy(",
+        "dpdxCoarse(",
+        "dpdyCoarse(",
+        "dpdxFine(",
+        "dpdyFine(",
+    ];
+
+    let mut in_fn = false;
+    let mut fn_name = String::new();
+    let mut brace_depth: usize = 0;
+    let mut saw_branch_or_exit = false;
+
+    for (index, raw_line) in shader.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+
+        if !in_fn {
+            let Some(rest) = line.strip_prefix("fn ") else {
+                continue;
+            };
+            fn_name = rest
+                .split('(')
+                .next()
+                .unwrap_or("unknown")
+                .trim()
+                .to_owned();
+            in_fn = true;
+            brace_depth = 0;
+            saw_branch_or_exit = false;
+        }
+
+        let opens = line.chars().filter(|&ch| ch == '{').count();
+        let closes = line.chars().filter(|&ch| ch == '}').count();
+
+        if let Some(builtin) = derivative_builtins.iter().find(|&&b| line.contains(b)) {
+            assert!(
+                brace_depth == 1 && !saw_branch_or_exit,
+                "WGSL derivative `{builtin}` in `{fn_name}` at line {line_number} must stay at \
+                 top-level uniform control flow before any branch, discard, or return (Chrome \
+                 WebGPU / Tint rejects non-uniform derivatives that native naga allows)"
+            );
+        }
+
+        if brace_depth >= 1
+            && (line.starts_with("if ")
+                || line.starts_with("switch ")
+                || line.contains("discard;")
+                || line.starts_with("return ")
+                || line == "return;")
+        {
+            saw_branch_or_exit = true;
+        }
+
+        brace_depth = brace_depth + opens - closes;
+        if brace_depth == 0 && (opens > 0 || closes > 0) {
+            in_fn = false;
+        }
+    }
+}

@@ -1,10 +1,7 @@
 //! Zoom-driven hierarchical subdivision display (plan M2 Task 3).
 //!
-//! The visible surface is a mosaic of T1 v2 hierarchical primitives: every
-//! leaf triangle is one data atom rendered as one solid patch whose color
-//! uses its fine-shoreline water class (T1 v2.2 §5.1) and the land
-//! hypsometric palette, carried by a dedicated provoking vertex and
-//! flat-interpolated on the GPU.
+//! Atlas interpolates its display bed and shaded relief over each leaf. Formation
+//! carries its existing point reading on the leaf's provoking vertex.
 //!
 //! A *selection* replaces the M1 uniform global depth (Ulrich 2002 chunked
 //! LOD) on a physical ladder: levels halve the spec §5 primitive edge from
@@ -26,7 +23,9 @@
 //! Edge midpoints depend symmetrically on their two endpoint directions
 //! only, so shared borders stay crack-free across batches and cells.
 
-use super::atlas_detail::{leaf_center, DetailEvaluator, DetailReading as DerivedReading};
+#[cfg(test)]
+use super::atlas_detail::leaf_center;
+use super::atlas_detail::{DetailEvaluator, DetailReading as DerivedReading};
 #[cfg(test)]
 use crate::generators::natural::HierarchicalEvaluator;
 use std::collections::hash_map::DefaultHasher;
@@ -38,10 +37,11 @@ use crate::generators::natural::{
     HierarchicalPath, LocatedPrimitive, HIERARCHICAL_PATH_DEPTH_MAX,
 };
 use crate::view::{
-    project_unit_direction, AmplifiedSurfaceMesh, GlobeCamera, MapScreenTransform, ProjectionPoint,
+    project_unit_direction, sample_amplified_triangle, AmplifiedSurfaceMesh,
+    AtlasDisplayCategories, AtlasDisplayVertex, GlobeCamera, MapScreenTransform, ProjectionPoint,
     RiverPolylineSegment, SphericalPresentationViewState, SphericalProjection, SphericalViewMode,
 };
-use crate::world::spatial::UnitVector3;
+use crate::world::spatial::{cross, dot, UnitVector3};
 use crate::world::CellId;
 
 /// The physical primitive ladder floor (user calibration, 2026-08-20):
@@ -51,9 +51,8 @@ use crate::world::CellId;
 /// atoms become plainly visible instead of chasing the pixel grid.
 const MIN_PRIMITIVE_EDGE_M: f64 = 10.0;
 /// How many primitives span the viewport at every mid-zoom level (the
-/// physical zoom↔level link: one level per zoom octave). On common
-/// canvases this keeps units in the visible 8–17 px band.
-const UNITS_ACROSS_VIEW: f64 = 96.0;
+/// physical zoom-to-level link: one level per zoom octave).
+const UNITS_ACROSS_VIEW: f64 = 128.0;
 /// Viewport leaf budget bounding every selection (chunked-LOD budget
 /// discipline; the M1 Task 4R budget carried forward).
 const VIEW_LEAF_BUDGET: usize = 5_000_000;
@@ -138,9 +137,29 @@ pub(super) struct DetailSelection {
 
 impl DetailSelection {
     /// Moves the exact installed batch coverage alongside its mesh, without copying it.
-    pub(super) fn into_pick_batches(self) -> Vec<DetailBatch> {
-        self.batches
+    pub(super) fn into_pick_batches(self) -> Vec<DetailPickBatch> {
+        index_pick_batches(self.batches)
     }
+}
+
+/// Maps the selection's depth-first leaf order into the installed index buffer.
+pub(super) struct DetailPickBatch {
+    batch: DetailBatch,
+    first_leaf: usize,
+}
+
+fn index_pick_batches(batches: impl IntoIterator<Item = DetailBatch>) -> Vec<DetailPickBatch> {
+    batches
+        .into_iter()
+        .scan(0, |first_leaf, batch| {
+            let indexed = DetailPickBatch {
+                batch,
+                first_leaf: *first_leaf,
+            };
+            *first_leaf += batch.leaves();
+            Some(indexed)
+        })
+        .collect()
 }
 
 /// Reads the leaf a selection draws under `direction` (LOD-1 spec §3.5
@@ -148,8 +167,9 @@ impl DetailSelection {
 /// subtrees that may become visible before the next asynchronous mesh arrives.
 pub(super) fn picked_reading(
     context: &AmplifiedDetailContext,
-    batches: &[DetailBatch],
+    (batches, mesh): (&[DetailPickBatch], &AmplifiedSurfaceMesh),
     direction: UnitVector3,
+    view: SphericalPresentationViewState,
 ) -> Option<(u8, DerivedReading)> {
     let LocatedPrimitive::Triangle { cell, sector, path } = context
         .evaluator
@@ -159,10 +179,12 @@ pub(super) fn picked_reading(
     };
     // Selection emits cells, sectors and child prefixes in lexicographic order.
     // The last prefix at or before this path is its unique covering batch.
-    let end = batches.partition_point(|batch| {
+    let end = batches.partition_point(|entry| {
+        let batch = entry.batch;
         (batch.cell, batch.sector, batch.prefix.steps()) <= (cell.raw(), sector, path.steps())
     });
-    let batch = batches.get(end.checked_sub(1)?)?;
+    let entry = batches.get(end.checked_sub(1)?)?;
+    let batch = entry.batch;
     if batch.cell != cell.raw()
         || batch.sector != sector
         || !path.steps().starts_with(batch.prefix.steps())
@@ -170,7 +192,57 @@ pub(super) fn picked_reading(
         return None;
     }
     let level = batch.leaf_level();
-    Some((level, context.evaluator.read(direction, level)))
+    match &context.evaluator {
+        DetailEvaluator::Formation(evaluator) => {
+            Some((level, evaluator.read(direction, level).into()))
+        }
+        DetailEvaluator::Atlas { document, .. } => {
+            let start = batch.prefix.steps().len();
+            let end = start + usize::from(batch.extra);
+            let offset = path.steps()[start..end]
+                .iter()
+                .fold(0, |leaf, step| 4 * leaf + usize::from(*step));
+            if let Some(sample) =
+                sample_amplified_triangle(mesh, entry.first_leaf + offset, view, direction)
+            {
+                return Some((level, DerivedReading::from_display_bed(cell, sample)));
+            }
+            // Projection bends spherical sides while the raster connects their
+            // vertices with straight lines. Resolve picks in that narrow gap
+            // against the installed triangles on either side of the boundary.
+            let surface = document.surface();
+            let neighbors = surface.cells()[cell.raw() as usize]
+                .boundary_edges
+                .iter()
+                .map(|edge| {
+                    let [a, b] = surface.edges()[edge.raw() as usize].cells;
+                    if a == cell {
+                        b
+                    } else {
+                        a
+                    }
+                });
+            std::iter::once(cell)
+                .chain(neighbors)
+                .find_map(|candidate| {
+                    let first = batches.partition_point(|e| e.batch.cell < candidate.raw());
+                    batches[first..]
+                        .iter()
+                        .take_while(|e| e.batch.cell == candidate.raw())
+                        .find_map(|entry| {
+                            let leaves = entry.first_leaf..entry.first_leaf + entry.batch.leaves();
+                            leaves.into_iter().find_map(|triangle| {
+                                let sample =
+                                    sample_amplified_triangle(mesh, triangle, view, direction)?;
+                                Some((
+                                    entry.batch.leaf_level(),
+                                    DerivedReading::from_display_bed(candidate, sample),
+                                ))
+                            })
+                        })
+                })
+        }
+    }
 }
 
 fn finish_selection(
@@ -808,6 +880,7 @@ struct CachedBatch {
     colors: Vec<[u8; 4]>,
     dry_sources: Vec<u32>,
     owner_cells: Vec<u32>,
+    atlas: Vec<AtlasDisplayVertex>,
     indices: Vec<u32>,
     leaves: u32,
     last_used: u64,
@@ -870,10 +943,19 @@ pub(super) fn build_detail_mesh(
         cache.cached_leaves += built.leaves as usize;
         cache.entries.insert(*batch, built);
     }
-    let mut directions = Vec::with_capacity(selection.leaves * 2);
-    let mut colors = Vec::with_capacity(selection.leaves * 2);
-    let mut dry_sources = Vec::with_capacity(selection.leaves * 2);
-    let mut owner_cells = Vec::with_capacity(selection.leaves * 2);
+    let vertex_count = selection
+        .batches
+        .iter()
+        .map(|batch| cache.entries[batch].directions.len())
+        .sum();
+    let mut directions = Vec::with_capacity(vertex_count);
+    let mut colors = Vec::with_capacity(vertex_count);
+    let mut dry_sources = Vec::with_capacity(vertex_count);
+    let mut owner_cells = Vec::with_capacity(vertex_count);
+    let mut atlas = match context.evaluator {
+        DetailEvaluator::Atlas { .. } => Vec::with_capacity(vertex_count),
+        DetailEvaluator::Formation(_) => Vec::new(),
+    };
     let mut indices = Vec::with_capacity(selection.leaves * TRIANGLE_CORNERS);
     for batch in &selection.batches {
         let entry = cache
@@ -886,10 +968,18 @@ pub(super) fn build_detail_mesh(
         colors.extend_from_slice(&entry.colors);
         dry_sources.extend_from_slice(&entry.dry_sources);
         owner_cells.extend_from_slice(&entry.owner_cells);
+        atlas.extend_from_slice(&entry.atlas);
         indices.extend(entry.indices.iter().map(|&index| base + index));
     }
     cache.evict_unused();
-    AmplifiedSurfaceMesh::with_sources(directions, colors, indices, dry_sources, owner_cells).ok()
+    AmplifiedSurfaceMesh::with_sources(
+        directions,
+        colors,
+        indices,
+        (dry_sources, owner_cells),
+        atlas,
+    )
+    .ok()
 }
 
 /// Builds the missing batches with interleaved striping over the
@@ -986,56 +1076,85 @@ fn build_batch<'a>(
         &mut midpoints,
         &mut triangles,
     )?;
-    let mut readings = Vec::with_capacity(batch.leaves());
-    match &context.evaluator {
-        DetailEvaluator::Formation(evaluator) => evaluator.for_each_leaf_reading(
-            cell,
-            batch.sector,
-            batch.prefix.steps(),
-            batch.extra,
-            &mut |reading| readings.push(reading.into()),
-        ),
-        DetailEvaluator::Atlas { document, .. } => {
-            let snapshot = document.snapshot();
-            let mut fallback_sampler;
-            let sampler = match atlas_sampler {
-                Some(sampler) => sampler,
-                None => {
-                    fallback_sampler = snapshot.fine_sampler();
-                    &mut fallback_sampler
-                }
-            };
-            for triangle in triangles.chunks_exact(TRIANGLE_CORNERS) {
-                let corners = [triangle[0], triangle[1], triangle[2]]
-                    .map(|index| vertices[index as usize].components());
-                let located = sampler
-                    .located_surface(leaf_center(corners).components())
-                    .ok()?;
-                let sample = snapshot.classify_located_in_cell(cell, &located);
-                readings.push(DerivedReading::from_atlas(cell, sample));
-            }
-        }
-    }
-    if readings.len() * TRIANGLE_CORNERS != triangles.len() {
-        return None;
-    }
+    let mut readings = Vec::new();
+    let mut atlas = Vec::new();
     let mut directions: Vec<[f64; 3]> = vertices
         .iter()
         .map(|direction| direction.components())
         .collect();
+    match &context.evaluator {
+        DetailEvaluator::Formation(evaluator) => {
+            readings.reserve_exact(batch.leaves());
+            evaluator.for_each_leaf_reading(
+                cell,
+                batch.sector,
+                batch.prefix.steps(),
+                batch.extra,
+                &mut |reading| readings.push(reading.into()),
+            );
+        }
+        DetailEvaluator::Atlas {
+            document, values, ..
+        } => {
+            let snapshot = document.snapshot();
+            let sampler = atlas_sampler.expect("Atlas batch workers supply a fine sampler");
+            // Circumradius of a regular hexagon divided by its center spacing.
+            const SECTOR_EDGE_PER_SPACING: f64 = 0.577_350_269_189_625_8;
+            let edge_m = context.evaluator.cell_spacing_m() * SECTOR_EDGE_PER_SPACING
+                / f64::from(1_u32 << (batch.leaf_level() - 1));
+            atlas.reserve_exact(directions.len());
+            for &direction in &directions {
+                atlas.push(DetailEvaluator::atlas_vertex(
+                    snapshot, values, sampler, direction, edge_m,
+                )?);
+            }
+            super::atlas_micro_detail::repair_water_masks(&mut atlas, &triangles);
+            let fine_edge_m = 500.0;
+            let regional_edge_m = 30_000.0_f64;
+            let t = ((edge_m / fine_edge_m).ln() / (regional_edge_m / fine_edge_m).ln())
+                .clamp(0.0, 1.0);
+            let z_exag = 2.5 + (5.0 - 2.5) * t * t * (3.0 - 2.0 * t);
+            shade_atlas_vertices(
+                &directions,
+                &mut atlas,
+                &triangles,
+                context.evaluator.radius_m(),
+                z_exag,
+            );
+        }
+    }
     let mut colors = vec![UNREAD_CORNER_COLOR; directions.len()];
     let mut dry_sources = vec![0; directions.len()];
     let mut owner_cells = vec![cell.raw(); directions.len()];
     for (leaf, triangle) in triangles.chunks_exact_mut(TRIANGLE_CORNERS).enumerate() {
+        if atlas.is_empty() {
+            let reading = &readings[leaf];
+            colors.push(flat_color(context, reading));
+            dry_sources.push(crate::view::encode_amplified_source(
+                reading.water,
+                reading.dry_source,
+            ));
+        } else {
+            let mut first = atlas[triangle[0] as usize];
+            let corners = [triangle[0], triangle[1], triangle[2]].map(|i| atlas[i as usize]);
+            first.categories =
+                AtlasDisplayCategories::leaf(corners.map(|corner| corner.categories));
+            if first.lake <= 0.0 {
+                if let Some(wet) = corners[1..].iter().find(|v| v.lake > 0.0) {
+                    first.lake_surface_m = wet.lake_surface_m;
+                }
+            }
+            // Only duplicate the first corner if the leaf's flat metadata differs.
+            if first == corners[0] {
+                continue;
+            }
+            atlas.push(first);
+            colors.push(UNREAD_CORNER_COLOR);
+            dry_sources.push(0);
+        }
         let provoking = u32::try_from(directions.len()).ok()?;
-        let corner = directions[triangle[0] as usize];
-        directions.push(corner);
-        colors.push(flat_color(context, &readings[leaf]));
-        dry_sources.push(crate::view::encode_amplified_source(
-            readings[leaf].water,
-            readings[leaf].dry_source,
-        ));
-        owner_cells.push(readings[leaf].cell.raw());
+        directions.push(directions[triangle[0] as usize]);
+        owner_cells.push(cell.raw());
         triangle[0] = provoking;
     }
     Some(CachedBatch {
@@ -1043,10 +1162,77 @@ fn build_batch<'a>(
         colors,
         dry_sources,
         owner_cells,
+        atlas,
         indices: triangles,
         leaves: batch.leaves() as u32,
         last_used: 0,
     })
+}
+
+/// Accumulates physical face normals weighted by their 3D areas at shared vertices.
+fn shade_atlas_vertices(
+    directions: &[[f64; 3]],
+    atlas: &mut [AtlasDisplayVertex],
+    indices: &[u32],
+    radius_m: f64,
+    z_exag: f64,
+) {
+    let mut normals = vec![[0.0; 3]; directions.len()];
+    for triangle in indices.chunks_exact(3) {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| index as usize);
+        let displacement = |other: usize| {
+            let height_delta = z_exag * (f64::from(atlas[other].bed_m) - f64::from(atlas[a].bed_m));
+            std::array::from_fn(|i| {
+                (radius_m + f64::from(atlas[a].bed_m)) * (directions[other][i] - directions[a][i])
+                    + height_delta * directions[other][i]
+            })
+        };
+        let mut area_normal = cross(displacement(b), displacement(c));
+        if dot(area_normal, directions[a]) < 0.0 {
+            area_normal = area_normal.map(|component| -component);
+        }
+        for index in [a, b, c] {
+            for (sum, component) in normals[index].iter_mut().zip(area_normal) {
+                *sum += component;
+            }
+        }
+    }
+    for ((&up, normal), vertex) in directions.iter().zip(normals).zip(atlas) {
+        vertex.hillshade = multidirectional_hillshade(up, normal);
+    }
+}
+
+/// Mark (1992) oblique weights applied to the tangent components of the area normal.
+fn multidirectional_hillshade([x, y, z]: [f64; 3], normal: [f64; 3]) -> f32 {
+    use std::f64::consts::FRAC_1_SQRT_2;
+
+    let up = [x, y, z];
+    let length = dot(normal, normal).sqrt();
+    let normal = normal.map(|component| component / length);
+    let zenith = dot(up, normal);
+    let mut shade = 0.5 * zenith;
+    let horizontal = x.hypot(y);
+    if horizontal > 0.0 {
+        let east = [-y / horizontal, x / horizontal, 0.0];
+        let slope_east = dot(east, normal);
+        let slope_north = dot(cross(up, east), normal);
+        let slope_squared = slope_east * slope_east + slope_north * slope_north;
+        if slope_squared > 0.0 {
+            let light = |e, n| {
+                let along: f64 = slope_east * n - slope_north * e;
+                let illumination: f64 =
+                    shade + (slope_east * e + slope_north * n) * (3.0_f64).sqrt() / 2.0;
+                along * along * illumination.max(0.0)
+            };
+            shade = (light(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2)
+                + light(-1.0, 0.0)
+                + light(-FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+                + light(0.0, 1.0))
+                / (2.0 * slope_squared);
+        }
+    }
+    // Preserve the hue and a neutral flat surface when tinting the field color.
+    (1.0 + 0.82 * (shade - 0.5)) as f32
 }
 
 /// Walks a prefix geometrically with the shared child order and the
@@ -1771,6 +1957,7 @@ mod tests {
         for level in [1_u8, 3] {
             let selection = uniform_selection(&context, level);
             let mesh = build_detail_mesh(&context, &selection, &mut cache).unwrap();
+            let batches = selection.into_pick_batches();
             let indices = mesh.indices();
             let mut water_kinds = std::collections::HashSet::new();
             for triangle in (0..mesh.triangle_count()).step_by(13) {
@@ -1781,7 +1968,7 @@ mod tests {
                 let [cx, cy, cz] = corner(2);
                 let centroid = UnitVector3::new(ax + bx + cx, ay + by + cy, az + bz + cz).unwrap();
                 let (picked_level, reading) =
-                    picked_reading(&context, &selection.batches, centroid).unwrap();
+                    picked_reading(&context, (&batches, &mesh), centroid, map_view(1.0)).unwrap();
                 assert_eq!(picked_level, level);
                 let LocatedPrimitive::Triangle { cell, sector, path } =
                     context.evaluator.locate(centroid, level)
@@ -1805,14 +1992,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn atlas_pick_uses_the_rasterized_bed_at_the_pointer() {
+        let projection =
+            SphericalProjection::new(SphericalProjectionKind::Equirectangular, 0.0).unwrap();
+        let view = SphericalPresentationViewState::new(
+            SphericalViewMode::Map,
+            projection,
+            MapCamera::default(),
+            GlobeCamera::default(),
+        );
+        let direction = |[x, y]: [f64; 2]| projection.inverse(ProjectionPoint::new(x, y)).unwrap();
+        let directions = [[0.0, 0.0], [0.2, 0.0], [0.0, 0.2]]
+            .map(|p| direction(p).components())
+            .to_vec();
+        let drawn_categories = AtlasDisplayCategories::new(4, 9);
+        let atlas = [
+            (-100.0, 20.0, drawn_categories),
+            (100.0, 0.0, AtlasDisplayCategories::new(0, 13)),
+            (-100.0, 20.0, drawn_categories),
+        ]
+        .map(|(bed_m, annual_temp_c, categories)| AtlasDisplayVertex {
+            bed_m,
+            hillshade: 1.0,
+            marine: 1.0,
+            annual_temp_c,
+            categories,
+            ..AtlasDisplayVertex::default()
+        })
+        .to_vec();
+        let mesh = AmplifiedSurfaceMesh::with_sources(
+            directions,
+            vec![UNREAD_CORNER_COLOR; 3],
+            vec![0, 1, 2],
+            (vec![0; 3], vec![0; 3]),
+            atlas,
+        )
+        .unwrap();
+        let read = |point| {
+            let sample = sample_amplified_triangle(&mesh, 0, view, direction(point)).unwrap();
+            DerivedReading::from_display_bed(CellId::from_raw(0), sample)
+        };
+        let ocean = read([0.05, 0.05]);
+        assert!((ocean.value.elevation_m + 50.0).abs() < 0.000_01);
+        assert_eq!(ocean.water, SurfaceWaterKind::Ocean);
+        assert_eq!(
+            ocean.initialized_water_m,
+            Some((0.0, -f64::from(ocean.value.elevation_m)))
+        );
+        let land = read([0.15, 0.02]);
+        assert!((land.value.elevation_m - 50.0).abs() < 0.000_01);
+        assert_eq!(land.water, SurfaceWaterKind::DryLand);
+        let (categories, local_temp_c) = land.display_climate.unwrap();
+        assert_eq!(categories.koppen(), drawn_categories.koppen());
+        assert_eq!(
+            categories.biome(),
+            crate::world::natural::biome::classify_whittaker_lut(5.0, 0.0)
+        );
+        assert!((local_temp_c - 5.0).abs() < 0.000_01);
+    }
+
     /// A single real publication binds the chart, both water masks and inspector evidence.
     /// Only the two mixed source cells below need their detail geometry baked.
     #[test]
     #[ignore = "one real Atlas Draft publication for coastal and lake biome picking"]
     fn atlas_biome_drawn_leaf_and_inspector() {
         use crate::app::{
-            derived_pick, PublishedSphericalPresentation, SphericalCanvasAction,
-            SphericalWorldFieldDocument, TemplateApp,
+            derived_pick, InstalledDetailPick, PublishedSphericalPresentation,
+            SphericalCanvasAction, SphericalWorldFieldDocument, TemplateApp,
         };
         use crate::ui::field::localization::{
             BIOME_BASIS, BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP, BIOME_WATER,
@@ -1823,6 +2070,9 @@ mod tests {
         use std::sync::Arc;
 
         let mut app = TemplateApp::default();
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetViewMode(SphericalViewMode::Map))
+            .unwrap();
         app.spherical_canvas_state
             .apply(SphericalCanvasAction::SelectFill(potential_biome_field_id()))
             .unwrap();
@@ -1881,41 +2131,39 @@ mod tests {
                     prefix: HierarchicalPath::new(&[]),
                     extra: s.support_depth() - 1,
                 };
-                let mesh = build_batch(&context, &batch, None).unwrap();
-                for tri in mesh.indices.chunks_exact(3) {
-                    let direction =
-                        leaf_center([tri[0], tri[1], tri[2]].map(|v| mesh.directions[v as usize]));
-                    let sample = s.sample_surface(direction.components()).unwrap();
-                    if !observed.insert(sample.water) {
-                        continue;
-                    }
+                let selection = finish_selection(
+                    vec![batch],
+                    batch.leaves(),
+                    vec![batch.leaf_level(); context.evaluator.cell_count()],
+                );
+                let mesh =
+                    build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
+                let batches = selection.into_pick_batches();
+                for tri in mesh.indices().chunks_exact(3) {
+                    let direction = leaf_center(
+                        [tri[0], tri[1], tri[2]].map(|v| mesh.directions()[v as usize]),
+                    );
                     app.spherical_canvas_state
                         .apply(SphericalCanvasAction::SetPickDirection(Some(direction)))
                         .unwrap();
-                    let pick = derived_pick(
+                    let Some(pick) = derived_pick(
                         &app.spherical_canvas_state,
-                        Some(&context),
-                        Some(&[batch]),
+                        Some(InstalledDetailPick {
+                            context: &context,
+                            batches: &batches,
+                            mesh: &mesh,
+                            mineral_composite: false,
+                        }),
                         &published,
-                    )
-                    .unwrap();
-                    assert_eq!(pick.water, sample.water);
-                    assert_eq!(pick.elevation_m, sample.bed_elevation_m as f32);
+                    ) else {
+                        continue;
+                    };
+                    if !observed.insert(pick.water) {
+                        continue;
+                    }
                     let rows = derived_pick_rows(&published, &pick).unwrap();
-                    let gpu_owner = mesh.dry_sources[tri[0] as usize];
-                    if sample.water == SurfaceWaterKind::DryLand {
-                        assert_eq!(
-                            gpu_owner as usize,
-                            sample.source_cell + crate::view::AMPLIFIED_SOURCE_DRY_BASE as usize
-                        );
-                        assert_eq!(
-                            gpu_owner,
-                            cell.raw() + crate::view::AMPLIFIED_SOURCE_DRY_BASE
-                        );
-                        assert_eq!(
-                            pick.dry_source.unwrap().raw() + crate::view::AMPLIFIED_SOURCE_DRY_BASE,
-                            gpu_owner
-                        );
+                    if pick.water == SurfaceWaterKind::DryLand {
+                        assert_eq!(pick.dry_source, Some(pick.cell));
                         assert!(rows.iter().any(|(label, _)| label == BIOME_BASIS));
                         for label in [BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP] {
                             assert_eq!(
@@ -1929,18 +2177,13 @@ mod tests {
                             );
                         }
                     } else {
-                        let expected_source = if sample.water == SurfaceWaterKind::Lake {
-                            crate::view::AMPLIFIED_SOURCE_LAKE
-                        } else {
-                            crate::view::AMPLIFIED_SOURCE_OCEAN
-                        };
-                        assert_eq!(gpu_owner, expected_source);
+                        assert!(pick.dry_source.is_none());
                         assert_eq!(rows[0].1, BIOME_WATER);
                     }
                     eprintln!(
                         "source={i} leaf={:?} pick={:?}",
-                        sample.water,
-                        &rows[..if gpu_owner < crate::view::AMPLIFIED_SOURCE_DRY_BASE {
+                        pick.water,
+                        &rows[..if pick.water != SurfaceWaterKind::DryLand {
                             1
                         } else {
                             4
@@ -1990,7 +2233,10 @@ mod tests {
             corners.iter().map(|p| p.components()[2]).sum(),
         )
         .unwrap();
-        let (level, reading) = picked_reading(&context, &selection.batches, direction).unwrap();
+        let mesh = build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
+        let batches = selection.into_pick_batches();
+        let (level, reading) =
+            picked_reading(&context, (&batches, &mesh), direction, map_view(1.0)).unwrap();
         assert_eq!(level, 2, "the displayed subtree has one coarse leaf");
         assert_eq!(reading, context.evaluator.read(direction, 2));
     }

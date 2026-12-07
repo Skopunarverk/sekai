@@ -175,8 +175,8 @@ pub(crate) const L0_ELEVATION_LABEL: &str = "高程（来源格统计）";
 pub(crate) const L0_WATER_LABEL: &str = "海陆类别（来源格中心）";
 /// Inspector row: P5's published sub-cell ocean area fraction.
 pub(crate) const P5_OCEAN_AREA_FRACTION_LABEL: &str = "海洋面积分数（来源格积分）";
-pub(crate) const INITIALIZED_WATER_SURFACE_LABEL: &str = "初始化水面（当前叶片采样）";
-pub(crate) const INITIALIZED_WATER_DEPTH_LABEL: &str = "初始化水深（当前叶片采样）";
+pub(crate) const INITIALIZED_WATER_SURFACE_LABEL: &str = "初始化水面";
+pub(crate) const INITIALIZED_WATER_DEPTH_LABEL: &str = "显示水深（当前点）";
 
 /// Inspector row label of the elevation the display derives at level `level`.
 pub(crate) fn derived_elevation_label(level: u8) -> String {
@@ -488,6 +488,17 @@ pub(crate) const BIOME_WATER: &str = "水面，无陆地植被带";
 pub(crate) const UNRESOLVED_DETAIL_LABEL: &str = "尺度状态";
 pub(crate) const UNRESOLVED_DETAIL_BADGE: &str = "未解析细节";
 pub(crate) const UNRESOLVED_DETAIL_VALUE: &str = "未解析细节（细床水陆类别与来源真值格不同）";
+pub(crate) const ATLAS_DISPLAY_DETAIL_VALUE: &str = "未解析细节（当前显示层床面与水陆判定）";
+pub(crate) const ATLAS_DISPLAY_TEMPERATURE_LABEL: &str = "局地年均气温（按显示海拔递减）";
+pub(crate) const ATLAS_PARENT_TEMPERATURE_LABEL: &str = "来源真值格年均气温";
+
+pub(crate) fn atlas_display_field_label(label: &str) -> String {
+    format!("局地{label}（当前显示层）")
+}
+
+pub(crate) fn atlas_parent_field_label(label: &str) -> String {
+    format!("来源真值格{label}")
+}
 pub(crate) const DERIVED_MASK_EXCLUDED_LABEL: &str = "当前底图遮罩";
 pub(crate) const DERIVED_MASK_EXCLUDED_VALUE: &str =
     "该精细叶片为水面／陆地异质区，当前底图不覆盖此处";
@@ -577,21 +588,21 @@ pub(crate) const fn localized_mineral_preset(
 }
 
 /// Canonical repository URL for brand attribution and in-app links.
-pub(crate) const SEKAI_REPO_URL: &str = "https://github.com/Hemifuture/sekai";
+pub(crate) const SEKAI_REPO_URL: &str = "https://github.com/skopunarverk/sekai";
 /// Canonical GitHub Pages preview URL for brand attribution and in-app links.
-pub(crate) const SEKAI_PAGES_URL: &str = "https://hemifuture.github.io/sekai/";
+pub(crate) const SEKAI_PAGES_URL: &str = "https://skopunarverk.github.io/sekai/";
 /// Community showcase page URL (`docs/SHOWCASE.md`) in the repository.
 pub(crate) const SEKAI_SHOWCASE_URL: &str =
-    "https://github.com/Hemifuture/sekai/blob/main/docs/SHOWCASE.md";
+    "https://github.com/skopunarverk/sekai/blob/main/docs/SHOWCASE.md";
 /// Pre-filled GitHub Issue Form URL for submitting creator works to the showcase.
 pub(crate) const SEKAI_SHOWCASE_SUBMIT_URL: &str =
-    "https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml";
+    "https://github.com/skopunarverk/sekai/issues/new?template=showcase.yml";
 /// Recommended voluntary attribution line for creator works using Sekai-generated maps/data.
 pub(crate) const SEKAI_RECOMMENDED_ATTRIBUTION: &str =
-    "Map generated with Sekai (github.com/Hemifuture/sekai)";
+    "Map generated with Sekai (github.com/skopunarverk/sekai)";
 /// Restrained cartographic watermark badge rendered at the bottom-right corner of map/globe views.
 pub(crate) const SEKAI_CARTOGRAPHIC_BADGE_TEXT: &str =
-    "Generated with Sekai · hemifuture.github.io/sekai";
+    "Generated with Sekai · skopunarverk.github.io/sekai";
 /// Checkbox label for toggling the cartographic attribution badge.
 pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL: &str = "制图角标（Sekai 署名）";
 /// Hover description explaining the voluntary, hideable cartographic attribution badge.
@@ -599,7 +610,7 @@ pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT: &str =
     "在地图右下角显示克制的制图角标，截屏或分享时自然带出 Sekai 标识，可随时关闭";
 /// Friendly voluntary attribution note shown alongside data/map export actions.
 pub(crate) const SEKAI_EXPORT_ATTRIBUTION_HINT: &str =
-    "生成的地图与气候数据可自由用于小说、跑团与独立游戏；欢迎在作品角落署名：Map generated with Sekai (github.com/Hemifuture/sekai)";
+    "生成的地图与气候数据可自由用于小说、跑团与独立游戏；欢迎在作品角落署名：Map generated with Sekai (github.com/skopunarverk/sekai)";
 /// About-window summary of soft voluntary attribution and creator showcase invitation.
 pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
     "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过「投稿作品」提交截图与世界简介，我们会收录展示至 Sekai 作品墙！";

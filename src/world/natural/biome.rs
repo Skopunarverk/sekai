@@ -166,7 +166,9 @@ static BOUNDS: LazyLock<Vec<[[f64; 2]; 2]>> = LazyLock::new(|| {
         .collect()
 });
 
-fn classify(x: f64, annual_mm: f64) -> (u32, bool) {
+/// Classifies mean air temperature in °C and annual rain in mm against the
+/// Whittaker–Ricklefs chart. The flag marks a nearest-region extrapolation.
+pub(crate) fn classify_whittaker(x: f64, annual_mm: f64) -> (u32, bool) {
     let y = annual_mm / 10.0;
     let mut best = f64::INFINITY;
     let mut category = 0;
@@ -206,6 +208,52 @@ fn classify(x: f64, annual_mm: f64) -> (u32, bool) {
     (category, true)
 }
 
+const WHITTAKER_LUT_SIZE: usize = 128;
+const WHITTAKER_LUT_TEMP_MIN_C: f32 = -15.0;
+const WHITTAKER_LUT_TEMP_MAX_C: f32 = 35.0;
+const WHITTAKER_LUT_PRECIP_MAX_MM: f32 = 4500.0;
+pub(crate) const WHITTAKER_LUT_VEC4_COUNT: usize = WHITTAKER_LUT_SIZE * WHITTAKER_LUT_SIZE / 16;
+
+static WHITTAKER_LUT: LazyLock<[[f32; 4]; WHITTAKER_LUT_VEC4_COUNT]> = LazyLock::new(|| {
+    let size = WHITTAKER_LUT_SIZE as f32;
+    std::array::from_fn(|group| {
+        std::array::from_fn(|component| {
+            let mut packed = 0_u16;
+            for nibble in 0..4 {
+                let bin = group * 16 + component * 4 + nibble;
+                let temp_c = WHITTAKER_LUT_TEMP_MIN_C
+                    + ((bin % WHITTAKER_LUT_SIZE) as f32 + 0.5) / size
+                        * (WHITTAKER_LUT_TEMP_MAX_C - WHITTAKER_LUT_TEMP_MIN_C);
+                let precip_mm =
+                    ((bin / WHITTAKER_LUT_SIZE) as f32 + 0.5) / size * WHITTAKER_LUT_PRECIP_MAX_MM;
+                let (biome, _) = classify_whittaker(f64::from(temp_c), f64::from(precip_mm));
+                packed |= (biome as u16) << (4 * nibble);
+            }
+            f32::from(packed)
+        })
+    })
+});
+
+/// Returns the temperature-fastest Whittaker chart with four lossless nibbles per component.
+pub(crate) fn whittaker_lut_packed() -> &'static [[f32; 4]] {
+    &*WHITTAKER_LUT
+}
+
+/// Reads the same clamped climate bin as the Atlas fragment shader.
+pub(crate) fn classify_whittaker_lut(temp_c: f32, precip_mm: f32) -> u32 {
+    let bin = |fraction: f32| {
+        ((fraction.clamp(0.0, 1.0) * WHITTAKER_LUT_SIZE as f32) as usize)
+            .min(WHITTAKER_LUT_SIZE - 1)
+    };
+    let temp =
+        bin((temp_c - WHITTAKER_LUT_TEMP_MIN_C)
+            / (WHITTAKER_LUT_TEMP_MAX_C - WHITTAKER_LUT_TEMP_MIN_C));
+    let rain = bin(precip_mm / WHITTAKER_LUT_PRECIP_MAX_MM);
+    let index = rain * WHITTAKER_LUT_SIZE + temp;
+    let word = whittaker_lut_packed()[index / 16][index / 4 % 4] as u32;
+    (word >> (4 * (index % 4))) & 15
+}
+
 /// One candidate per source cell; only a dry fine-bed sample realizes the candidate.
 #[derive(Debug, Serialize)]
 pub(crate) struct PotentialVegetation {
@@ -221,7 +269,7 @@ impl PotentialVegetation {
             .iter()
             .zip(climate.monthly_precipitation_mm_day().values())
             .map(|(temp, rain)| {
-                classify(
+                classify_whittaker(
                     f64::from(climatological_monthly_mean(temp)),
                     climatological_annual_total_mm(rain),
                 )
@@ -239,10 +287,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn whittaker_lut_preserves_interior_reference_classes() {
+        assert_eq!(whittaker_lut_packed().len(), 1024);
+        for (temp, rain) in [(-10.0, 200.0), (0.0, 800.0), (10.0, 1200.0), (25.0, 3500.0)] {
+            assert_eq!(
+                classify_whittaker_lut(temp, rain),
+                classify_whittaker(f64::from(temp), f64::from(rain)).0
+            );
+        }
+    }
+
+    #[test]
     fn reference_chart_interiors_and_nearest_extrapolation() {
         let [temp, cm] = POLYGONS[0].ring[0];
         assert!(POLYGONS[2].ring.contains(&[temp, cm]));
-        assert_eq!(classify(temp, cm * 10.0), (0, false));
+        assert_eq!(classify_whittaker(temp, cm * 10.0), (0, false));
         for (temp, mm, key, outside) in [
             (-10.0, 200.0, "tundra", false),
             (0.0, 800.0, "boreal_forest", false),
@@ -255,7 +314,7 @@ mod tests {
             (25.0, 3500.0, "tropical_rain_forest", false),
             (25.0, 20000.0, "tropical_rain_forest", true),
         ] {
-            let (id, extrapolated) = classify(temp, mm);
+            let (id, extrapolated) = classify_whittaker(temp, mm);
             assert_eq!((POLYGONS[id as usize].key, extrapolated), (key, outside));
         }
     }

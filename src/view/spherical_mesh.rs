@@ -1344,6 +1344,91 @@ pub struct AmplifiedSurfaceMesh {
     directions: Vec<[f64; 3]>,
     colors: Vec<[u8; 4]>,
     indices: Vec<u32>,
+    atlas: Vec<AtlasDisplayVertex>,
+}
+
+/// Rasterized Atlas bed and masks. The lake surface belongs to the provoking vertex.
+/// Formation has no Atlas attributes and uses the zero value on upload.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasDisplayVertex {
+    pub(crate) bed_m: f32,
+    pub(crate) hillshade: f32,
+    pub(crate) marine: f32,
+    pub(crate) lake: f32,
+    pub(crate) lake_surface_m: f32,
+    pub(crate) annual_precip_mm: f32,
+    pub(crate) source: AtlasSiteSample,
+    pub(crate) elev_delta_m: f32,
+    pub(crate) annual_temp_c: f32,
+    pub(crate) categories: AtlasDisplayCategories,
+}
+
+/// Sparse weights on an Atlas source Delaunay face. The last weight is implicit.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasSiteSample {
+    pub(crate) cells: [u32; 3],
+    pub(crate) weights: [f32; 2],
+}
+
+/// The far end of a cut edge and its share of the projected seam vertex.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasSeamSample {
+    pub(crate) source: AtlasSiteSample,
+    pub(crate) fraction: f32,
+}
+
+/// One packed GPU word with the Whittaker–Ricklefs and Köppen categories.
+#[repr(transparent)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct AtlasDisplayCategories(u32);
+
+impl AtlasDisplayCategories {
+    pub(crate) fn new(biome: u32, koppen: u32) -> Self {
+        Self(biome | (koppen << 8))
+    }
+
+    pub(crate) fn biome(self) -> u32 {
+        self.0 & 0xff
+    }
+
+    pub(crate) fn koppen(self) -> u32 {
+        self.0 >> 8
+    }
+
+    /// Takes the Köppen majority, with the first corner breaking ties.
+    pub(crate) fn leaf([a, b, c]: [Self; 3]) -> Self {
+        Self::new(
+            0,
+            if b.koppen() == c.koppen() {
+                b.koppen()
+            } else {
+                a.koppen()
+            },
+        )
+    }
+}
+
+impl AtlasDisplayVertex {
+    pub(crate) fn interpolate(vertices: [Self; 3], weights: [f32; 3]) -> Self {
+        let blend = |field: fn(Self) -> f32| {
+            weights[0] * field(vertices[0])
+                + weights[1] * field(vertices[1])
+                + weights[2] * field(vertices[2])
+        };
+        Self {
+            bed_m: blend(|v| v.bed_m),
+            hillshade: blend(|v| v.hillshade),
+            marine: blend(|v| v.marine),
+            lake: blend(|v| v.lake),
+            elev_delta_m: blend(|v| v.elev_delta_m),
+            annual_temp_c: blend(|v| v.annual_temp_c),
+            annual_precip_mm: blend(|v| v.annual_precip_mm),
+            ..vertices[0]
+        }
+    }
 }
 
 impl AmplifiedSurfaceMesh {
@@ -1354,15 +1439,21 @@ impl AmplifiedSurfaceMesh {
         indices: Vec<u32>,
     ) -> Result<Self, SphericalMeshError> {
         let len = directions.len();
-        Self::with_sources(directions, colors, indices, vec![0; len], vec![0; len])
+        Self::with_sources(
+            directions,
+            colors,
+            indices,
+            (vec![0; len], vec![0; len]),
+            Vec::new(),
+        )
     }
 
     pub(crate) fn with_sources(
         directions: Vec<[f64; 3]>,
         colors: Vec<[u8; 4]>,
         indices: Vec<u32>,
-        dry_sources: Vec<u32>,
-        owner_cells: Vec<u32>,
+        (dry_sources, owner_cells): (Vec<u32>, Vec<u32>),
+        atlas: Vec<AtlasDisplayVertex>,
     ) -> Result<Self, SphericalMeshError> {
         if directions.len() != dry_sources.len()
             || directions.len() != owner_cells.len()
@@ -1370,6 +1461,7 @@ impl AmplifiedSurfaceMesh {
             || directions.len() != colors.len()
             || indices.is_empty()
             || indices.len() % TRIANGLE_VERTEX_COUNT != 0
+            || (!atlas.is_empty() && atlas.len() != directions.len())
         {
             return Err(SphericalMeshError::InvalidAmplifiedMesh);
         }
@@ -1389,6 +1481,7 @@ impl AmplifiedSurfaceMesh {
             directions,
             colors,
             indices,
+            atlas,
         })
     }
 
@@ -1403,6 +1496,18 @@ impl AmplifiedSurfaceMesh {
 
     pub(crate) fn owner_cells(&self) -> &[u32] {
         &self.owner_cells
+    }
+
+    pub(crate) fn atlas_vertex(&self, index: usize) -> AtlasDisplayVertex {
+        if self.atlas.is_empty() {
+            AtlasDisplayVertex::default()
+        } else {
+            self.atlas[index]
+        }
+    }
+
+    pub(crate) fn has_atlas_vertices(&self) -> bool {
+        !self.atlas.is_empty()
     }
 
     /// Returns the pre-lit sRGB vertex colors.
@@ -1526,6 +1631,8 @@ pub struct AmplifiedMapVertex {
     pub position: [f64; 2],
     /// The pre-lit sRGB color carried over from the direction-domain vertex.
     pub color: [u8; 4],
+    pub(crate) atlas: AtlasDisplayVertex,
+    pub(crate) seam: AtlasSeamSample,
 }
 
 /// Projects the amplified mesh for one map view.
@@ -1533,7 +1640,7 @@ pub struct AmplifiedMapVertex {
 /// Almost every subdivision triangle projects directly through the shared
 /// vertex table; a triangle whose projected x-span exceeds half the outline
 /// width (or with a non-finite corner) is re-cut through the seam pipeline,
-/// its cut-point colors re-interpolated barycentrically on the source
+/// its continuous Atlas attributes re-interpolated on the source
 /// triangle. Triangles the seam pipeline cannot represent are dropped rather
 /// than failing the whole view.
 pub fn project_amplified_map(
@@ -1557,6 +1664,8 @@ pub fn project_amplified_map(
             owner_cell: mesh.owner_cells[i],
             position: project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]),
             color: *color,
+            atlas: mesh.atlas_vertex(i),
+            seam: AtlasSeamSample::default(),
         })
         .collect();
     // The triangle pass runs in order-preserving parallel chunks: plain
@@ -1573,19 +1682,8 @@ pub fn project_amplified_map(
         for triangle in chunk.chunks_exact(TRIANGLE_VERTEX_COUNT) {
             let corners = [triangle[0], triangle[1], triangle[2]];
             let positions = corners.map(|index| vertices[index as usize].position);
-            let finite = positions
-                .iter()
-                .all(|position| position[0].is_finite() && position[1].is_finite());
-            let span = positions
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max)
-                - positions.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-            let touches_pole = corners.iter().any(|&index| {
-                let [x, y, _] = mesh.directions[index as usize];
-                x.hypot(y) <= POLE_HORIZONTAL_EPSILON
-            });
-            if finite && !touches_pole && span <= half_width {
+            let directions = corners.map(|index| mesh.directions[index as usize]);
+            if !needs_seam_cut(positions, directions, half_width) {
                 local_indices.extend_from_slice(triangle);
             } else {
                 append_seam_cut_triangle(
@@ -1629,6 +1727,94 @@ pub fn project_amplified_map(
     (vertices, indices)
 }
 
+fn needs_seam_cut(positions: [[f64; 2]; 3], directions: [[f64; 3]; 3], half_width: f64) -> bool {
+    let [a, b, c] = positions.map(|p| p[0]);
+    a.max(b).max(c) - a.min(b).min(c) > half_width
+        || positions.iter().flatten().any(|p| !p.is_finite())
+        || directions
+            .iter()
+            .any(|[x, y, _]| x.hypot(*y) <= POLE_HORIZONTAL_EPSILON)
+}
+
+/// Reads the Atlas attributes of one installed leaf at a projected pick point.
+/// Both presenters interpolate in their raster plane. Map picks use the same
+/// seam fragments and flat metadata as the upload.
+pub(crate) fn sample_amplified_triangle(
+    mesh: &AmplifiedSurfaceMesh,
+    triangle: usize,
+    view: super::SphericalPresentationViewState,
+    direction: UnitVector3,
+) -> Option<AtlasDisplayVertex> {
+    let indices = &mesh.indices[triangle * 3..][..3];
+    let corners = [indices[0], indices[1], indices[2]];
+    let directions = corners.map(|index| mesh.directions[index as usize]);
+    let atlas = corners.map(|index| mesh.atlas_vertex(index as usize));
+    match view.mode() {
+        super::SphericalViewMode::Map => {
+            let projection = view.projection();
+            let point = project_unit_direction(projection, direction.components())?;
+            let positions = directions
+                .map(|dir| project_unit_direction(projection, dir).unwrap_or([f64::NAN; 2]));
+            let bounds = projection.bounds();
+            let half_width = (bounds.max_x() - bounds.min_x()) * 0.5 + SPAN_EPSILON;
+            if !needs_seam_cut(positions, directions, half_width) {
+                return Some(AtlasDisplayVertex::interpolate(
+                    atlas,
+                    planar_weights(positions, point)?,
+                ));
+            }
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            append_seam_cut_triangle(
+                mesh,
+                corners,
+                projection,
+                projection.central_meridian(),
+                &mut vertices,
+                &mut indices,
+            );
+            indices.chunks_exact(3).find_map(|triangle| {
+                let vertices = [triangle[0], triangle[1], triangle[2]]
+                    .map(|i| vertices[(i & !SEAM_LOCAL_FLAG) as usize]);
+                let weights = planar_weights(vertices.map(|v| v.position), point)?;
+                Some(AtlasDisplayVertex::interpolate(
+                    vertices.map(|v| v.atlas),
+                    weights,
+                ))
+            })
+        }
+        super::SphericalViewMode::Globe => {
+            let camera = view.globe_camera();
+            let project = |dir| camera.project_point_with_depth(dir, [2.0, 2.0]).0;
+            let positions = directions.map(project);
+            let [a, b, c] = positions;
+            if area_2d(a, b, c) >= 0.0 {
+                return None;
+            }
+            let weights = planar_weights(positions, project(direction.components()))?;
+            Some(AtlasDisplayVertex::interpolate(atlas, weights))
+        }
+    }
+}
+
+fn area_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn planar_weights([a, b, c]: [[f64; 2]; 3], point: [f64; 2]) -> Option<[f32; 3]> {
+    let denominator = area_2d(a, b, c);
+    let weights = [
+        area_2d(point, b, c),
+        area_2d(point, c, a),
+        area_2d(point, a, b),
+    ]
+    .map(|area| (area / denominator) as f32);
+    weights
+        .iter()
+        .all(|w| (0.0..=1.0).contains(w))
+        .then_some(weights)
+}
+
 /// Marks a triangle index as referencing a chunk-local seam vertex until
 /// the merge rebases it onto the shared vertex table.
 const SEAM_LOCAL_FLAG: u32 = 1 << 31;
@@ -1645,17 +1831,9 @@ fn append_seam_cut_triangle(
     vertices: &mut Vec<AmplifiedMapVertex>,
     indices: &mut Vec<u32>,
 ) {
-    let mut recovered = Vec::with_capacity(TRIANGLE_VERTEX_COUNT);
-    for &corner in &corners {
-        let [x, y, z] = mesh.directions()[corner as usize];
-        let Ok(direction) = UnitVector3::new(x, y, z) else {
-            return;
-        };
-        recovered.push(direction);
-    }
-    let Ok(directions) = <[UnitVector3; TRIANGLE_VERTEX_COUNT]>::try_from(recovered) else {
-        return;
-    };
+    let directions = corners.map(|corner| {
+        UnitVector3::from_verified_unit_components(mesh.directions()[corner as usize])
+    });
     // Flat patches keep their provoking-vertex color through the cut.
     let flat_color = mesh.colors()[corners[0] as usize];
     let polygon = angular_fan_polygon(directions, central_meridian);
@@ -1682,12 +1860,28 @@ fn append_seam_cut_triangle(
             return;
         }
         let base = SEAM_LOCAL_FLAG | vertices.len() as u32;
-        for (point, _direction) in &projected {
+        let atlas = corners.map(|index| mesh.atlas_vertex(index as usize));
+        for (point, direction) in &projected {
+            let weights = spherical_triangle_weights(directions, *direction);
+            let mut attributes = AtlasDisplayVertex::interpolate(atlas, weights);
+            // A seam intersection lies on a source leaf edge. Keep both Delaunay
+            // stencils when the edge endpoints came from different source faces.
+            let opposite = (0..3)
+                .min_by(|&a, &b| weights[a].total_cmp(&weights[b]))
+                .expect("three corners");
+            let a = (opposite + 1) % 3;
+            let b = (opposite + 2) % 3;
+            attributes.source = atlas[a].source;
             vertices.push(AmplifiedMapVertex {
                 position: [point.x(), point.y()],
                 color: flat_color,
                 dry_source: mesh.dry_sources[corners[0] as usize],
                 owner_cell: mesh.owner_cells[corners[0] as usize],
+                atlas: attributes,
+                seam: AtlasSeamSample {
+                    source: atlas[b].source,
+                    fraction: weights[b] / (weights[a] + weights[b]),
+                },
             });
         }
         for corner in 1..projected.len() - 1 {
@@ -1700,6 +1894,27 @@ fn append_seam_cut_triangle(
             indices.extend_from_slice(&[base, second, third]);
         }
     }
+}
+
+/// Intersects a radial ray with the triangle's chord plane and returns its affine weights.
+fn spherical_triangle_weights([a, b, c]: [UnitVector3; 3], direction: UnitVector3) -> [f32; 3] {
+    use crate::world::spatial::dot;
+
+    let [a, b, c] = [a, b, c].map(UnitVector3::components);
+    let ab = std::array::from_fn(|i| b[i] - a[i]);
+    let ac = std::array::from_fn(|i| c[i] - a[i]);
+    let normal = cross(ab, ac);
+    let ray = direction.components();
+    let scale = dot(normal, a) / dot(normal, ray);
+    let offset = std::array::from_fn(|i| scale.mul_add(ray[i], -a[i]));
+    let normal_squared = dot(normal, normal);
+    let b_weight = dot(cross(offset, ac), normal) / normal_squared;
+    let c_weight = dot(cross(ab, offset), normal) / normal_squared;
+    [
+        (1.0 - b_weight - c_weight) as f32,
+        b_weight as f32,
+        c_weight as f32,
+    ]
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@
 //!
 //! Resolves dry-land presentation anchors via batch fine-bed surface checks +
 //! `ATLAS_SUPPORT_DEPTH = 2` fan-quadrature fallback, applies presentation-only
-//! river-edge normal offset, performs anchored 3-pass spherical Chaikin smoothing
-//! with wet-midpoint fallback, and splits 2D projected roads across the `±π`
+//! river-edge normal offset, refines roads along dry low-cost terrain, and splits
+//! projected roads across the `±π`
 //! central-meridian seam without mutating authoritative truth-layer identities.
 
 use std::collections::{HashMap, HashSet};
@@ -22,11 +22,11 @@ use super::palette::{
 use super::spherical_mesh::project_unit_direction;
 use super::spherical_projection::SphericalProjection;
 use crate::world::human::{
-    CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode, RouteSegmentId, RouteTier,
-    SettlementId, SettlementRouteSnapshot, SettlementTier,
+    land_route_terrain_cost_km, CivilizationSnapshot, HabitatSnapshot, HumanGeographyMode,
+    RouteSegmentId, RouteTier, SettlementId, SettlementRouteSnapshot, SettlementTier,
 };
 use crate::world::natural::{AtlasTerrainSnapshot, LandOceanKind, SurfaceWaterKind};
-use crate::world::spatial::{central_angle, UnitVector3};
+use crate::world::spatial::{central_angle, dot, UnitVector3};
 use crate::world::{CellId, EdgeId};
 
 /// Screen-space logical radius of a mountain-pass flat diamond marker.
@@ -120,8 +120,12 @@ pub enum HumanRoadLodTier {
 /// Angular normal offset (~8 km on Earth) pushing road control points slightly
 /// beside river centerlines when sharing a canonical edge (spec §5.1 #2).
 const RIVER_ROAD_OFFSET_RAD: f64 = 8_000.0 / 6_371_000.0;
-/// Number of anchored spherical Chaikin smoothing passes (Chaikin 1974; spec §5.1 #3).
-const CHAIKIN_ITERATIONS: usize = 3;
+/// Refine source hops before rounding the selected route.
+const ROAD_REFINEMENT_LEVELS: usize = 3;
+/// Number of anchored spherical Chaikin smoothing passes for maritime sea lanes (Chaikin 1974).
+const SEA_CHAIKIN_ITERATIONS: usize = 3;
+/// Half-width of the presentation corridor as a fraction of the local arc.
+const ROAD_CORRIDOR_FRACTION: f64 = 0.25;
 /// Bisection steps for exact `±π` central-meridian seam splitting.
 const SEAM_BISECTION_STEPS: usize = 40;
 
@@ -283,8 +287,8 @@ pub struct PreparedHumanGpuPrimitives {
 }
 
 impl PreparedHumanGlobeGeometry {
-    /// Builds projection-independent dry anchors and anchored 3-pass spherical Chaikin
-    /// route polylines in a single batched fine-bed surface check pass (spec §5.1).
+    /// Builds projection-independent dry anchors and terrain-guided routes with
+    /// local shoreline checks. The prepared polylines also serve road picking.
     pub fn build(
         atlas: &AtlasTerrainSnapshot,
         habitat: &HabitatSnapshot,
@@ -396,96 +400,99 @@ impl PreparedHumanGlobeGeometry {
             }
         }
 
-        // 4. Construct raw anchor polylines + anchored spherical Chaikin smoothing.
-        let mut raw_polylines: Vec<Vec<[f64; 3]>> =
-            Vec::with_capacity(settlement_routes.routes().len());
-        let mut smoothed_polylines: Vec<Vec<[f64; 3]>> =
-            Vec::with_capacity(settlement_routes.routes().len());
-        let mut land_check_dirs: Vec<[f64; 3]> = Vec::new();
-        let mut land_check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-        let mut sea_check_dirs: Vec<[f64; 3]> = Vec::new();
-        let mut sea_check_ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-
-        for (seg_idx, route) in settlement_routes.routes().iter().enumerate() {
-            let mut base_pts: Vec<[f64; 3]> = route.cells.iter().map(|&c| anchor_of(c)).collect();
-            // Presentation-only normal offset on overland roads sharing a river edge (not on river waterways!).
-            if route.tier.is_land() && base_pts.len() >= 3 {
-                let mut offset_pts = base_pts.clone();
-                for k in 1..(base_pts.len() - 1) {
-                    let prev_river = river_edges.contains(&route.edges[k - 1]);
-                    let next_river = river_edges.contains(&route.edges[k]);
-                    if prev_river || next_river {
-                        let tangent = normalize3(sub3(base_pts[k + 1], base_pts[k - 1]));
-                        let normal = normalize3(cross3(base_pts[k], tangent));
-                        offset_pts[k] =
-                            normalize3(add3(base_pts[k], scale3(normal, RIVER_ROAD_OFFSET_RAD)));
-                    }
-                }
-                base_pts = offset_pts;
-            }
-            let smooth_iters = if route.tier == RouteTier::River {
-                2
-            } else {
-                CHAIKIN_ITERATIONS
-            };
-            let smooth = anchored_spherical_chaikin(&base_pts, smooth_iters);
-            // Collect interior smoothed points for batch fine-bed land/ocean check.
-            if route.tier.is_land() && smooth.len() > 2 {
-                let start = land_check_dirs.len();
-                for pt in &smooth[1..(smooth.len() - 1)] {
-                    land_check_dirs.push(*pt);
-                }
-                land_check_ranges.push((seg_idx, start..land_check_dirs.len()));
-            } else if route.tier.is_sea() && smooth.len() > 4 {
-                // Skip the immediate coastal harbor approach sub-segments closest to land endpoints
-                // and verify open-water interior vertices do not dip onto DryLand headlands.
-                let start = sea_check_dirs.len();
-                for pt in &smooth[2..(smooth.len() - 2)] {
-                    sea_check_dirs.push(*pt);
-                }
-                sea_check_ranges.push((seg_idx, start..sea_check_dirs.len()));
-            }
-            raw_polylines.push(base_pts);
-            smoothed_polylines.push(smooth);
-        }
-
-        // 5. Batch-check smoothed interior points; fall back to unsmoothed chord on land/water dip.
-        if !land_check_dirs.is_empty() {
-            if let Ok(samples) = atlas.sample_surface_batch(&land_check_dirs, &|| false) {
-                for (seg_idx, range) in land_check_ranges {
-                    let any_wet = samples[range]
-                        .iter()
-                        .any(|s| s.water != SurfaceWaterKind::DryLand);
-                    if any_wet {
-                        smoothed_polylines[seg_idx] = raw_polylines[seg_idx].clone();
-                    }
-                }
-            }
-        }
-        if !sea_check_dirs.is_empty() {
-            if let Ok(samples) = atlas.sample_surface_batch(&sea_check_dirs, &|| false) {
-                for (seg_idx, range) in sea_check_ranges {
-                    let any_dry = samples[range]
-                        .iter()
-                        .any(|s| s.water == SurfaceWaterKind::DryLand);
-                    if any_dry {
-                        smoothed_polylines[seg_idx] = raw_polylines[seg_idx].clone();
-                    }
-                }
-            }
-        }
-
+        // 4. Construct smooth polylines:
+        //    - Overland roads use fine-bed terrain corridor refinement + dry-checked Chaikin.
+        //    - Sea & navigable-river waterways use anchored spherical Chaikin (with open-water
+        //      headland dry-dip check on sea lanes).
+        let radius_km = surface.radius().get() / 1000.0;
+        let mut sampler = atlas.fine_sampler();
+        let mut water_kind_at = |direction| {
+            sampler
+                .located_surface(direction)
+                .ok()
+                .map(|sample| (atlas.located_water_kind(&sample), sample.bed_elevation_m))
+        };
         let routes: Vec<PreparedHumanRoutePolyline> = settlement_routes
             .routes()
             .iter()
-            .zip(smoothed_polylines)
-            .map(|(route, pts)| PreparedHumanRoutePolyline {
-                id: route.id,
-                tier: route.tier,
-                points: pts
-                    .into_iter()
-                    .filter_map(|p| UnitVector3::new(p[0], p[1], p[2]).ok())
-                    .collect(),
+            .map(|route| {
+                let points: Vec<[f64; 3]> = if route.tier.is_land() {
+                    let mut dry_bed = |direction| {
+                        let (kind, bed_m) = water_kind_at(direction)?;
+                        (kind == SurfaceWaterKind::DryLand).then_some(bed_m)
+                    };
+                    let anchors = route
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &cell)| {
+                            let direction = anchor_of(cell);
+                            // Shift interior controls beside river edges where the offset is dry.
+                            if i > 0
+                                && i + 1 < route.cells.len()
+                                && (river_edges.contains(&route.edges[i - 1])
+                                    || river_edges.contains(&route.edges[i]))
+                            {
+                                let tangent = normalize3(sub3(
+                                    anchor_of(route.cells[i + 1]),
+                                    anchor_of(route.cells[i - 1]),
+                                ));
+                                let normal = normalize3(cross3(direction, tangent));
+                                let beside = normalize3(add3(
+                                    direction,
+                                    scale3(normal, RIVER_ROAD_OFFSET_RAD),
+                                ));
+                                if let Some(bed_m) = dry_bed(beside) {
+                                    return RoadControl {
+                                        direction: beside,
+                                        bed_m: Some(bed_m),
+                                    };
+                                }
+                            }
+                            RoadControl {
+                                direction,
+                                bed_m: dry_bed(direction),
+                            }
+                        })
+                        .collect();
+                    let mut pts = refine_road_controls(anchors, radius_km, &mut dry_bed);
+                    for _ in 0..2 {
+                        pts = anchored_chaikin_pass(&pts, |prev, cut| {
+                            dry_bed(cut).is_some() && dry_bed(normalize3(add3(prev, cut))).is_some()
+                        });
+                    }
+                    pts
+                } else {
+                    let base_pts: Vec<[f64; 3]> =
+                        route.cells.iter().map(|&c| anchor_of(c)).collect();
+                    let smooth_iters = if route.tier == RouteTier::River {
+                        2
+                    } else {
+                        SEA_CHAIKIN_ITERATIONS
+                    };
+                    let smooth = anchored_spherical_chaikin(&base_pts, smooth_iters);
+                    if route.tier.is_sea() && smooth.len() > 4 {
+                        let any_dry = smooth[2..(smooth.len() - 2)].iter().any(|&pt| {
+                            water_kind_at(pt)
+                                .is_some_and(|(kind, _)| kind == SurfaceWaterKind::DryLand)
+                        });
+                        if any_dry {
+                            base_pts
+                        } else {
+                            smooth
+                        }
+                    } else {
+                        smooth
+                    }
+                };
+                PreparedHumanRoutePolyline {
+                    id: route.id,
+                    tier: route.tier,
+                    points: points
+                        .into_iter()
+                        .map(UnitVector3::from_verified_unit_components)
+                        .collect(),
+                }
             })
             .collect();
 
@@ -1125,28 +1132,118 @@ fn build_polity_border_polylines(
     out
 }
 
+#[derive(Clone, Copy)]
+struct RoadControl {
+    direction: [f64; 3],
+    bed_m: Option<f64>,
+}
+
+fn refine_road_controls(
+    mut controls: Vec<RoadControl>,
+    radius_km: f64,
+    dry_bed: &mut impl FnMut([f64; 3]) -> Option<f64>,
+) -> Vec<[f64; 3]> {
+    const CANDIDATES: [f64; 5] = [0.0, -0.5, 0.5, -1.0, 1.0];
+    const DETOUR_CANDIDATES: [f64; 4] = [-1.5, 1.5, -2.0, 2.0];
+    const WET_LEG_COST_KM: f64 = 10_000.0;
+    let last = *controls.last().expect("a route has an end anchor");
+    let mut next = Vec::new();
+    for _ in 0..ROAD_REFINEMENT_LEVELS {
+        next.clear();
+        next.reserve(controls.len() * 2 - 1);
+        for pair in controls.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            next.push(a);
+            let arc = dot(a.direction, b.direction).clamp(-1.0, 1.0).acos();
+            if arc == 0.0 {
+                continue;
+            }
+            let mid = normalize3(add3(a.direction, b.direction));
+            let normal = normalize3(cross3(a.direction, b.direction));
+            let corridor = ROAD_CORRIDOR_FRACTION * arc;
+            let mut score_candidate = |fraction| {
+                let direction = normalize3(add3(mid, scale3(normal, corridor * fraction)));
+                let bed_m = dry_bed(direction)?;
+                let wet_legs = [a.direction, b.direction]
+                    .into_iter()
+                    .filter(|&end| dry_bed(normalize3(add3(end, direction))).is_none())
+                    .count();
+                // Both legs have the same length on the perpendicular bisector.
+                let half_km = dot(a.direction, direction).clamp(-1.0, 1.0).acos() * radius_km;
+                let cost = land_route_terrain_cost_km(half_km, a.bed_m.unwrap_or(bed_m), bed_m)
+                    + land_route_terrain_cost_km(half_km, bed_m, b.bed_m.unwrap_or(bed_m))
+                    + wet_legs as f64 * WET_LEG_COST_KM;
+                Some((
+                    wet_legs != 0,
+                    cost,
+                    RoadControl {
+                        direction,
+                        bed_m: Some(bed_m),
+                    },
+                ))
+            };
+            let rank = |a: &(bool, f64, RoadControl), b: &(bool, f64, RoadControl)| {
+                a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+            };
+            let mut best = CANDIDATES
+                .into_iter()
+                .filter_map(&mut score_candidate)
+                .min_by(rank);
+            if best.is_none_or(|(wet, _, _)| wet) {
+                best = best
+                    .into_iter()
+                    .chain(DETOUR_CANDIDATES.into_iter().filter_map(score_candidate))
+                    .min_by(rank);
+            }
+            if let Some((_, _, control)) = best {
+                next.push(control);
+            }
+        }
+        next.push(last);
+        std::mem::swap(&mut controls, &mut next);
+    }
+    controls.into_iter().map(|point| point.direction).collect()
+}
+
 /// Anchored spherical Chaikin corner-cutting (Chaikin 1974), keeping start and
 /// end anchor points rigidly locked on the unit sphere.
 pub fn anchored_spherical_chaikin(points: &[[f64; 3]], iterations: usize) -> Vec<[f64; 3]> {
     if points.len() <= 2 || iterations == 0 {
         return points.to_vec();
     }
-    let mut cur = points.to_vec();
+    let mut output = points.to_vec();
     for _ in 0..iterations {
-        let mut next = Vec::with_capacity(cur.len() * 2);
-        next.push(cur[0]);
-        for pair in cur.windows(2) {
-            let q = normalize3(add3(scale3(pair[0], 0.75), scale3(pair[1], 0.25)));
-            let r = normalize3(add3(scale3(pair[0], 0.25), scale3(pair[1], 0.75)));
-            next.push(q);
-            next.push(r);
-        }
-        if let Some(&last) = cur.last() {
-            next.push(last);
-        }
-        cur = next;
+        output = anchored_chaikin_pass(&output, |_, _| true);
     }
-    cur
+    output
+}
+
+fn anchored_chaikin_pass(
+    points: &[[f64; 3]],
+    mut keep: impl FnMut([f64; 3], [f64; 3]) -> bool,
+) -> Vec<[f64; 3]> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let mut output = Vec::with_capacity(points.len() * 2);
+    output.push(points[0]);
+    for pair in points.windows(2) {
+        for (anchor, adjacent) in [(pair[0], pair[1]), (pair[1], pair[0])] {
+            let cut = normalize3(add3(scale3(anchor, 0.75), scale3(adjacent, 0.25)));
+            let point = if keep(output[output.len() - 1], cut) {
+                cut
+            } else {
+                anchor
+            };
+            if output.last() != Some(&point) {
+                output.push(point);
+            }
+        }
+    }
+    if output.last() != points.last() {
+        output.push(points[points.len() - 1]);
+    }
+    output
 }
 
 /// Projects one minor spherical arc `(a, b)` into 1 or 2 planar 2D segments,
@@ -1302,6 +1399,27 @@ mod tests {
     use crate::view::SphericalProjectionKind;
 
     #[test]
+    fn road_refinement_widens_the_detour_when_quarter_points_hit_a_bay() {
+        let ends = [-0.1_f64, 0.1].map(|a| [a.cos(), a.sin(), 0.0]);
+        let mut dry = |[_, y, z]: [f64; 3]| {
+            (!(0.02..0.08).contains(&y.abs()) || z.abs() >= 0.035).then_some(0.0)
+        };
+        let controls = ends.map(|direction| RoadControl {
+            direction,
+            bed_m: Some(0.0),
+        });
+        let refined = refine_road_controls(controls.to_vec(), 6_371.0, &mut dry);
+        let detour = *refined
+            .iter()
+            .max_by(|a, b| a[2].abs().total_cmp(&b[2].abs()))
+            .unwrap();
+        assert!(detour[2].abs() > ROAD_CORRIDOR_FRACTION * 0.2);
+        assert!(ends
+            .into_iter()
+            .all(|end| dry(normalize3(add3(end, detour))).is_some()));
+    }
+
+    #[test]
     fn antimeridian_seam_split_emits_two_clean_half_segments_at_low_and_high_latitude() {
         let proj = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
         for lat_deg in [10.0_f64, 65.0_f64] {
@@ -1336,5 +1454,20 @@ mod tests {
         assert!(out.len() > 3);
         assert_eq!(out[0], p0);
         assert_eq!(*out.last().unwrap(), p2);
+    }
+
+    #[test]
+    fn wet_road_cut_keeps_only_its_original_anchor() {
+        let a = [1.0, 0.0, 0.0];
+        let bend = normalize3([0.8, 0.6, 0.2]);
+        let b = normalize3([0.5, 0.8, 0.3]);
+        let wet_cut = normalize3(add3(scale3(a, 0.25), scale3(bend, 0.75)));
+        let dry_cut = normalize3(add3(scale3(bend, 0.75), scale3(b, 0.25)));
+        let points = anchored_chaikin_pass(&[a, bend, b], |_, p| p != wet_cut);
+        assert!(!points.contains(&wet_cut));
+        assert!(points.contains(&bend));
+        assert!(points.contains(&dry_cut));
+        assert_eq!(points.first().copied(), Some(a));
+        assert_eq!(points.last().copied(), Some(b));
     }
 }

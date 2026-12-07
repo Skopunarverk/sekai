@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::wgpu;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use thiserror::Error;
 
 use super::overlay::{
@@ -8,18 +8,25 @@ use super::overlay::{
     GpuMapOverlayInstance, PreparedGlobeOverlayInstances, PreparedMapOverlayInstances,
 };
 use crate::view::{
-    DisplayRevision, GlobeCamera, HumanGlobeMarker, HumanGlobeRoadSegment, HumanMapMarker,
-    HumanMapRoadSegment, LinearRgba, MapCamera, MapScreenTransform, OwnedViewDiagnostic,
-    PreparedFieldKind, PreparedFieldLayers, PreparedGlobeMesh, PreparedProjectedMap,
-    PreparedSphericalOverlay, SphericalLayerVisibility, SphericalPresentationSource,
-    VectorAnimationUniform, DIAGNOSTIC_ERROR_COLOR, DIAGNOSTIC_INFO_COLOR,
-    DIAGNOSTIC_WARNING_COLOR,
+    built_in_palette, AmplifiedFill, AtlasDisplayVertex, AtlasSeamSample, DisplayRevision,
+    GlobeCamera, HumanGlobeMarker, HumanGlobeRoadSegment, HumanMapMarker, HumanMapRoadSegment,
+    LinearRgba, MapCamera, MapScreenTransform, OwnedViewDiagnostic, PaletteId, PreparedFieldKind,
+    PreparedFieldLayers, PreparedGlobeMesh, PreparedProjectedMap, PreparedSphericalOverlay,
+    SphericalLayerVisibility, SphericalPresentationSource, VectorAnimationUniform,
+    DIAGNOSTIC_ERROR_COLOR, DIAGNOSTIC_INFO_COLOR, DIAGNOSTIC_WARNING_COLOR,
+    ELEVATION_CONTOUR_LEVELS_M, ELEVATION_CONTOUR_LINEAR, ELEVATION_CONTOUR_WIDTH_PX,
+    FROST_ISOLINE_LINEAR, FROST_ISOLINE_WIDTH_PX, HYPSOMETRIC_DISPLAY_RADIUS_M, LAKE_WATER_COLOR,
 };
+use crate::world::fields::FieldId;
+use crate::world::natural::biome::{whittaker_lut_packed, WHITTAKER_LUT_VEC4_COUNT};
+use crate::world::natural::{self, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M};
 
 const MIN_BUFFER_BYTES: u64 = 16;
 /// Vertices the overlay shader expands per instance: the shaft quad plus the
 /// two chevron strokes of a vector glyph (edges stop after the quad).
 const OVERLAY_VERTICES_PER_INSTANCE: u32 = 18;
+/// River and road capsules both rasterize over one expanded quad per segment.
+const CAPSULE_VERTICES_PER_INSTANCE: u32 = 6;
 const MAX_PALETTE_ENTRIES: usize = 65_536;
 
 #[cfg(test)]
@@ -252,6 +259,8 @@ struct GpuAmplifiedMapVertex {
     color: [u8; 4],
     dry_source: u32,
     owner_cell: u32,
+    atlas: AtlasDisplayVertex,
+    seam: AtlasSeamSample,
 }
 
 /// One amplified globe vertex: unit direction plus pre-lit sRGB color.
@@ -262,6 +271,7 @@ struct GpuAmplifiedGlobeVertex {
     color: [u8; 4],
     dry_source: u32,
     owner_cell: u32,
+    atlas: AtlasDisplayVertex,
 }
 
 #[repr(C)]
@@ -289,7 +299,11 @@ pub(super) struct SphericalFrameUniform {
     fill_visible: u32,
     overlay_visible: u32,
     amplified_mode: u32,
-    _padding: u32,
+    hypsometric_len: u32,
+    hypsometric_inv_span: f32,
+    downscaled_category_mode: u32,
+    lapse_rate_c_per_m: f32,
+    atlas_lines: u32,
     /// The camera-relative transform for rebased detail geometry: the same
     /// scale columns as `transform` with the rebase anchor folded into the
     /// translation in f64, so the f32 cancellation of deep zooms vanishes.
@@ -548,20 +562,34 @@ impl SphericalFrameUniform {
             }
             PreparedFieldKind::Category => (0.0, 1.0, 1),
         };
-        let amplified_mode = if !visibility.amplified {
-            0
+        let fill_id = packet.layers().fill().field_id();
+        let amplified_mode = if visibility.amplified {
+            AmplifiedFill::of(fill_id) as u32
         } else {
-            let fill_id = packet.layers().fill().field_id();
-            if fill_id == &crate::world::natural::surface_elevation_m_field_id() {
-                1
-            } else if fill_id == &crate::world::natural::circulation_sst_zonal_anomaly_c_field_id()
-                || fill_id
-                    == &crate::world::natural::circulation_sea_surface_height_anomaly_m_field_id()
-            {
-                3
-            } else {
-                2
-            }
+            0
+        };
+        static CATEGORIES: LazyLock<[FieldId; 2]> = LazyLock::new(|| {
+            [
+                natural::potential_biome_field_id(),
+                natural::circulation_koppen_climate_field_id(),
+            ]
+        });
+        let downscaled_category_mode = CATEGORIES
+            .iter()
+            .position(|id| id == fill_id)
+            .map_or(0, |index| index as u32 + 1);
+        static AIR_TEMPERATURE: LazyLock<[FieldId; 4]> = LazyLock::new(|| {
+            [
+                natural::circulation_mean_air_temperature_c_field_id(),
+                natural::circulation_january_air_temperature_c_field_id(),
+                natural::circulation_july_air_temperature_c_field_id(),
+                natural::preliminary_mean_air_temperature_c_field_id(),
+            ]
+        });
+        let lapse_rate_c_per_m = if AIR_TEMPERATURE.contains(fill_id) {
+            -(CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M as f32)
+        } else {
+            0.0
         };
         Ok(Self {
             transform,
@@ -579,9 +607,25 @@ impl SphericalFrameUniform {
             fill_visible: u32::from(visibility.fill),
             overlay_visible: u32::from(visibility.overlay),
             amplified_mode,
-            _padding: 0,
+            hypsometric_len: built_in_palette(PaletteId::Hypsometric).len() as u32,
+            hypsometric_inv_span: (2.0 * HYPSOMETRIC_DISPLAY_RADIUS_M).recip(),
+            downscaled_category_mode,
+            lapse_rate_c_per_m,
+            atlas_lines: 0,
             detail_transform,
         })
+    }
+
+    pub(super) fn with_atlas_lines(
+        mut self,
+        coastline: bool,
+        isolines: bool,
+        annual_frost: bool,
+    ) -> Self {
+        self.atlas_lines = u32::from(isolines)
+            | (u32::from(isolines && annual_frost) << 1)
+            | (u32::from(coastline) << 2);
+        self
     }
 }
 
@@ -1087,6 +1131,7 @@ pub struct SphericalFieldRenderer {
     amplified_globe_vertex_buffer: Option<wgpu::Buffer>,
     amplified_globe_index_buffer: Option<wgpu::Buffer>,
     amplified_globe_index_count: u32,
+    amplified_atlas: bool,
     amplified_visible: bool,
     coastlines_visible: bool,
     rivers_visible: bool,
@@ -1342,28 +1387,28 @@ impl SphericalFieldRenderer {
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
-            "vs_map_amplified",
+            false,
         );
         let amplified_globe_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
-            "vs_globe_amplified",
+            false,
         );
         let amplified_map_composite_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
-            "vs_map_amplified_composite",
+            true,
         );
         let amplified_globe_composite_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
-            "vs_globe_amplified_composite",
+            true,
         );
         let globe_overlay_pipeline = create_overlay_pipeline(
             device,
@@ -1418,6 +1463,7 @@ impl SphericalFieldRenderer {
             amplified_globe_vertex_buffer: None,
             amplified_globe_index_buffer: None,
             amplified_globe_index_count: 0,
+            amplified_atlas: false,
             amplified_visible: false,
             coastlines_visible: true,
             rivers_visible: true,
@@ -1959,6 +2005,8 @@ impl SphericalFieldRenderer {
                 color: vertex.color,
                 dry_source: vertex.dry_source,
                 owner_cell: vertex.owner_cell,
+                atlas: vertex.atlas,
+                seam: vertex.seam,
             })
             .collect();
         (
@@ -1984,6 +2032,7 @@ impl SphericalFieldRenderer {
         anchor: [f64; 3],
     ) {
         self.amplified_globe_anchor = anchor;
+        self.amplified_atlas = mesh.has_atlas_vertices();
         let gpu_vertices: Vec<GpuAmplifiedGlobeVertex> = mesh
             .directions()
             .iter()
@@ -1998,6 +2047,7 @@ impl SphericalFieldRenderer {
                     (direction[2] - anchor[2]) as f32,
                 ],
                 color: *color,
+                atlas: mesh.atlas_vertex(i),
             })
             .collect();
         (
@@ -2585,6 +2635,7 @@ impl SphericalFieldRenderer {
         self.amplified_globe_vertex_buffer = None;
         self.amplified_globe_index_buffer = None;
         self.amplified_globe_index_count = 0;
+        self.amplified_atlas = false;
         self.amplified_map_origin = [0.0; 2];
         self.amplified_globe_anchor = [0.0; 3];
     }
@@ -2684,8 +2735,13 @@ impl SphericalFieldRenderer {
                         pass.draw_indexed(0..self.map_index_count, 0, 0..1);
                     }
                 }
+                let amplified_surface_drawn = self.amplified_map_index_count > 0
+                    && (self.amplified_visible
+                        || (self.composite_overlay_active && self.composite_cell_count > 0));
                 if let (true, Some(instances)) = (
-                    self.isolines_visible && self.isoline_map_instance_count > 0,
+                    self.isolines_visible
+                        && !(amplified_surface_drawn && self.amplified_atlas)
+                        && self.isoline_map_instance_count > 0,
                     &self.isoline_map_buffer,
                 ) {
                     pass.set_pipeline(&self.map_overlay_pipeline);
@@ -2693,9 +2749,6 @@ impl SphericalFieldRenderer {
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.isoline_map_instance_count);
                 }
-                let amplified_surface_drawn = self.amplified_map_index_count > 0
-                    && (self.amplified_visible
-                        || (self.composite_overlay_active && self.composite_cell_count > 0));
                 if let (true, Some(instances)) = (
                     !amplified_surface_drawn
                         && self.coastlines_visible
@@ -2714,7 +2767,10 @@ impl SphericalFieldRenderer {
                     pass.set_pipeline(&self.river_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, 0..self.river_map_instance_count);
+                    pass.draw(
+                        0..CAPSULE_VERTICES_PER_INSTANCE,
+                        0..self.river_map_instance_count,
+                    );
                 }
                 if let (true, Some(instances)) = (
                     self.borders_visible && self.border_map_instance_count > 0,
@@ -2741,7 +2797,10 @@ impl SphericalFieldRenderer {
                     pass.set_pipeline(&self.road_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, 0..self.road_map_instance_count);
+                    pass.draw(
+                        0..CAPSULE_VERTICES_PER_INSTANCE,
+                        0..self.road_map_instance_count,
+                    );
                 }
                 if self.map_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.map_overlay_pipeline);
@@ -2817,8 +2876,13 @@ impl SphericalFieldRenderer {
                         pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
                     }
                 }
+                let amplified_surface_drawn = self.amplified_globe_index_count > 0
+                    && (self.amplified_visible
+                        || (self.composite_overlay_active && self.composite_cell_count > 0));
                 if let (true, Some(instances)) = (
-                    self.isolines_visible && self.isoline_globe_instance_count > 0,
+                    self.isolines_visible
+                        && !(amplified_surface_drawn && self.amplified_atlas)
+                        && self.isoline_globe_instance_count > 0,
                     &self.isoline_globe_buffer,
                 ) {
                     pass.set_pipeline(&self.globe_overlay_pipeline);
@@ -2826,9 +2890,6 @@ impl SphericalFieldRenderer {
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.isoline_globe_instance_count);
                 }
-                let amplified_surface_drawn = self.amplified_globe_index_count > 0
-                    && (self.amplified_visible
-                        || (self.composite_overlay_active && self.composite_cell_count > 0));
                 if let (true, Some(instances)) = (
                     !amplified_surface_drawn
                         && self.coastlines_visible
@@ -2847,7 +2908,10 @@ impl SphericalFieldRenderer {
                     pass.set_pipeline(&self.river_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, 0..self.river_globe_instance_count);
+                    pass.draw(
+                        0..CAPSULE_VERTICES_PER_INSTANCE,
+                        0..self.river_globe_instance_count,
+                    );
                 }
                 if let (true, Some(instances)) = (
                     self.borders_visible && self.border_globe_instance_count > 0,
@@ -2874,7 +2938,10 @@ impl SphericalFieldRenderer {
                     pass.set_pipeline(&self.road_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, 0..self.road_globe_instance_count);
+                    pass.draw(
+                        0..CAPSULE_VERTICES_PER_INSTANCE,
+                        0..self.road_globe_instance_count,
+                    );
                 }
                 if self.globe_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.globe_overlay_pipeline);
@@ -3018,7 +3085,7 @@ impl BufferSizes {
                 "diagnostics",
             )?,
             palette: checked_buffer_bytes::<[f32; 4]>(
-                packet.layers().fill_palette().len().checked_add(3).ok_or(
+                combined_palette_len(packet.layers().fill_palette().len()).ok_or(
                     SphericalRenderError::IntegerOverflow {
                         context: "combined palette length",
                     },
@@ -3210,30 +3277,58 @@ fn encode_rgb_for_non_srgb_target(color: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+const ATLAS_PALETTE_SWATCHES: [[f32; 4]; 4] = [
+    LAKE_WATER_COLOR.components(),
+    ELEVATION_CONTOUR_LINEAR,
+    FROST_ISOLINE_LINEAR,
+    COASTLINE_COLOR,
+];
+
 fn combined_palette(
     base: &[LinearRgba],
     encode_chart_colors: bool,
 ) -> Result<Vec<[f32; 4]>, SphericalRenderError> {
-    let capacity = base
-        .len()
-        .checked_add(3)
-        .ok_or(SphericalRenderError::IntegerOverflow {
+    let capacity =
+        combined_palette_len(base.len()).ok_or(SphericalRenderError::IntegerOverflow {
             context: "combined palette length",
         })?;
     let mut combined = Vec::with_capacity(capacity);
     // Native egui commonly paints to a non-sRGB attachment. Encode chart swatches
     // once on upload when the target cannot perform the transfer function.
-    combined.extend(base.iter().map(|color| {
+    let swatch = |color: [f32; 4]| {
         if encode_chart_colors {
-            encode_rgb_for_non_srgb_target(color.components())
+            encode_rgb_for_non_srgb_target(color)
         } else {
-            color.components()
+            color
         }
-    }));
+    };
+    combined.extend(base.iter().map(|color| swatch(color.components())));
     combined.push(DIAGNOSTIC_INFO_COLOR.components());
     combined.push(DIAGNOSTIC_WARNING_COLOR.components());
     combined.push(DIAGNOSTIC_ERROR_COLOR.components());
+    combined.extend(
+        built_in_palette(PaletteId::Hypsometric)
+            .iter()
+            .map(|color| swatch(color.components())),
+    );
+    combined.extend(ATLAS_PALETTE_SWATCHES.map(swatch));
+    combined.push([
+        ELEVATION_CONTOUR_LEVELS_M[0],
+        ELEVATION_CONTOUR_LEVELS_M[1],
+        ELEVATION_CONTOUR_WIDTH_PX,
+        FROST_ISOLINE_WIDTH_PX,
+    ]);
+    combined.extend_from_slice(whittaker_lut_packed());
     Ok(combined)
+}
+
+fn combined_palette_len(base_len: usize) -> Option<usize> {
+    base_len.checked_add(
+        3 + built_in_palette(PaletteId::Hypsometric).len()
+            + ATLAS_PALETTE_SWATCHES.len()
+            + 1
+            + WHITTAKER_LUT_VEC4_COUNT,
+    )
 }
 
 fn checked_buffer_bytes<T>(
@@ -3406,9 +3501,9 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Spherical Fill Bind Group Layout"),
         entries: &[
-            storage_layout_entry(0),
-            storage_layout_entry(1),
-            storage_layout_entry(2),
+            storage_layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            storage_layout_entry(1, wgpu::ShaderStages::VERTEX),
+            storage_layout_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -3419,15 +3514,18 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
-            storage_layout_entry(4),
+            storage_layout_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
         ],
     })
 }
 
-fn storage_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn storage_layout_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX,
+        visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -3499,7 +3597,7 @@ fn create_amplified_pipeline(
     target_format: wgpu::TextureFormat,
     bind_group_layout: &wgpu::BindGroupLayout,
     mode: SphericalRenderMode,
-    entry_point: &'static str,
+    composite: bool,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Spherical Amplified Shader"),
@@ -3512,22 +3610,30 @@ fn create_amplified_pipeline(
         bind_group_layouts: &[bind_group_layout],
         push_constant_ranges: &[],
     });
-    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
-        wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
-    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
-    let (label, array_stride, attributes, cull_mode) = match mode {
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32, 9 => Uint32x3, 10 => Float32x3];
+    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32];
+    let (label, array_stride, attributes, cull_mode, vertex_entry) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Amplified Map Pipeline",
             std::mem::size_of::<GpuAmplifiedMapVertex>() as u64,
             &MAP_ATTRIBUTES[..],
             None,
+            if composite {
+                "vs_map_amplified_composite"
+            } else {
+                "vs_map_amplified"
+            },
         ),
         SphericalRenderMode::Globe => (
             "Spherical Amplified Globe Pipeline",
             std::mem::size_of::<GpuAmplifiedGlobeVertex>() as u64,
             &GLOBE_ATTRIBUTES[..],
             Some(wgpu::Face::Back),
+            if composite {
+                "vs_globe_amplified_composite"
+            } else {
+                "vs_globe_amplified"
+            },
         ),
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3535,7 +3641,7 @@ fn create_amplified_pipeline(
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some(entry_point),
+            entry_point: Some(vertex_entry),
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -3545,7 +3651,11 @@ fn create_amplified_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_amplified"),
+            entry_point: Some(if composite {
+                "fs_amplified_composite"
+            } else {
+                "fs_amplified"
+            }),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -3903,7 +4013,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuGlobeVertex>(), 16);
         assert_eq!(std::mem::size_of::<GpuMapOverlayInstance>(), 48);
         assert_eq!(std::mem::size_of::<GpuGlobeOverlayInstance>(), 64);
-        assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 192);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 100);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedGlobeVertex>(), 80);
+        assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 208);
     }
 
     #[test]
@@ -3987,8 +4099,9 @@ mod tests {
         assert!(zoomed.zoom_by(SphericalProjectionKind::Equirectangular, 32.0));
         let high = render(&mut renderer, zoomed);
         let column_span = |pixels: &[u8]| {
+            // Measure the >=50% SDF capsule core so the 0.65 px AA fringe does not inflate width.
             let rows = (0..viewport[1] as usize)
-                .filter(|&row| pixels[(row * viewport[0] as usize + 128) * 4 + 3] != 0)
+                .filter(|&row| pixels[(row * viewport[0] as usize + 128) * 4 + 3] >= 128)
                 .collect::<Vec<_>>();
             rows.last().unwrap() - rows.first().unwrap() + 1
         };

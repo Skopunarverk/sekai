@@ -4,15 +4,15 @@
 
 > 使用 Sekai 生成的地图画面与气候／矿藏数据可自由用于小说、跑团、设定集与独立游戏创作（无额外强制限制条款）。如果你愿意分享你的世界，欢迎通过下方入口投稿，我们会定期整理收录到本页。
 
-- **一键投稿**：[提交作品墙投稿表单（GitHub Issue）](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml)
-- **推荐署名（自愿）**：`Map generated with Sekai (github.com/Hemifuture/sekai)`
-- **在线体验**：<https://hemifuture.github.io/sekai/>
+- **一键投稿**：[提交作品墙投稿表单（GitHub Issue）](https://github.com/skopunarverk/sekai/issues/new?template=showcase.yml)
+- **推荐署名（自愿）**：`Map generated with Sekai (github.com/skopunarverk/sekai)`
+- **在线体验**：<https://skopunarverk.github.io/sekai/>
 
 ---
 
 ## 社区创作者作品（Community Creations）
 
-> 作品墙刚刚开放征集——欢迎成为第一批登墙的创作者！[点此提交你的世界与截图](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml)（支持直接拖拽粘贴截图，也欢迎通过 PR 直接在本节追加条目）。
+> 作品墙刚刚开放征集——欢迎成为第一批登墙的创作者！[点此提交你的世界与截图](https://github.com/skopunarverk/sekai/issues/new?template=showcase.yml)（支持直接拖拽粘贴截图，也欢迎通过 PR 直接在本节追加条目）。
 
 <!-- 社区作品将按如下卡片结构陆续收录：
 | 作品与创作者 | 类型 | 简介与复现信息 | 链接 |
@@ -24,7 +24,7 @@
 
 ## 官方演示世界（Featured Examples）
 
-以下为使用 Sekai 当前版本实际生成并可复现的演示世界，可直接按对应种子与视图在桌面端或 [WebGPU 线上版](https://hemifuture.github.io/sekai/) 体验。
+以下为使用 Sekai 当前版本实际生成并可复现的演示世界，可直接按对应种子与视图在桌面端或 [WebGPU 线上版](https://skopunarverk.github.io/sekai/) 体验。
 
 <table>
   <tr>
@@ -73,6 +73,6 @@
 
 ## 投稿与收录说明
 
-1. **投稿方式**：点击 [作品墙投稿表单](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml) 填写作品信息并贴上截图，或直接向 `docs/SHOWCASE.md` 发起 Pull Request。
+1. **投稿方式**：点击 [作品墙投稿表单](https://github.com/skopunarverk/sekai/issues/new?template=showcase.yml) 填写作品信息并贴上截图，或直接向 `docs/SHOWCASE.md` 发起 Pull Request。
 2. **版权归属**：创作者保留其作品与截图的全部权利；投稿仅授权 Sekai 在作品墙页面展示与标注来源，随时可联系修改或撤下。
 3. **软件许可**：Sekai 软件本身按 [AGPL-3.0-only](../LICENSE-AGPL-3.0) 开源，不附带额外强制署名限制；上游地形出处见 [NOTICE-ATLAS.md](../NOTICE-ATLAS.md)。

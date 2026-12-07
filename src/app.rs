@@ -6,6 +6,7 @@ use thiserror::Error;
 mod amplified_mesh;
 mod atlas_detail;
 mod atlas_display;
+mod atlas_micro_detail;
 mod authoring;
 mod build_metrics;
 pub(crate) mod composite_overlay;
@@ -392,7 +393,7 @@ struct AmplifiedDisplayBundle {
     detail: std::sync::Arc<amplified_mesh::AmplifiedDetailContext>,
     initial_hash: u64,
     /// The initial selection's exact batch coverage (what a pick reads).
-    pick_batches: Vec<amplified_mesh::DetailBatch>,
+    pick_batches: Vec<amplified_mesh::DetailPickBatch>,
 }
 
 /// One camera snapshot deciding whether the detail selection reruns.
@@ -470,7 +471,7 @@ struct AmplifiedDetailPayload {
     /// after the GPU upload actually ran.
     selection_hash: u64,
     /// The built selection's exact batch coverage (what a pick reads).
-    pick_batches: Vec<amplified_mesh::DetailBatch>,
+    pick_batches: Vec<amplified_mesh::DetailPickBatch>,
 }
 
 /// The camera-driven incremental rebuild worker of the amplified display
@@ -823,6 +824,29 @@ struct WorldBuildCompletion {
     amplified: Option<AmplifiedDisplayBundle>,
 }
 
+struct InstalledDetailPick<'a> {
+    context: &'a amplified_mesh::AmplifiedDetailContext,
+    batches: &'a [amplified_mesh::DetailPickBatch],
+    mesh: &'a crate::view::AmplifiedSurfaceMesh,
+    mineral_composite: bool,
+}
+
+impl<'a> InstalledDetailPick<'a> {
+    fn from_mesh(
+        context: Option<&'a amplified_mesh::AmplifiedDetailContext>,
+        batches: Option<&'a [amplified_mesh::DetailPickBatch]>,
+        mesh: Option<&'a crate::view::AmplifiedSurfaceMesh>,
+        mineral_composite: bool,
+    ) -> Option<Self> {
+        Some(Self {
+            context: context?,
+            batches: batches?,
+            mesh: mesh?,
+            mineral_composite,
+        })
+    }
+}
+
 /// Assembles the LOD-1 spec §3.5 D5 reading for one direction inside one cell:
 /// the leaf the installed detail selection draws there, read from the same
 /// engine the mesh is built from, plus P5's sub-cell ocean fraction. Active
@@ -832,17 +856,26 @@ fn derived_pick_for_direction(
     state: &SphericalCanvasState,
     cell: crate::world::CellId,
     direction: crate::world::spatial::UnitVector3,
-    context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<InstalledDetailPick<'_>>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
-    if !state.field_state().layer_visibility().amplified && state.composite_layers().is_empty() {
+    let geometry = pick_geometry?;
+    if !state.layer_visibility(presentation).amplified
+        && state.composite_layers().is_empty()
+        && !geometry.mineral_composite
+    {
         return None;
     }
-    let (level, reading) = amplified_mesh::picked_reading(context?, pick_batches?, direction)?;
-    if reading.cell != cell {
+    let (level, reading) = amplified_mesh::picked_reading(
+        geometry.context,
+        (geometry.batches, geometry.mesh),
+        direction,
+        state.presentation_view_state(),
+    )?;
+    if reading.cell != cell && presentation.document().atlas().is_none() {
         return None;
     }
+    let cell = reading.cell;
     let document = presentation.document();
     let fractions = if let Some(atlas) = document.atlas() {
         atlas.snapshot().fields().ocean_fraction()
@@ -863,13 +896,13 @@ fn derived_pick_for_direction(
         water: reading.water,
         initialized_water_m: reading.initialized_water_m,
         ocean_area_fraction,
+        display_climate: reading.display_climate,
     })
 }
 
 fn derived_pick(
     state: &SphericalCanvasState,
-    context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<InstalledDetailPick<'_>>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     let Some(crate::view::SelectedSurfaceEntity::Cell(cell)) =
@@ -881,20 +914,18 @@ fn derived_pick(
         state,
         cell,
         state.picked_direction()?,
-        context,
-        pick_batches,
+        pick_geometry,
         presentation,
     )
 }
 
 fn hover_derived_pick(
     state: &SphericalCanvasState,
-    context: Option<&amplified_mesh::AmplifiedDetailContext>,
-    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    pick_geometry: Option<InstalledDetailPick<'_>>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     let (cell, direction, _) = state.probed_cell()?;
-    derived_pick_for_direction(state, cell, direction, context, pick_batches, presentation)
+    derived_pick_for_direction(state, cell, direction, pick_geometry, presentation)
 }
 
 /// One successful open's one-shot rebuild intent; never persisted.
@@ -1044,7 +1075,7 @@ pub struct TemplateApp {
     formation_geometry: Option<FormationGeometrySlot>,
     amplified_mesh: Option<std::sync::Arc<crate::view::AmplifiedSurfaceMesh>>,
     /// Picking must use the installed mesh's batches, not the newest requested LOD.
-    amplified_pick_batches: Option<Vec<amplified_mesh::DetailBatch>>,
+    amplified_pick_batches: Option<Vec<amplified_mesh::DetailPickBatch>>,
     amplified_context: Option<std::sync::Arc<amplified_mesh::AmplifiedDetailContext>>,
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
@@ -1651,12 +1682,14 @@ impl TemplateApp {
     /// composite overlay is active, and lightweight rivers-only rebuilds
     /// when a non-amplified fill still displays rivers.
     fn schedule_amplified_detail(&mut self, rect: egui::Rect) {
-        let needs_amplified = self
-            .spherical_canvas_state
-            .field_state()
-            .layer_visibility()
-            .amplified
-            || !self.spherical_canvas_state.composite_layers().is_empty();
+        let state = &self.spherical_canvas_state;
+        let needs_amplified = !state.composite_layers().is_empty()
+            || self.mineral_composite_active()
+            || self.spherical_presentation.read_resource(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|presentation| state.layer_visibility(presentation).amplified)
+            });
         let needs_rivers = !needs_amplified && self.spherical_canvas_state.show_rivers();
         if !needs_amplified && !needs_rivers {
             return;
@@ -1962,7 +1995,6 @@ impl TemplateApp {
         let opacity = self.spherical_canvas_state.composite_opacity();
         let selected_month = self.spherical_canvas_state.selected_month();
         let active_minerals = self.active_mineral_layer_arc();
-        let mineral_mode = self.mineral_view.mineral_mode;
         let show_mineral_heatmap = self.mineral_view.show_heatmap;
         let focused_species_id = self.mineral_view.focused_species_id.clone();
         let category_filter = self.mineral_view.category_filter;
@@ -1994,8 +2026,7 @@ impl TemplateApp {
                     );
                 }
             }
-            let mute_mineral_backdrop =
-                active_minerals.is_some() && (mineral_mode || show_mineral_heatmap);
+            let mute_mineral_backdrop = self.mineral_composite_active();
             let mineral_overlay = active_minerals.as_deref().and_then(|layer| {
                 (mute_mineral_backdrop || show_mineral_heatmap).then_some(
                     composite_overlay::MineralOverlayRequest {
@@ -2911,6 +2942,11 @@ impl TemplateApp {
             .map(|cached| Arc::clone(&cached.snapshot))
     }
 
+    fn mineral_composite_active(&self) -> bool {
+        (self.mineral_view.mineral_mode || self.mineral_view.show_heatmap)
+            && (self.preview_minerals.is_some() || self.published_minerals.is_some())
+    }
+
     /// Synchronizes the engine-published `AtlasMineralsArtifact` against the published
     /// `AtlasFieldDocument` and committed authoring revision, plus any transient drag preview.
     ///
@@ -3416,8 +3452,12 @@ impl TemplateApp {
                         if let Some(presentation) = current.as_ref() {
                             let hover_pick = hover_derived_pick(
                                 &self.spherical_canvas_state,
-                                self.amplified_context.as_deref(),
-                                self.amplified_pick_batches.as_deref(),
+                                InstalledDetailPick::from_mesh(
+                                    self.amplified_context.as_deref(),
+                                    self.amplified_pick_batches.as_deref(),
+                                    self.amplified_mesh.as_deref(),
+                                    self.mineral_composite_active(),
+                                ),
                                 presentation,
                             );
                             let mineral_layer = self.active_mineral_layer_arc();
@@ -4522,6 +4562,7 @@ impl eframe::App for TemplateApp {
                                 StudioSidebarTab::Inspect => {
                                     let active_minerals = self.active_mineral_layer_arc();
                                     let active_trade = self.active_resource_trade_arc();
+                                    let mineral_composite = self.mineral_composite_active();
                                     self.spherical_presentation.read_resource(|current| {
                                         let Some(presentation) = current.as_ref() else {
                                             crate::ui::theme::tinted_card(ui, |ui| {
@@ -4595,8 +4636,12 @@ impl eframe::App for TemplateApp {
                                                 }
                                                 if let Some(pick) = derived_pick(
                                                     &self.spherical_canvas_state,
-                                                    self.amplified_context.as_deref(),
-                                                    self.amplified_pick_batches.as_deref(),
+                                                    InstalledDetailPick::from_mesh(
+                                                        self.amplified_context.as_deref(),
+                                                        self.amplified_pick_batches.as_deref(),
+                                                        self.amplified_mesh.as_deref(),
+                                                        mineral_composite,
+                                                    ),
                                                     presentation,
                                                 ) {
                                                     match derived_pick_rows(presentation, &pick) {
