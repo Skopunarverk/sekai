@@ -283,6 +283,40 @@ pub(crate) const CITY_PLAN_PALETTE: CityPlanPalette = CityPlanPalette {
     district_hover_stroke: [166, 108, 28, 170],
 };
 
+/// Archival atlas-plate sRGB palette for high-resolution global vector SVG exports
+/// (`src/view/global_map_svg.rs`). Feature overlays reuse existing SSOT tokens in this file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlobalMapExportPalette {
+    pub(crate) parchment_bg: [u8; 3],
+    pub(crate) frame_outer: [u8; 3],
+    pub(crate) frame_inner: [u8; 4],
+    pub(crate) graticule_minor: [u8; 4],
+    pub(crate) graticule_equator: [u8; 4],
+    pub(crate) graticule_tropic: [u8; 4],
+    pub(crate) river_ink: [u8; 4],
+    pub(crate) title_ink: [u8; 3],
+    pub(crate) subtitle_ink: [u8; 3],
+    pub(crate) badge_bg: [u8; 4],
+    pub(crate) badge_border: [u8; 4],
+    pub(crate) badge_ink: [u8; 3],
+}
+
+/// Editorial print-atlas plate palette for global SVG exports.
+pub(crate) const GLOBAL_MAP_EXPORT_PALETTE: GlobalMapExportPalette = GlobalMapExportPalette {
+    parchment_bg: [243, 238, 227],
+    frame_outer: [58, 52, 44],
+    frame_inner: [112, 100, 84, 150],
+    graticule_minor: [255, 255, 255, 62],
+    graticule_equator: [255, 246, 224, 130],
+    graticule_tropic: [245, 238, 218, 92],
+    river_ink: [44, 118, 174, 218],
+    title_ink: [36, 31, 26],
+    subtitle_ink: [94, 84, 72],
+    badge_bg: [250, 246, 238, 230],
+    badge_border: [96, 84, 68, 138],
+    badge_ink: [48, 42, 35],
+};
+
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,
 /// and semantic domain accents.
 ///

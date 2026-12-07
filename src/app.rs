@@ -3374,7 +3374,11 @@ impl TemplateApp {
         actions: Vec<SphericalCanvasAction>,
     ) {
         for action in actions {
-            self.apply_spherical_action(action);
+            if matches!(action, SphericalCanvasAction::ExportGlobalMapSvg) {
+                self.export_global_map_svg(ctx);
+            } else {
+                self.apply_spherical_action(action);
+            }
         }
         self.sync_composite_overlay_if_needed();
 
@@ -3463,7 +3467,11 @@ impl TemplateApp {
                 let rect = output.response().rect;
                 self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
                 for action in output.into_actions() {
-                    self.apply_spherical_action(action);
+                    if matches!(action, SphericalCanvasAction::ExportGlobalMapSvg) {
+                        self.export_global_map_svg(ctx);
+                    } else {
+                        self.apply_spherical_action(action);
+                    }
                 }
                 self.sync_composite_overlay_if_needed();
                 self.schedule_amplified_detail(rect);
@@ -4818,6 +4826,160 @@ impl TemplateApp {
         self.city_plan_viewer.show_window(ctx);
     }
 
+    fn export_global_map_svg(&mut self, ctx: &egui::Context) {
+        use crate::ui::field::localization as text;
+        use crate::view::{
+            category_color, render_global_map_svg, scalar_color, AreaLabelLayer,
+            CompositeOverlayLayer, GlobalMapSvgInput, GlobalMapSvgOptions, PreparedFieldKind,
+            SphericalProjectionKind, HYPSOMETRIC_DISPLAY_RADIUS_M,
+        };
+
+        let seed = self.authoring.draft().world_seed;
+        let state = &self.spherical_canvas_state;
+        let projection = state.presentation_view_state().projection();
+        let active_layers = state.composite_layers().to_vec();
+        let opacity = state.composite_opacity();
+        let selected_month = state.selected_month();
+        let active_minerals = self.active_mineral_layer_arc();
+        let active_trade = self.active_resource_trade_arc();
+        let mineral_mode = self.mineral_view.mineral_mode;
+        let show_mineral_heatmap = self.mineral_view.show_heatmap;
+        let show_deposits = self.mineral_view.show_deposits;
+        let show_resource_trade = self.mineral_view.show_resource_trade;
+        let focused_species_id = self.mineral_view.focused_species_id.clone();
+        let category_filter = self.mineral_view.category_filter;
+        let rivers = self.river_polylines.clone();
+
+        let area_label_layer = if active_layers.contains(&CompositeOverlayLayer::Cultures)
+            && !active_layers.contains(&CompositeOverlayLayer::Polities)
+        {
+            AreaLabelLayer::Cultures
+        } else {
+            AreaLabelLayer::Polities
+        };
+
+        let proj_label = match projection.kind() {
+            SphericalProjectionKind::EqualEarth => "等面积投影 (Equal Earth)",
+            SphericalProjectionKind::Equirectangular => "等距圆柱投影 (Equirectangular)",
+        };
+        let mut tags: Vec<&str> = Vec::new();
+        if active_layers.contains(&CompositeOverlayLayer::Polities) {
+            tags.push("政权疆界");
+        }
+        if active_layers.contains(&CompositeOverlayLayer::Cultures) {
+            tags.push("生态文化圈");
+        }
+        if show_resource_trade {
+            tags.push("资源商路");
+        }
+        if show_deposits {
+            tags.push("矿藏分布");
+        }
+        let subtitle = if tags.is_empty() {
+            proj_label.to_owned()
+        } else {
+            format!("{proj_label} · {}", tags.join(" / "))
+        };
+
+        let svg = self.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref()?;
+            let fill = presentation.layers().fill();
+            let palette = presentation.layers().fill_palette();
+            let fill_colors: Vec<[f32; 4]> = match fill.kind() {
+                PreparedFieldKind::Scalar => {
+                    let range = fill.display_range();
+                    fill.raw_values()
+                        .iter()
+                        .map(|&bits| {
+                            if let Some(r) = range {
+                                scalar_color(f32::from_bits(bits), r, palette).components()
+                            } else {
+                                [0.2, 0.24, 0.28, 1.0]
+                            }
+                        })
+                        .collect()
+                }
+                PreparedFieldKind::Category => fill
+                    .raw_values()
+                    .iter()
+                    .map(|&idx| category_color(idx, palette).components())
+                    .collect(),
+            };
+            let use_fine_terrain_relief = fill.field_id() == &surface_elevation_m_field_id()
+                && presentation.document().atlas().is_some();
+
+            let mute_mineral_backdrop =
+                active_minerals.is_some() && (mineral_mode || show_mineral_heatmap);
+            let mineral_overlay = active_minerals.as_deref().and_then(|layer| {
+                (mute_mineral_backdrop || show_mineral_heatmap).then_some(
+                    composite_overlay::MineralOverlayRequest {
+                        mute_backdrop: mute_mineral_backdrop,
+                        show_heatmap: show_mineral_heatmap,
+                        layer,
+                        focused_species_id: focused_species_id.as_deref(),
+                        category_filter,
+                    },
+                )
+            });
+            let composite_overlay = composite_overlay::build_composite_overlay_rgba(
+                presentation,
+                &active_layers,
+                opacity,
+                selected_month,
+                mineral_overlay,
+            );
+
+            let atlas_doc = presentation.document().atlas();
+            let has_civ = atlas_doc.is_some_and(|a| a.civilization().mode().is_civilization());
+            let opts = GlobalMapSvgOptions {
+                projection,
+                seed,
+                title: "SEKAI WORLD ATLAS".to_owned(),
+                subtitle,
+                show_graticule: state.show_graticule(),
+                show_rivers: state.show_rivers(),
+                show_borders: has_civ && state.show_borders(),
+                show_roads: state.show_roads(),
+                show_waterways: state.show_waterways(),
+                show_settlements: state.show_settlements(),
+                show_passes: state.show_passes(),
+                show_place_labels: has_civ && state.show_place_labels(),
+                show_deposits,
+                show_resource_trade,
+                show_attribution_badge: state.show_attribution_badge(),
+                area_label_layer,
+                focused_species_id: focused_species_id.clone(),
+                category_filter,
+                ..GlobalMapSvgOptions::default()
+            };
+            let input = GlobalMapSvgInput {
+                surface: presentation.document().surface_for_ui(),
+                locator: presentation.locator(),
+                atlas: atlas_doc.map(|a| a.snapshot()),
+                fill_colors: &fill_colors,
+                use_fine_terrain_relief,
+                display_radius_m: atlas_doc.map_or(f64::from(HYPSOMETRIC_DISPLAY_RADIUS_M), |a| {
+                    f64::from(a.display_radius_m)
+                }),
+                composite_overlay: composite_overlay.as_deref(),
+                rivers: rivers.as_deref().map_or(&[][..], Vec::as_slice),
+                human_geometry: atlas_doc.map(|a| a.human_geometry()),
+                map_labels: atlas_doc.map(|a| a.map_labels()),
+                minerals: active_minerals.as_deref(),
+                resource_trade: active_trade.as_deref(),
+                attribution_text: text::SEKAI_RECOMMENDED_ATTRIBUTION,
+            };
+            Some(render_global_map_svg(&input, &opts))
+        });
+
+        let status = match svg {
+            Some(content) => write_global_map_svg(ctx, seed, projection.kind(), &content),
+            None => "当前尚无已发布世界，无法导出地图".to_owned(),
+        };
+        self.spherical_canvas_state
+            .set_global_export_status(Some(status));
+    }
+
     fn finish_author_input(
         &mut self,
         editing: AuthorInputs,
@@ -5238,6 +5400,40 @@ pub enum AppRuntimeError {
     /// The spherical callback renderer was not registered.
     #[error("spherical callback renderer is not registered")]
     MissingSphericalRenderer,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_global_map_svg(
+    _ctx: &egui::Context,
+    seed: u64,
+    proj: crate::view::SphericalProjectionKind,
+    svg: &str,
+) -> String {
+    const EXPORT_DIR: &str = "maps";
+    let proj_slug = match proj {
+        crate::view::SphericalProjectionKind::EqualEarth => "equal-earth",
+        crate::view::SphericalProjectionKind::Equirectangular => "equirectangular",
+    };
+    let filename = format!("sekai-seed{seed}-{proj_slug}.svg");
+    let path = std::path::Path::new(EXPORT_DIR).join(filename);
+    match std::fs::create_dir_all(EXPORT_DIR).and_then(|()| std::fs::write(&path, svg.as_bytes())) {
+        Ok(()) => format!(
+            "已导出地图：{}",
+            std::path::absolute(&path).unwrap_or(path).display()
+        ),
+        Err(err) => format!("地图导出失败：{err}"),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_global_map_svg(
+    ctx: &egui::Context,
+    _seed: u64,
+    _proj: crate::view::SphericalProjectionKind,
+    svg: &str,
+) -> String {
+    ctx.copy_text(svg.to_owned());
+    "已复制高清矢量全图 SVG 到剪贴板".to_owned()
 }
 
 #[cfg(test)]

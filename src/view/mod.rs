@@ -4,6 +4,7 @@ mod city_plan_svg;
 mod diagnostics;
 mod field;
 mod field_layers;
+mod global_map_svg;
 mod human_overlay;
 mod map_labels;
 mod palette;
@@ -16,6 +17,7 @@ mod spherical_picking;
 mod spherical_projection;
 mod spherical_source;
 mod state;
+mod svg_util;
 
 pub(crate) use city_plan_svg::{city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb};
 pub use city_plan_svg::{render_city_plan_svg, CityPlanSvgOptions};
@@ -41,6 +43,7 @@ pub(crate) use field_layers::{
     FieldLayerPreparationCounts,
 };
 pub(crate) use field_layers::{prepare_globe_vector_glyphs, prepare_map_vector_glyphs};
+pub use global_map_svg::{render_global_map_svg, GlobalMapSvgInput, GlobalMapSvgOptions};
 pub use human_overlay::{
     anchored_spherical_chaikin, human_route_visible_at_px_per_rad, prepare_pass_markers,
     project_spherical_arc_split_at_seam, resolve_dry_anchors, HumanGlobeMarker,

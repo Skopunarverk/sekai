@@ -115,6 +115,8 @@ pub enum SphericalCanvasAction {
     AdvanceVectorPhase { frame_delta_seconds: f32 },
     /// Rebuilds the current spherical world from authored parameters.
     RegenerateAsSpherical,
+    /// Exports the current global world view as a high-resolution standalone vector SVG.
+    ExportGlobalMapSvg,
 }
 
 /// Exact downstream work requested by one declarative canvas action.
@@ -225,6 +227,8 @@ pub struct SphericalCanvasState {
     composite_dirty: bool,
     /// Labels placed by the last painted frame; label picking reads exactly what was drawn.
     placed_labels: crate::view::PlacedMapLabels,
+    /// Transient status line from the latest global SVG map export.
+    global_export_status: Option<String>,
 }
 
 impl Default for SphericalCanvasState {
@@ -259,6 +263,7 @@ impl Default for SphericalCanvasState {
             hovered_direction: None,
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
+            global_export_status: None,
             composite_dirty: true,
         }
     }
@@ -514,6 +519,7 @@ impl SphericalCanvasState {
             SphericalCanvasAction::RegenerateAsSpherical => {
                 Ok(SphericalCanvasInvalidation::WORLD_REGENERATION)
             }
+            SphericalCanvasAction::ExportGlobalMapSvg => Ok(SphericalCanvasInvalidation::NONE),
         }
     }
 
@@ -598,6 +604,46 @@ impl SphericalCanvasState {
     /// Returns whether river polylines are enabled.
     pub(crate) const fn show_rivers(&self) -> bool {
         self.show_rivers
+    }
+
+    /// Returns whether the latitude/longitude graticule is enabled.
+    pub(crate) const fn show_graticule(&self) -> bool {
+        self.show_graticule
+    }
+
+    /// Returns whether M4 political/frontier borders are enabled.
+    pub(crate) const fn show_borders(&self) -> bool {
+        self.show_borders
+    }
+
+    /// Returns whether M2 overland roads are enabled.
+    pub(crate) const fn show_roads(&self) -> bool {
+        self.show_roads
+    }
+
+    /// Returns whether M3a maritime/river waterways are enabled.
+    pub(crate) const fn show_waterways(&self) -> bool {
+        self.show_waterways
+    }
+
+    /// Returns whether M2/M4 settlement markers are enabled.
+    pub(crate) const fn show_settlements(&self) -> bool {
+        self.show_settlements
+    }
+
+    /// Returns whether M1 mountain-pass markers are enabled.
+    pub(crate) const fn show_passes(&self) -> bool {
+        self.show_passes
+    }
+
+    /// Returns whether M5 place-name labels are enabled.
+    pub(crate) const fn show_place_labels(&self) -> bool {
+        self.show_place_labels
+    }
+
+    /// Updates the transient global map export status banner.
+    pub(crate) fn set_global_export_status(&mut self, status: Option<String>) {
+        self.global_export_status = status;
     }
 
     /// Returns whether the dedicated right-side hover panel is visible.
@@ -1099,6 +1145,7 @@ impl SphericalCanvasStateWire {
             hovered_direction: None,
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
+            global_export_status: None,
             composite_dirty: true,
         })
     }
@@ -1404,6 +1451,7 @@ impl SphericalCanvasPreferencesWire {
             hovered_direction: None,
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
+            global_export_status: None,
             composite_dirty: true,
         })
     }
@@ -2494,6 +2542,42 @@ fn show_quick_overlay_bar(
             actions.push(SphericalCanvasAction::SetAttributionBadgeVisible(badge));
         }
     });
+
+    // Global high-resolution vector SVG export trigger.
+    let export_button = egui::Button::new(
+        egui::RichText::new("导出地图")
+            .size(11.5)
+            .color(theme::rgb(p.ink_secondary)),
+    )
+    .fill(theme::rgb(p.card_bg))
+    .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
+    .corner_radius(egui::CornerRadius::same(5));
+    if ui
+        .add(export_button)
+        .on_hover_text(
+            "导出当前世界高清矢量 SVG 全图（2048 px，含地形浮雕、叠加图层、河流、国界、路网、水运、资源商路与 M5 地名）",
+        )
+        .clicked()
+    {
+        actions.push(SphericalCanvasAction::ExportGlobalMapSvg);
+    }
+    if let Some(status) = state.global_export_status.clone() {
+        let dismiss = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(format!("{status}  ×"))
+                        .size(10.5)
+                        .color(theme::rgb(p.status_ok)),
+                )
+                .fill(theme::rgb(p.card_bg))
+                .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
+                .corner_radius(egui::CornerRadius::same(4)),
+            )
+            .on_hover_text("点击关闭提示");
+        if dismiss.clicked() {
+            state.global_export_status = None;
+        }
+    }
 }
 
 fn show_mineral_subribbon(

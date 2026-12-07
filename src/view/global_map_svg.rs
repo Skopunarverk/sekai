@@ -1,0 +1,1665 @@
+//! High-resolution pure-Rust vector SVG exporter for the global spherical world atlas.
+//!
+//! Combines a lossless embedded PNG relief/composite backdrop (matching the live fine-bed
+//! hypsometric terrain, Horn 1981 NW-315° hillshading, and active 4-slot composite overlays)
+//! with crisp vector layers clipped to the exact projection outline: graticule, rivers,
+//! M4 borders, M2 roads, M3a waterways, M3b resource trade corridors/spurs/chokepoints,
+//! M1 passes, M2/M4 settlements, mineral deposit pins, M5 collision-free labels,
+//! archival cartouche header, compact legend, and attribution badge.
+//!
+//! All colors derive strictly from `crate::view::palette` (SSOT), and PNG/Base64/XML encoding
+//! reuses `crate::view::svg_util` (DRY, zero external dependencies, full `wasm32` support).
+
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI};
+use std::fmt::Write as _;
+
+use super::human_overlay::{
+    project_spherical_arc_split_at_seam, HumanMapMarker, HumanMapRoadSegment, HumanMarkerShape,
+    HumanRoadLodTier, PreparedHumanGlobeGeometry, TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+};
+use super::map_labels::{
+    place_map_labels, AreaLabelLayer, LabelPlacementRequest, MapLabelFont, PlacedMapLabels,
+    PreparedMapLabels, REGIONAL_LABEL_MIN_PX_PER_RAD,
+};
+use super::palette::{
+    mineral_category_rgb, mineral_category_shape, mineral_grade_marker_scale, place_label_colors,
+    terrain_water_color, MineralMarkerShape, GLOBAL_MAP_EXPORT_PALETTE,
+    HYPSOMETRIC_DISPLAY_RADIUS_M, MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA,
+    MINERAL_MARKER_SHADOW_RGBA, POLITY_BORDER_CORE_LINEAR, RESOURCE_CHOKEPOINT_RING_RGBA,
+    RESOURCE_MINING_SPUR_RGBA, RESOURCE_TRADE_CORRIDOR_CASING_RGBA,
+    RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA, RESOURCE_TRADE_CORRIDOR_INTL_RGBA,
+    ROAD_TRUNK_CORE_LINEAR, SETTLEMENT_CAPITAL_FILL_LINEAR, SETTLEMENT_CAPITAL_OUTLINE_LINEAR,
+    WATERWAY_SEA_MAJOR_LINEAR,
+};
+use super::spherical_mesh::RiverPolylineSegment;
+use super::spherical_picking::SphericalEntityLocator;
+use super::spherical_projection::{
+    ProjectionBounds, ProjectionPoint, SphericalProjection, SphericalProjectionKind,
+};
+use super::svg_util::{
+    encode_base64, encode_stored_rgb_png, hex_rgb, linear_rgba_to_css, linear_to_srgb_u8, rgba_css,
+    xml_escape,
+};
+use crate::world::human::ResourceTradeSnapshot;
+use crate::world::natural::{
+    AtlasTerrainSnapshot, MineralCategory, MineralGrade, MineralLayerSnapshot, SurfaceWaterKind,
+};
+use crate::world::spatial::{SphericalSurfaceSnapshot, UnitVector3};
+
+const COMPOSITE_SLOTS_PER_CELL: usize = 4;
+const DEFAULT_EXPORT_WIDTH_PX: u32 = 2_048;
+const DEFAULT_RASTER_WIDTH_PX: u32 = 1_280;
+const PLATE_MARGIN_X: f64 = 44.0;
+const PLATE_MARGIN_TOP: f64 = 72.0;
+const PLATE_MARGIN_BOTTOM: f64 = 44.0;
+const TROPIC_LAT_DEG: f64 = 23.436;
+const POLAR_CIRCLE_LAT_DEG: f64 = 66.564;
+
+/// Presentation options controlling projection, resolution, and visible layers in an exported
+/// global world atlas SVG.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalMapSvgOptions {
+    /// Output SVG viewport width in user units / pixels (`1024..=4096`, default `2048`).
+    pub width_px: u32,
+    /// Embedded relief backdrop raster width in pixels (`512..=2048`, default `1280`).
+    pub raster_width_px: u32,
+    /// Active 2D projection and central meridian.
+    pub projection: SphericalProjection,
+    /// World seed shown in the title cartouche.
+    pub seed: u64,
+    /// Primary atlas plate title (e.g. `"Sekai World Atlas"`).
+    pub title: String,
+    /// Secondary subtitle describing active fill/overlay layers.
+    pub subtitle: String,
+    /// Render latitude/longitude graticule (30° grid, equator, tropics, polar circles).
+    pub show_graticule: bool,
+    /// Render vector river polylines.
+    pub show_rivers: bool,
+    /// Render M4 political and tribal-frontier borders.
+    pub show_borders: bool,
+    /// Render M2 overland road hierarchy.
+    pub show_roads: bool,
+    /// Render M3a maritime and inland river waterways.
+    pub show_waterways: bool,
+    /// Render M2/M4 tiered settlement emblems.
+    pub show_settlements: bool,
+    /// Render M1 mountain-pass diamonds.
+    pub show_passes: bool,
+    /// Render M5 collision-free cartographic place labels.
+    pub show_place_labels: bool,
+    /// Render natural mineral deposit pins.
+    pub show_deposits: bool,
+    /// Render M3b mining spurs, strategic resource trade corridors, and chokepoints.
+    pub show_resource_trade: bool,
+    /// Render the cartographic attribution badge in the lower-right margin.
+    pub show_attribution_badge: bool,
+    /// Territory area-label set (`Polities` or `Cultures`).
+    pub area_label_layer: AreaLabelLayer,
+    /// Optional single-species mineral filter matching the live UI focus.
+    pub focused_species_id: Option<String>,
+    /// Optional mineral category filter matching the live UI filter.
+    pub category_filter: Option<MineralCategory>,
+}
+
+impl Default for GlobalMapSvgOptions {
+    fn default() -> Self {
+        let projection = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0)
+            .expect("zero meridian is finite");
+        Self {
+            width_px: DEFAULT_EXPORT_WIDTH_PX,
+            raster_width_px: DEFAULT_RASTER_WIDTH_PX,
+            projection,
+            seed: 42,
+            title: "SEKAI WORLD ATLAS".to_owned(),
+            subtitle: "Equal Earth Projection".to_owned(),
+            show_graticule: true,
+            show_rivers: true,
+            show_borders: true,
+            show_roads: true,
+            show_waterways: true,
+            show_settlements: true,
+            show_passes: false,
+            show_place_labels: true,
+            show_deposits: false,
+            show_resource_trade: false,
+            show_attribution_badge: true,
+            area_label_layer: AreaLabelLayer::Polities,
+            focused_species_id: None,
+            category_filter: None,
+        }
+    }
+}
+
+/// Read-only world and presentation inputs consumed by [`render_global_map_svg`].
+pub struct GlobalMapSvgInput<'a> {
+    /// Authoritative spherical Voronoi surface.
+    pub surface: &'a SphericalSurfaceSnapshot,
+    /// Spatial cell locator matching the published surface.
+    pub locator: &'a SphericalEntityLocator,
+    /// Optional Civ Atlas terrain snapshot providing fine-bed elevation and shoreline masks.
+    pub atlas: Option<&'a AtlasTerrainSnapshot>,
+    /// Per-cell linear RGBA fill colors from the active `PreparedCellField`.
+    pub fill_colors: &'a [[f32; 4]],
+    /// Whether the active fill is hypsometric elevation (enables fine-bed terrain + hillshade).
+    pub use_fine_terrain_relief: bool,
+    /// Hypsometric elevation display half-range in metres (matches `terrain_water_color`).
+    pub display_radius_m: f64,
+    /// Optional 4-slot `[DryLand, Ocean, Lake, Coarse]` premultiplied linear RGBA composite stack.
+    pub composite_overlay: Option<&'a [[f32; 4]]>,
+    /// Active river polylines from the published world.
+    pub rivers: &'a [RiverPolylineSegment],
+    /// Optional M1–M4 projection-independent human geography presentation geometry.
+    pub human_geometry: Option<&'a PreparedHumanGlobeGeometry>,
+    /// Optional M5 prepared place-name label candidates.
+    pub map_labels: Option<&'a PreparedMapLabels>,
+    /// Optional natural mineral layer snapshot.
+    pub minerals: Option<&'a MineralLayerSnapshot>,
+    /// Optional M3b resource trade snapshot.
+    pub resource_trade: Option<&'a ResourceTradeSnapshot>,
+    /// Attribution line rendered when `show_attribution_badge` is enabled.
+    pub attribution_text: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MapLayout {
+    width_px: u32,
+    height_px: u32,
+    map_x: f64,
+    map_y: f64,
+    map_w: f64,
+    map_h: f64,
+    bounds: ProjectionBounds,
+    px_per_rad: f64,
+}
+
+impl MapLayout {
+    fn from_options(opts: &GlobalMapSvgOptions) -> Self {
+        let width_px = opts.width_px.clamp(1_024, 4_096);
+        let bounds = opts.projection.bounds();
+        let span_x = (bounds.max_x() - bounds.min_x()).max(1.0e-6);
+        let span_y = (bounds.max_y() - bounds.min_y()).max(1.0e-6);
+        let aspect = span_x / span_y;
+        let map_w = f64::from(width_px) - 2.0 * PLATE_MARGIN_X;
+        let map_h = (map_w / aspect).round().max(320.0);
+        let height_px = (map_h + PLATE_MARGIN_TOP + PLATE_MARGIN_BOTTOM).round() as u32;
+        let px_per_rad = map_w / (2.0 * PI);
+        Self {
+            width_px,
+            height_px,
+            map_x: PLATE_MARGIN_X,
+            map_y: PLATE_MARGIN_TOP,
+            map_w,
+            map_h,
+            bounds,
+            px_per_rad,
+        }
+    }
+
+    #[inline]
+    fn proj_to_svg(&self, px: f64, py: f64) -> (f32, f32) {
+        let u = (px - self.bounds.min_x()) / (self.bounds.max_x() - self.bounds.min_x());
+        let v = (self.bounds.max_y() - py) / (self.bounds.max_y() - self.bounds.min_y());
+        (
+            (self.map_x + u * self.map_w) as f32,
+            (self.map_y + v * self.map_h) as f32,
+        )
+    }
+
+    #[inline]
+    fn svg_to_proj(&self, sx: f64, sy: f64) -> ProjectionPoint {
+        let u = (sx - self.map_x) / self.map_w;
+        let v = (sy - self.map_y) / self.map_h;
+        ProjectionPoint::new(
+            self.bounds.min_x() + u * (self.bounds.max_x() - self.bounds.min_x()),
+            self.bounds.max_y() - v * (self.bounds.max_y() - self.bounds.min_y()),
+        )
+    }
+
+    #[inline]
+    fn stroke_scale(&self) -> f32 {
+        (self.map_w as f32 / 1_400.0).clamp(0.75, 2.2)
+    }
+}
+
+/// Renders the published global world as a standalone, self-contained high-resolution vector SVG.
+///
+/// # Arguments
+///
+/// * `input` - Read-only world snapshots, active field colors, and overlay geometry
+/// * `opts` - Projection, output dimensions, and layer visibility toggles
+///
+/// # Returns
+///
+/// Complete UTF-8 SVG document string suitable for direct disk writing or clipboard copy.
+pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgOptions) -> String {
+    let layout = MapLayout::from_options(opts);
+    let pal = &GLOBAL_MAP_EXPORT_PALETTE;
+    let scale = layout.stroke_scale();
+
+    let (raster_w, raster_h, backdrop_rgb) = rasterize_global_backdrop(input, opts, &layout);
+    let png = encode_stored_rgb_png(raster_w, raster_h, &backdrop_rgb);
+    let b64 = encode_base64(&png);
+    let outline_path = build_projection_outline_path(opts.projection, &layout);
+
+    let mut out = String::with_capacity(b64.len() + 96 * 1024);
+    let _ = writeln!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">",
+        layout.width_px, layout.height_px, layout.width_px, layout.height_px
+    );
+    let _ = writeln!(
+        out,
+        "<title>{} (Seed {})</title>",
+        xml_escape(&opts.title),
+        opts.seed
+    );
+    let _ = writeln!(out, "<defs>");
+    let _ = writeln!(
+        out,
+        "<clipPath id=\"proj-clip\"><path d=\"{outline_path}\"/></clipPath>"
+    );
+    let _ = writeln!(out, "</defs>");
+
+    // 1. Archival parchment sheet & double plate border.
+    let _ = writeln!(
+        out,
+        "<rect width=\"{}\" height=\"{}\" fill=\"{}\"/>",
+        layout.width_px,
+        layout.height_px,
+        hex_rgb(pal.parchment_bg)
+    );
+    let _ = writeln!(
+        out,
+        "<rect x=\"12\" y=\"12\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.6\"/>",
+        layout.width_px - 24,
+        layout.height_px - 24,
+        hex_rgb(pal.frame_outer)
+    );
+    let _ = writeln!(
+        out,
+        "<rect x=\"16.5\" y=\"16.5\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"0.75\"/>",
+        layout.width_px - 33,
+        layout.height_px - 33,
+        rgba_css(pal.frame_inner)
+    );
+
+    // 2. Clipped map interior: relief PNG + all vector geographic & human layers.
+    let _ = writeln!(out, "<g id=\"map-body\" clip-path=\"url(#proj-clip)\">");
+    let _ = writeln!(
+        out,
+        "<image x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,{b64}\"/>",
+        layout.map_x, layout.map_y, layout.map_w, layout.map_h
+    );
+
+    if opts.show_graticule {
+        write_graticule(&mut out, opts.projection, &layout, scale);
+    }
+    if opts.show_rivers && !input.rivers.is_empty() {
+        write_rivers(&mut out, input.rivers, opts.projection, &layout, scale);
+    }
+
+    let human_prims = input
+        .human_geometry
+        .map(|geom| geom.project_for_view(opts.projection));
+
+    if let Some(prims) = &human_prims {
+        if opts.show_borders && !prims.map_borders.is_empty() {
+            write_human_segment_layer(&mut out, "borders", &prims.map_borders, &layout, scale);
+        }
+        if opts.show_waterways && !prims.map_waterways.is_empty() {
+            write_human_segment_layer(&mut out, "waterways", &prims.map_waterways, &layout, scale);
+        }
+        if opts.show_roads && !prims.map_roads.is_empty() {
+            write_human_segment_layer(&mut out, "roads", &prims.map_roads, &layout, scale);
+        }
+    }
+
+    if opts.show_resource_trade {
+        if let (Some(atlas), Some(geom), Some(minerals), Some(trade)) = (
+            input.atlas,
+            input.human_geometry,
+            input.minerals,
+            input.resource_trade,
+        ) {
+            write_resource_trade_layer(
+                &mut out,
+                (atlas, geom, minerals, trade),
+                opts,
+                &layout,
+                scale,
+            );
+        }
+    }
+
+    if let Some(prims) = &human_prims {
+        if opts.show_passes && !prims.map_passes.is_empty() {
+            write_marker_layer(&mut out, "passes", &prims.map_passes, &layout, scale);
+        }
+        if opts.show_settlements && !prims.map_settlements.is_empty() {
+            write_marker_layer(
+                &mut out,
+                "settlements",
+                &prims.map_settlements,
+                &layout,
+                scale,
+            );
+        }
+    }
+
+    if opts.show_deposits {
+        if let Some(minerals) = input.minerals {
+            write_mineral_deposits(&mut out, minerals, opts, &layout, scale);
+        }
+    }
+
+    if opts.show_place_labels {
+        if let Some(labels) = input.map_labels {
+            write_place_labels(&mut out, labels, input.locator, opts, &layout);
+        }
+    }
+    let _ = writeln!(out, "</g>");
+
+    // 3. Crisp double neatline framing the projection silhouette.
+    let _ = writeln!(
+        out,
+        "<g id=\"projection-frame\" fill=\"none\"><path d=\"{outline_path}\" stroke=\"{}\" stroke-width=\"1.4\"/></g>",
+        hex_rgb(pal.frame_outer)
+    );
+
+    // 4. Editorial header cartouche, compact inline legend & footer attribution.
+    write_header_and_legend(&mut out, opts, &layout);
+    write_footer(&mut out, input.attribution_text, opts, &layout);
+
+    let _ = writeln!(out, "</svg>");
+    out
+}
+
+/// Rasterizes the high-resolution shaded relief + active composite overlay backdrop inside the
+/// projection outline, matching the live GPU renderer's exact color formulas.
+fn rasterize_global_backdrop(
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+) -> (u32, u32, Vec<u8>) {
+    let rw = opts.raster_width_px.clamp(512, 2_048);
+    let aspect = (layout.bounds.max_x() - layout.bounds.min_x())
+        / (layout.bounds.max_y() - layout.bounds.min_y()).max(1.0e-6);
+    let rh = ((f64::from(rw) / aspect).round() as u32).max(256);
+    let total = (rw as usize) * (rh as usize);
+    let parchment = GLOBAL_MAP_EXPORT_PALETTE.parchment_bg;
+    let mut rgb = vec![0u8; total * 3];
+    for px in rgb.chunks_exact_mut(3) {
+        px.copy_from_slice(&parchment);
+    }
+
+    let mut interior_pixels: Vec<usize> = Vec::with_capacity(total);
+    let mut interior_dirs: Vec<[f64; 3]> = Vec::with_capacity(total);
+    let span_x = layout.bounds.max_x() - layout.bounds.min_x();
+    let span_y = layout.bounds.max_y() - layout.bounds.min_y();
+
+    for iy in 0..rh {
+        let py = layout.bounds.max_y() - (f64::from(iy) + 0.5) / f64::from(rh) * span_y;
+        for ix in 0..rw {
+            let px = layout.bounds.min_x() + (f64::from(ix) + 0.5) / f64::from(rw) * span_x;
+            let pt = ProjectionPoint::new(px, py);
+            if !opts.projection.outline_contains(pt) {
+                continue;
+            }
+            if let Ok(dir) = opts.projection.inverse(pt) {
+                interior_pixels.push((iy as usize) * (rw as usize) + (ix as usize));
+                interior_dirs.push(dir.components());
+            }
+        }
+    }
+
+    let display_radius_m = if input.display_radius_m.is_finite() && input.display_radius_m > 100.0 {
+        input.display_radius_m
+    } else {
+        f64::from(HYPSOMETRIC_DISPLAY_RADIUS_M)
+    };
+
+    if let Some(atlas) = input.atlas {
+        if let Ok(samples) = atlas.sample_surface_batch(&interior_dirs, &|| false) {
+            // Store dry-land elevation and water mask on the 2D raster for Horn NW-315° hillshade
+            // and crisp coastline accent without any additional surface evaluations.
+            let mut elev_grid = vec![f32::NAN; total];
+            let mut water_grid = vec![0u8; total]; // 0=outside, 1=dry, 2=ocean, 3=lake
+            let mut cell_grid = vec![u32::MAX; total];
+            for (&pix, sample) in interior_pixels.iter().zip(&samples) {
+                elev_grid[pix] = sample.bed_elevation_m as f32;
+                water_grid[pix] = match sample.water {
+                    SurfaceWaterKind::DryLand => 1,
+                    SurfaceWaterKind::Ocean => 2,
+                    SurfaceWaterKind::Lake => 3,
+                };
+                cell_grid[pix] = sample.source_cell as u32;
+            }
+
+            // Approximate planar ground step per pixel at equator (~40,075 km / rw).
+            let pixel_step_m = 40_075_000.0_f32 / (rw as f32);
+            let rw_u = rw as usize;
+            let rh_u = rh as usize;
+
+            for &pix in &interior_pixels {
+                let water_code = water_grid[pix];
+                let water = match water_code {
+                    2 => SurfaceWaterKind::Ocean,
+                    3 => SurfaceWaterKind::Lake,
+                    _ => SurfaceWaterKind::DryLand,
+                };
+                let cell = cell_grid[pix] as usize;
+                let elev = elev_grid[pix];
+
+                let mut base = if input.use_fine_terrain_relief {
+                    let c = terrain_water_color(elev, 0.0, display_radius_m, water).components();
+                    [c[0], c[1], c[2]]
+                } else {
+                    input
+                        .fill_colors
+                        .get(cell)
+                        .map_or([0.2, 0.24, 0.28], |c| [c[0], c[1], c[2]])
+                };
+
+                // Horn (1981) NW-315° relief shading on dry land + subtle crisp shoreline edge.
+                if water_code == 1 {
+                    let ix = pix % rw_u;
+                    let iy = pix / rw_u;
+                    let sample_elev = |x: usize, y: usize| -> f32 {
+                        let idx = y * rw_u + x;
+                        let e = elev_grid[idx];
+                        if e.is_finite() {
+                            e
+                        } else {
+                            elev
+                        }
+                    };
+                    let xm = ix.saturating_sub(1);
+                    let xp = (ix + 1).min(rw_u - 1);
+                    let ym = iy.saturating_sub(1);
+                    let yp = (iy + 1).min(rh_u - 1);
+                    let dz_dx = (sample_elev(xp, iy) - sample_elev(xm, iy)) / (2.0 * pixel_step_m);
+                    let dz_dy = (sample_elev(ix, yp) - sample_elev(ix, ym)) / (2.0 * pixel_step_m);
+                    // Vertical exaggeration tuned for global-scale atlas legibility.
+                    let exag = 6.5_f32;
+                    let nx = -dz_dx * exag;
+                    let ny = -dz_dy * exag;
+                    let nz = 1.0_f32;
+                    let inv_len = (nx * nx + ny * ny + nz * nz).sqrt().recip();
+                    // Sun from NW-315° at 42° elevation.
+                    let dot = (nx * -0.525 + ny * -0.525 + nz * 0.669) * inv_len;
+                    let shade = if input.use_fine_terrain_relief {
+                        (0.84 + 0.30 * dot.clamp(0.0, 1.0)).clamp(0.76, 1.14)
+                    } else {
+                        (0.92 + 0.14 * dot.clamp(0.0, 1.0)).clamp(0.88, 1.06)
+                    };
+                    base[0] *= shade;
+                    base[1] *= shade;
+                    base[2] *= shade;
+
+                    let touches_water = [
+                        water_grid[iy * rw_u + xm],
+                        water_grid[iy * rw_u + xp],
+                        water_grid[ym * rw_u + ix],
+                        water_grid[yp * rw_u + ix],
+                    ]
+                    .into_iter()
+                    .any(|w| w == 2 || w == 3);
+                    if touches_water {
+                        base[0] *= 0.80;
+                        base[1] *= 0.80;
+                        base[2] *= 0.82;
+                    }
+                }
+
+                // Composite active 4-slot premultiplied linear overlay on top of relief.
+                if let Some(overlay) = input.composite_overlay {
+                    let slot = match water {
+                        SurfaceWaterKind::DryLand => 0,
+                        SurfaceWaterKind::Ocean => 1,
+                        SurfaceWaterKind::Lake => 2,
+                    };
+                    if let Some(ov) = overlay.get(cell * COMPOSITE_SLOTS_PER_CELL + slot) {
+                        let inv_a = (1.0 - ov[3]).clamp(0.0, 1.0);
+                        base[0] = ov[0] + base[0] * inv_a;
+                        base[1] = ov[1] + base[1] * inv_a;
+                        base[2] = ov[2] + base[2] * inv_a;
+                    }
+                }
+
+                let dst = pix * 3;
+                rgb[dst] = linear_to_srgb_u8(base[0]);
+                rgb[dst + 1] = linear_to_srgb_u8(base[1]);
+                rgb[dst + 2] = linear_to_srgb_u8(base[2]);
+            }
+            return (rw, rh, rgb);
+        }
+    }
+
+    // Fallback for non-Atlas (e.g. Formation) worlds: locate each pixel on the Voronoi surface.
+    for (&pix, &dc) in interior_pixels.iter().zip(&interior_dirs) {
+        let Ok(dir) = UnitVector3::new(dc[0], dc[1], dc[2]) else {
+            continue;
+        };
+        let Some(cell_id) = input.locator.locate_cell(dir) else {
+            continue;
+        };
+        let cell = cell_id.raw() as usize;
+        let mut base = input
+            .fill_colors
+            .get(cell)
+            .map_or([0.2, 0.24, 0.28], |c| [c[0], c[1], c[2]]);
+        if let Some(overlay) = input.composite_overlay {
+            if let Some(ov) = overlay.get(cell * COMPOSITE_SLOTS_PER_CELL + 3) {
+                let inv_a = (1.0 - ov[3]).clamp(0.0, 1.0);
+                base[0] = ov[0] + base[0] * inv_a;
+                base[1] = ov[1] + base[1] * inv_a;
+                base[2] = ov[2] + base[2] * inv_a;
+            }
+        }
+        let dst = pix * 3;
+        rgb[dst] = linear_to_srgb_u8(base[0]);
+        rgb[dst + 1] = linear_to_srgb_u8(base[1]);
+        rgb[dst + 2] = linear_to_srgb_u8(base[2]);
+    }
+
+    (rw, rh, rgb)
+}
+
+fn build_projection_outline_path(projection: SphericalProjection, layout: &MapLayout) -> String {
+    const STEPS: usize = 72;
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(STEPS * 2 + 4);
+    for i in 0..=STEPS {
+        let lat = -FRAC_PI_2 + PI * (i as f64) / (STEPS as f64);
+        if let Ok(p) = projection.forward_latitude_relative_longitude(lat, PI) {
+            pts.push(layout.proj_to_svg(p.x(), p.y()));
+        }
+    }
+    for i in (0..=STEPS).rev() {
+        let lat = -FRAC_PI_2 + PI * (i as f64) / (STEPS as f64);
+        if let Ok(p) = projection.forward_latitude_relative_longitude(lat, -PI) {
+            pts.push(layout.proj_to_svg(p.x(), p.y()));
+        }
+    }
+    let mut d = String::with_capacity(pts.len() * 14);
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let cmd = if i == 0 { 'M' } else { 'L' };
+        let _ = write!(d, "{cmd}{x:.1},{y:.1} ");
+    }
+    d.push('Z');
+    d
+}
+
+fn write_graticule(
+    out: &mut String,
+    projection: SphericalProjection,
+    layout: &MapLayout,
+    scale: f32,
+) {
+    let pal = &GLOBAL_MAP_EXPORT_PALETTE;
+    let minor = rgba_css(pal.graticule_minor);
+    let equator = rgba_css(pal.graticule_equator);
+    let tropic = rgba_css(pal.graticule_tropic);
+
+    let _ = writeln!(out, "<g id=\"graticule\" fill=\"none\">");
+    // Meridians every 30 degrees.
+    let mut d_meridians = String::new();
+    for step in -5..=5 {
+        let rel_lon = (f64::from(step) * 30.0).to_radians();
+        for k in 0..=48 {
+            let lat = -FRAC_PI_2 + PI * (k as f64) / 48.0;
+            if let Ok(p) = projection.forward_latitude_relative_longitude(lat, rel_lon) {
+                let (x, y) = layout.proj_to_svg(p.x(), p.y());
+                let cmd = if k == 0 { 'M' } else { 'L' };
+                let _ = write!(d_meridians, "{cmd}{x:.1},{y:.1} ");
+            }
+        }
+    }
+    // Parallels every 30 degrees (excluding equator drawn separately).
+    for deg in [-60.0_f64, -30.0, 30.0, 60.0] {
+        let lat = deg.to_radians();
+        for k in 0..=48 {
+            let rel_lon = -PI + 2.0 * PI * (k as f64) / 48.0;
+            if let Ok(p) = projection.forward_latitude_relative_longitude(lat, rel_lon) {
+                let (x, y) = layout.proj_to_svg(p.x(), p.y());
+                let cmd = if k == 0 { 'M' } else { 'L' };
+                let _ = write!(d_meridians, "{cmd}{x:.1},{y:.1} ");
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<path d=\"{d_meridians}\" stroke=\"{minor}\" stroke-width=\"{:.2}\"/>",
+        0.55 * scale
+    );
+
+    // Equator.
+    let mut d_eq = String::new();
+    for k in 0..=48 {
+        let rel_lon = -PI + 2.0 * PI * (k as f64) / 48.0;
+        if let Ok(p) = projection.forward_latitude_relative_longitude(0.0, rel_lon) {
+            let (x, y) = layout.proj_to_svg(p.x(), p.y());
+            let cmd = if k == 0 { 'M' } else { 'L' };
+            let _ = write!(d_eq, "{cmd}{x:.1},{y:.1} ");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<path d=\"{d_eq}\" stroke=\"{equator}\" stroke-width=\"{:.2}\"/>",
+        0.9 * scale
+    );
+
+    // Tropics and Polar Circles (subtle cartographic dashed parallels).
+    let mut d_spec = String::new();
+    for deg in [
+        -POLAR_CIRCLE_LAT_DEG,
+        -TROPIC_LAT_DEG,
+        TROPIC_LAT_DEG,
+        POLAR_CIRCLE_LAT_DEG,
+    ] {
+        let lat = deg.to_radians();
+        for k in 0..=48 {
+            let rel_lon = -PI + 2.0 * PI * (k as f64) / 48.0;
+            if let Ok(p) = projection.forward_latitude_relative_longitude(lat, rel_lon) {
+                let (x, y) = layout.proj_to_svg(p.x(), p.y());
+                let cmd = if k == 0 { 'M' } else { 'L' };
+                let _ = write!(d_spec, "{cmd}{x:.1},{y:.1} ");
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<path d=\"{d_spec}\" stroke=\"{tropic}\" stroke-width=\"{:.2}\" stroke-dasharray=\"{:.1} {:.1}\"/>",
+        0.65 * scale,
+        4.5 * scale,
+        3.5 * scale
+    );
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_rivers(
+    out: &mut String,
+    rivers: &[RiverPolylineSegment],
+    projection: SphericalProjection,
+    layout: &MapLayout,
+    scale: f32,
+) {
+    // Bucket rivers into 3 hydraulic width classes so the SVG stays compact and tapered.
+    let mut buckets: [String; 3] = [String::new(), String::new(), String::new()];
+    let mut last_end: [Option<(f32, f32)>; 3] = [None; 3];
+    for seg in rivers {
+        let (Ok(a), Ok(b)) = (
+            UnitVector3::new(seg.start[0], seg.start[1], seg.start[2]),
+            UnitVector3::new(seg.end[0], seg.end[1], seg.end[2]),
+        ) else {
+            continue;
+        };
+        let w = seg.width_m.unwrap_or(120.0);
+        let bucket = if w >= 650.0 {
+            2
+        } else if w >= 220.0 {
+            1
+        } else {
+            0
+        };
+        for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
+            let s0 = layout.proj_to_svg(f64::from(p0[0]), f64::from(p0[1]));
+            let s1 = layout.proj_to_svg(f64::from(p1[0]), f64::from(p1[1]));
+            append_stitched_segment(&mut buckets[bucket], &mut last_end[bucket], s0, s1);
+        }
+    }
+    let color = rgba_css(GLOBAL_MAP_EXPORT_PALETTE.river_ink);
+    let widths = [0.65 * scale, 1.05 * scale, 1.55 * scale];
+    let _ = writeln!(
+        out,
+        "<g id=\"rivers\" fill=\"none\" stroke=\"{color}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    );
+    for (d, w) in buckets.iter().zip(widths) {
+        if !d.is_empty() {
+            let _ = writeln!(out, "<path d=\"{d}\" stroke-width=\"{w:.2}\"/>");
+        }
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+/// Emits pre-ordered human road/border/waterway segments grouped by identical visual runs so
+/// continuous polylines share a single `<path>` element (preserving exact dashes & small file size).
+fn write_human_segment_layer(
+    out: &mut String,
+    id: &str,
+    segments: &[HumanMapRoadSegment],
+    layout: &MapLayout,
+    scale: f32,
+) {
+    let _ = writeln!(
+        out,
+        "<g id=\"{id}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    );
+    let mut cur_key: Option<(HumanRoadLodTier, [u8; 4], u32)> = None;
+    let mut cur_color = String::new();
+    let mut cur_width = 1.0_f32;
+    let mut cur_path = String::new();
+    let mut cur_last: Option<(f32, f32)> = None;
+
+    let flush = |out: &mut String,
+                 tier: HumanRoadLodTier,
+                 color: &str,
+                 width: f32,
+                 d: &mut String,
+                 scale: f32| {
+        if d.is_empty() {
+            return;
+        }
+        let dash = match tier {
+            HumanRoadLodTier::FrontierBorder => {
+                format!(
+                    " stroke-dasharray=\"{:.1} {:.1}\"",
+                    5.0 * scale,
+                    3.8 * scale
+                )
+            }
+            HumanRoadLodTier::SeaMajor => {
+                format!(
+                    " stroke-dasharray=\"{:.1} {:.1}\"",
+                    7.5 * scale,
+                    4.5 * scale
+                )
+            }
+            HumanRoadLodTier::SeaMinor => {
+                format!(
+                    " stroke-dasharray=\"{:.1} {:.1}\"",
+                    4.5 * scale,
+                    4.0 * scale
+                )
+            }
+            HumanRoadLodTier::River => {
+                format!(
+                    " stroke-dasharray=\"{:.1} {:.1}\"",
+                    4.0 * scale,
+                    2.8 * scale
+                )
+            }
+            HumanRoadLodTier::TrunkCasing
+            | HumanRoadLodTier::TrunkCore
+            | HumanRoadLodTier::Regional
+            | HumanRoadLodTier::Local
+            | HumanRoadLodTier::PolityBorder => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "<path d=\"{d}\" stroke=\"{color}\" stroke-width=\"{:.2}\"{dash}/>",
+            width * scale
+        );
+        d.clear();
+    };
+
+    for seg in segments {
+        // Keep local feeder roads subtle and only at 2K+ export resolutions.
+        if seg.lod_tier == HumanRoadLodTier::Local && layout.width_px < 1_800 {
+            continue;
+        }
+        let srgb_key = [
+            linear_to_srgb_u8(seg.color[0]),
+            linear_to_srgb_u8(seg.color[1]),
+            linear_to_srgb_u8(seg.color[2]),
+            (seg.color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let key = (
+            seg.lod_tier,
+            srgb_key,
+            (seg.width_px * 100.0).round() as u32,
+        );
+        if cur_key != Some(key) {
+            if let Some((prev_tier, _, _)) = cur_key {
+                flush(out, prev_tier, &cur_color, cur_width, &mut cur_path, scale);
+            }
+            cur_key = Some(key);
+            cur_color = linear_rgba_to_css(seg.color);
+            cur_width = seg.width_px;
+            cur_last = None;
+        }
+        let s0 = layout.proj_to_svg(f64::from(seg.start[0]), f64::from(seg.start[1]));
+        let s1 = layout.proj_to_svg(f64::from(seg.end[0]), f64::from(seg.end[1]));
+        append_stitched_segment(&mut cur_path, &mut cur_last, s0, s1);
+    }
+    if let Some((prev_tier, _, _)) = cur_key {
+        flush(out, prev_tier, &cur_color, cur_width, &mut cur_path, scale);
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_resource_trade_layer(
+    out: &mut String,
+    data: (
+        &AtlasTerrainSnapshot,
+        &PreparedHumanGlobeGeometry,
+        &MineralLayerSnapshot,
+        &ResourceTradeSnapshot,
+    ),
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+    scale: f32,
+) {
+    let (atlas, human_geometry, minerals, trade) = data;
+    let species_list = &minerals.catalog().species;
+    let focused_idx = opts
+        .focused_species_id
+        .as_deref()
+        .and_then(|id| species_list.iter().position(|s| s.id == id));
+    let species_visible = |sp_idx: usize| -> bool {
+        if let Some(f) = focused_idx {
+            return sp_idx == f;
+        }
+        if let Some(cat) = opts.category_filter {
+            return species_list.get(sp_idx).is_some_and(|s| s.category == cat);
+        }
+        true
+    };
+
+    let _ = writeln!(
+        out,
+        "<g id=\"resource-trade\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    );
+
+    // 1. Mining spurs.
+    let cells = atlas.surface().cells();
+    let mut spur_path = String::new();
+    let mut spur_last: Option<(f32, f32)> = None;
+    for spur in trade.mining_spurs() {
+        if !species_visible(spur.species_index) || spur.cells.len() < 2 {
+            continue;
+        }
+        for pair in spur.cells.windows(2) {
+            let a = cells[pair[0].raw() as usize].site;
+            let b = cells[pair[1].raw() as usize].site;
+            for [p0, p1] in project_spherical_arc_split_at_seam(opts.projection, a, b) {
+                let s0 = layout.proj_to_svg(f64::from(p0[0]), f64::from(p0[1]));
+                let s1 = layout.proj_to_svg(f64::from(p1[0]), f64::from(p1[1]));
+                append_stitched_segment(&mut spur_path, &mut spur_last, s0, s1);
+            }
+        }
+    }
+    if !spur_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "<path d=\"{spur_path}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-dasharray=\"{:.1} {:.1}\"/>",
+            rgba_css(RESOURCE_MINING_SPUR_RGBA),
+            1.35 * scale,
+            3.6 * scale,
+            2.8 * scale
+        );
+    }
+
+    // 2. Strategic resource corridors.
+    let route_geom: HashMap<_, _> = human_geometry
+        .routes()
+        .iter()
+        .map(|r| (r.id, r.points.as_slice()))
+        .collect();
+    let max_flow = trade
+        .route_metrics()
+        .iter()
+        .map(|m| m.total_flow)
+        .fold(0.0_f32, f32::max)
+        .max(1.0);
+    let casing = rgba_css(RESOURCE_TRADE_CORRIDOR_CASING_RGBA);
+    let intl_color = focused_idx
+        .and_then(|idx| species_list.get(idx))
+        .map(|sp| hex_rgb(mineral_category_rgb(sp.category)))
+        .unwrap_or_else(|| rgba_css(RESOURCE_TRADE_CORRIDOR_INTL_RGBA));
+    let dom_color = rgba_css(RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA);
+
+    let mut intl_path = String::new();
+    let mut intl_last: Option<(f32, f32)> = None;
+    let mut dom_path = String::new();
+    let mut dom_last: Option<(f32, f32)> = None;
+    for m in trade.route_metrics() {
+        let flow = if let Some(f) = focused_idx {
+            m.top_species
+                .iter()
+                .find(|c| c.species_index == f)
+                .map_or(0.0, |c| c.flow)
+        } else if let Some(cat) = opts.category_filter {
+            m.top_species
+                .iter()
+                .filter(|c| {
+                    species_list
+                        .get(c.species_index)
+                        .is_some_and(|s| s.category == cat)
+                })
+                .map(|c| c.flow)
+                .sum()
+        } else {
+            if !m.is_strategic_corridor {
+                continue;
+            }
+            m.total_flow
+        };
+        if flow <= max_flow * 0.015 {
+            continue;
+        }
+        let Some(&points) = route_geom.get(&m.route_id) else {
+            continue;
+        };
+        let is_intl = m.cross_border_flow > 0.25 * m.total_flow.max(1e-6);
+        let (dst, last) = if is_intl {
+            (&mut intl_path, &mut intl_last)
+        } else {
+            (&mut dom_path, &mut dom_last)
+        };
+        for pair in points.windows(2) {
+            for [p0, p1] in project_spherical_arc_split_at_seam(opts.projection, pair[0], pair[1]) {
+                let s0 = layout.proj_to_svg(f64::from(p0[0]), f64::from(p0[1]));
+                let s1 = layout.proj_to_svg(f64::from(p1[0]), f64::from(p1[1]));
+                append_stitched_segment(dst, last, s0, s1);
+            }
+        }
+    }
+    if !dom_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "<path d=\"{dom_path}\" stroke=\"{casing}\" stroke-width=\"{:.2}\"/>",
+            3.3 * scale
+        );
+        let _ = writeln!(
+            out,
+            "<path d=\"{dom_path}\" stroke=\"{dom_color}\" stroke-width=\"{:.2}\"/>",
+            1.8 * scale
+        );
+    }
+    if !intl_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "<path d=\"{intl_path}\" stroke=\"{casing}\" stroke-width=\"{:.2}\"/>",
+            4.2 * scale
+        );
+        let _ = writeln!(
+            out,
+            "<path d=\"{intl_path}\" stroke=\"{intl_color}\" stroke-width=\"{:.2}\"/>",
+            2.4 * scale
+        );
+    }
+
+    // 3. Strategic chokepoint rings.
+    if !trade.chokepoints().is_empty() {
+        let ring = rgba_css(RESOURCE_CHOKEPOINT_RING_RGBA);
+        let anchors: HashMap<_, _> = human_geometry
+            .settlements()
+            .iter()
+            .map(|s| (s.id, s.direction))
+            .collect();
+        for &sid in trade.chokepoints() {
+            let Some(&dir) = anchors.get(&sid) else {
+                continue;
+            };
+            if let Ok(pt) = opts.projection.forward(dir) {
+                let (cx, cy) = layout.proj_to_svg(pt.x(), pt.y());
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{:.1}\" stroke=\"{ring}\" stroke-width=\"{:.2}\"/>",
+                    6.8 * scale,
+                    1.5 * scale
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_marker_layer(
+    out: &mut String,
+    id: &str,
+    markers: &[HumanMapMarker],
+    layout: &MapLayout,
+    scale: f32,
+) {
+    let _ = writeln!(out, "<g id=\"{id}\">");
+    for m in markers {
+        let (cx, cy) = layout.proj_to_svg(f64::from(m.position[0]), f64::from(m.position[1]));
+        let r = m.radius_px * scale;
+        let fill = linear_rgba_to_css(m.fill_color);
+        let stroke = linear_rgba_to_css(m.outline_color);
+        match m.shape {
+            HumanMarkerShape::PassDiamond => {
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                    cy - r,
+                    cx + r,
+                    cy + r,
+                    cx - r,
+                    0.9 * scale
+                );
+            }
+            HumanMarkerShape::CapitalStar => {
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{r:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                    1.25 * scale
+                );
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{:.1}\" fill=\"{stroke}\"/>",
+                    (r * 0.38).max(1.2)
+                );
+            }
+            HumanMarkerShape::MetropolisDoubleRing => {
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{r:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                    1.1 * scale
+                );
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                    (r * 0.54).max(1.1),
+                    0.75 * scale
+                );
+            }
+            HumanMarkerShape::RegionalCenterDot | HumanMarkerShape::TownDot => {
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{r:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                    0.8 * scale
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_mineral_deposits(
+    out: &mut String,
+    minerals: &MineralLayerSnapshot,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+    scale: f32,
+) {
+    let species_list = &minerals.catalog().species;
+    let rim = rgba_css(MINERAL_MARKER_RIM_RGBA);
+    let shadow = rgba_css(MINERAL_MARKER_SHADOW_RGBA);
+    let bonanza = rgba_css(MINERAL_MARKER_BONANZA_RING_RGBA);
+
+    let _ = writeln!(out, "<g id=\"mineral-deposits\">");
+    for dep in minerals.deposits() {
+        let Some(sp) = species_list.get(dep.species_index) else {
+            continue;
+        };
+        if let Some(focus) = opts.focused_species_id.as_deref() {
+            if sp.id != focus {
+                continue;
+            }
+        } else if let Some(cat) = opts.category_filter {
+            if sp.category != cat {
+                continue;
+            }
+        }
+        let Ok(pt) = opts.projection.forward(dep.position) else {
+            continue;
+        };
+        let (cx, cy) = layout.proj_to_svg(pt.x(), pt.y());
+        let r = 3.2 * mineral_grade_marker_scale(dep.grade) * scale;
+        let fill = hex_rgb(mineral_category_rgb(sp.category));
+        if dep.grade == MineralGrade::Bonanza {
+            let _ = writeln!(
+                out,
+                "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{:.1}\" fill=\"none\" stroke=\"{bonanza}\" stroke-width=\"{:.2}\"/>",
+                r + 2.2 * scale,
+                1.1 * scale
+            );
+        }
+        let _ = writeln!(
+            out,
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r:.1}\" fill=\"{shadow}\"/>",
+            cx + 0.8 * scale,
+            cy + 0.9 * scale
+        );
+        match mineral_category_shape(sp.category) {
+            MineralMarkerShape::Diamond => {
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                    cy - r * 1.15,
+                    cx + r * 1.15,
+                    cy + r * 1.15,
+                    cx - r * 1.15,
+                    0.85 * scale
+                );
+            }
+            MineralMarkerShape::Square => {
+                let side = r * 1.7;
+                let _ = writeln!(
+                    out,
+                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{side:.1}\" height=\"{side:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                    cx - side * 0.5,
+                    cy - side * 0.5,
+                    0.85 * scale
+                );
+            }
+            MineralMarkerShape::Triangle => {
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{cx:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                    cy - r * 1.2,
+                    cx + r * 1.1,
+                    cy + r * 0.95,
+                    cx - r * 1.1,
+                    cy + r * 0.95,
+                    0.85 * scale
+                );
+            }
+            MineralMarkerShape::FivePointStar => {
+                let mut pts = String::new();
+                for k in 0..10 {
+                    let a = -FRAC_PI_2 + (k as f64) * PI / 5.0;
+                    let rad = if k % 2 == 0 { r * 1.3 } else { r * 0.55 };
+                    let (sa, ca) = a.sin_cos();
+                    if k > 0 {
+                        pts.push(' ');
+                    }
+                    let _ = write!(
+                        pts,
+                        "{:.1},{:.1}",
+                        cx + (ca as f32) * rad,
+                        cy + (sa as f32) * rad
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                    0.85 * scale
+                );
+            }
+            MineralMarkerShape::FourPointSparkle => {
+                let mut pts = String::new();
+                for k in 0..8 {
+                    let a = -FRAC_PI_2 + (k as f64) * PI / 4.0;
+                    let rad = if k % 2 == 0 { r * 1.35 } else { r * 0.42 };
+                    let (sa, ca) = a.sin_cos();
+                    if k > 0 {
+                        pts.push(' ');
+                    }
+                    let _ = write!(
+                        pts,
+                        "{:.1},{:.1}",
+                        cx + (ca as f32) * rad,
+                        cy + (sa as f32) * rad
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                    0.85 * scale
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_place_labels(
+    out: &mut String,
+    labels: &PreparedMapLabels,
+    locator: &SphericalEntityLocator,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+) {
+    let request = LabelPlacementRequest {
+        canvas_size: [layout.map_w, layout.map_h],
+        logical_px_per_rad: layout.px_per_rad,
+        pixels_per_point: f64::from(layout.stroke_scale()),
+        area_layer: opts.area_label_layer,
+        settlements: opts.show_settlements,
+        regional_centers: layout.px_per_rad >= REGIONAL_LABEL_MIN_PX_PER_RAD * 0.82,
+        towns: layout.px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
+        rivers: opts.show_rivers,
+    };
+
+    let placed: PlacedMapLabels = place_map_labels(
+        labels,
+        &request,
+        |dir| {
+            opts.projection.forward(dir).ok().map(|p| {
+                let (sx, sy) = layout.proj_to_svg(p.x(), p.y());
+                [f64::from(sx) - layout.map_x, f64::from(sy) - layout.map_y]
+            })
+        },
+        |local| {
+            let pt = layout.svg_to_proj(local[0] + layout.map_x, local[1] + layout.map_y);
+            if !opts.projection.outline_contains(pt) {
+                return None;
+            }
+            opts.projection
+                .inverse(pt)
+                .ok()
+                .and_then(|dir| locator.locate_cell(dir))
+        },
+        |role, ch, font_px| estimate_latin_glyph_width_em(role, ch) * font_px,
+    );
+
+    let _ = writeln!(out, "<g id=\"place-labels\">");
+    for label in &placed.labels {
+        let Some(candidate) = labels.candidate(label.candidate) else {
+            continue;
+        };
+        let colors = place_label_colors(label.style);
+        let ink = rgba_css(colors.ink);
+        let halo = rgba_css(colors.halo);
+        let (family, italic, weight) = svg_font_attrs(label.style.font());
+        let tracking = label.font_px * label.style.tracking_em();
+        let halo_w = (label.font_px * 0.22).clamp(1.6, 3.2);
+
+        if !label.lines.is_empty() {
+            for line in &placed.lines[label.lines.clone()] {
+                let text = xml_escape(&candidate.text[line.text_range.clone()]);
+                let x = layout.map_x + line.center[0];
+                let y = layout.map_y + line.center[1];
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"{family}\" font-size=\"{:.1}\" font-weight=\"{weight}\"{italic} letter-spacing=\"{tracking:.2}\" fill=\"{ink}\" stroke=\"{halo}\" stroke-width=\"{halo_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\">{text}</text>",
+                    label.font_px
+                );
+            }
+        } else {
+            for (ch, glyph) in candidate
+                .text
+                .chars()
+                .zip(&placed.glyphs[label.glyphs.clone()])
+            {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let x = layout.map_x + glyph.center[0];
+                let y = layout.map_y + glyph.center[1];
+                let deg = glyph.angle.to_degrees();
+                let mut buf = [0u8; 4];
+                let escaped = xml_escape(ch.encode_utf8(&mut buf));
+                let _ = writeln!(
+                    out,
+                    "<text transform=\"translate({x:.1},{y:.1}) rotate({deg:.1})\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"{family}\" font-size=\"{:.1}\" font-weight=\"{weight}\"{italic} fill=\"{ink}\" stroke=\"{halo}\" stroke-width=\"{halo_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\">{escaped}</text>",
+                    label.font_px
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_header_and_legend(out: &mut String, opts: &GlobalMapSvgOptions, layout: &MapLayout) {
+    let pal = &GLOBAL_MAP_EXPORT_PALETTE;
+    let title_ink = hex_rgb(pal.title_ink);
+    let sub_ink = hex_rgb(pal.subtitle_ink);
+    let _ = writeln!(out, "<g id=\"header\">");
+    let _ = writeln!(
+        out,
+        "<text x=\"{:.1}\" y=\"42\" font-family=\"Georgia, 'Times New Roman', serif\" font-size=\"22\" font-weight=\"700\" letter-spacing=\"2.4\" fill=\"{title_ink}\">{}</text>",
+        layout.map_x,
+        xml_escape(&opts.title)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{:.1}\" y=\"58\" font-family=\"'Source Sans 3', 'Segoe UI', 'Microsoft YaHei', sans-serif\" font-size=\"11.5\" fill=\"{sub_ink}\">Seed {} · {}</text>",
+        layout.map_x,
+        opts.seed,
+        xml_escape(&opts.subtitle)
+    );
+
+    // Compact horizontal legend strip aligned to the upper-right header margin.
+    enum SwatchStyle {
+        CapitalDot,
+        SolidLine(String),
+        CasedDashedLine { casing: String, core: String },
+        CasedSolidLine { casing: String, core: String },
+    }
+    let mut items: Vec<(&'static str, SwatchStyle)> = Vec::new();
+    if opts.show_settlements {
+        items.push(("国都 / 聚落", SwatchStyle::CapitalDot));
+    }
+    if opts.show_borders {
+        items.push((
+            "国界",
+            SwatchStyle::SolidLine(linear_rgba_to_css(POLITY_BORDER_CORE_LINEAR)),
+        ));
+    }
+    if opts.show_roads {
+        items.push((
+            "干道",
+            SwatchStyle::SolidLine(linear_rgba_to_css(ROAD_TRUNK_CORE_LINEAR)),
+        ));
+    }
+    if opts.show_waterways {
+        items.push((
+            "航道",
+            SwatchStyle::CasedDashedLine {
+                casing: hex_rgb(pal.frame_outer),
+                core: linear_rgba_to_css(WATERWAY_SEA_MAJOR_LINEAR),
+            },
+        ));
+    }
+    if opts.show_resource_trade {
+        items.push((
+            "资源商路",
+            SwatchStyle::CasedSolidLine {
+                casing: rgba_css(RESOURCE_TRADE_CORRIDOR_CASING_RGBA),
+                core: rgba_css(RESOURCE_TRADE_CORRIDOR_INTL_RGBA),
+            },
+        ));
+    }
+    let mut cursor_x = (layout.map_x + layout.map_w) as f32;
+    let cy = 44.0_f32;
+    let cap_fill = linear_rgba_to_css(SETTLEMENT_CAPITAL_FILL_LINEAR);
+    let cap_stroke = linear_rgba_to_css(SETTLEMENT_CAPITAL_OUTLINE_LINEAR);
+    for (label, style) in items.into_iter().rev() {
+        let est_w = (label.chars().count() as f32) * 11.5 + 36.0;
+        cursor_x -= est_w;
+        match style {
+            SwatchStyle::CapitalDot => {
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{:.1}\" cy=\"{cy:.1}\" r=\"4.5\" fill=\"{cap_fill}\" stroke=\"{cap_stroke}\" stroke-width=\"1.2\"/>",
+                    cursor_x + 8.0
+                );
+                let _ = writeln!(
+                    out,
+                    "<circle cx=\"{:.1}\" cy=\"{cy:.1}\" r=\"1.7\" fill=\"{cap_stroke}\"/>",
+                    cursor_x + 8.0
+                );
+            }
+            SwatchStyle::SolidLine(color) => {
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{:.1}\" y1=\"{cy:.1}\" x2=\"{:.1}\" y2=\"{cy:.1}\" stroke=\"{color}\" stroke-width=\"2.6\" stroke-linecap=\"round\"/>",
+                    cursor_x + 2.0,
+                    cursor_x + 18.0
+                );
+            }
+            SwatchStyle::CasedDashedLine { casing, core } => {
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{:.1}\" y1=\"{cy:.1}\" x2=\"{:.1}\" y2=\"{cy:.1}\" stroke=\"{casing}\" stroke-width=\"3.2\" stroke-dasharray=\"5 3\" stroke-linecap=\"round\"/>",
+                    cursor_x + 2.0,
+                    cursor_x + 18.0
+                );
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{:.1}\" y1=\"{cy:.1}\" x2=\"{:.1}\" y2=\"{cy:.1}\" stroke=\"{core}\" stroke-width=\"1.6\" stroke-dasharray=\"5 3\" stroke-linecap=\"round\"/>",
+                    cursor_x + 2.0,
+                    cursor_x + 18.0
+                );
+            }
+            SwatchStyle::CasedSolidLine { casing, core } => {
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{:.1}\" y1=\"{cy:.1}\" x2=\"{:.1}\" y2=\"{cy:.1}\" stroke=\"{casing}\" stroke-width=\"3.8\" stroke-linecap=\"round\"/>",
+                    cursor_x + 2.0,
+                    cursor_x + 18.0
+                );
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{:.1}\" y1=\"{cy:.1}\" x2=\"{:.1}\" y2=\"{cy:.1}\" stroke=\"{core}\" stroke-width=\"2.0\" stroke-linecap=\"round\"/>",
+                    cursor_x + 2.0,
+                    cursor_x + 18.0
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"'Source Sans 3', 'Segoe UI', 'Microsoft YaHei', sans-serif\" font-size=\"11\" fill=\"{title_ink}\">{}</text>",
+            cursor_x + 24.0,
+            cy + 4.0,
+            xml_escape(label)
+        );
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn write_footer(
+    out: &mut String,
+    attribution_text: &str,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+) {
+    let pal = &GLOBAL_MAP_EXPORT_PALETTE;
+    let y = f64::from(layout.height_px) - 21.0;
+    let proj_name = match opts.projection.kind() {
+        SphericalProjectionKind::EqualEarth => "Equal Earth Equal-Area",
+        SphericalProjectionKind::Equirectangular => "Equirectangular (Plate Carree)",
+    };
+    let cm_deg = opts.projection.central_meridian().to_degrees();
+    let _ = writeln!(out, "<g id=\"footer\">");
+    let _ = writeln!(
+        out,
+        "<text x=\"{:.1}\" y=\"{y:.1}\" font-family=\"'Source Sans 3', 'Segoe UI', sans-serif\" font-size=\"10.5\" fill=\"{}\">{proj_name} · Central Meridian {cm_deg:.1}° · {}×{} px</text>",
+        layout.map_x,
+        hex_rgb(pal.subtitle_ink),
+        layout.width_px,
+        layout.height_px
+    );
+    if opts.show_attribution_badge && !attribution_text.is_empty() {
+        let right = layout.map_x + layout.map_w;
+        let badge_w = ((attribution_text.chars().count() as f64) * 5.8 + 20.0).clamp(138.0, 380.0);
+        let bx = right - badge_w;
+        let _ = writeln!(
+            out,
+            "<rect x=\"{bx:.1}\" y=\"{:.1}\" width=\"{badge_w:.1}\" height=\"20\" rx=\"4\" fill=\"{}\" stroke=\"{}\" stroke-width=\"0.8\"/>",
+            y - 13.5,
+            rgba_css(pal.badge_bg),
+            rgba_css(pal.badge_border)
+        );
+        let _ = writeln!(
+            out,
+            "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" font-family=\"'Source Sans 3', 'Segoe UI', sans-serif\" font-size=\"10\" fill=\"{}\">{}</text>",
+            bx + badge_w * 0.5,
+            hex_rgb(pal.badge_ink),
+            xml_escape(attribution_text)
+        );
+    }
+    let _ = writeln!(out, "</g>");
+}
+
+fn append_stitched_segment(
+    path: &mut String,
+    last_end: &mut Option<(f32, f32)>,
+    s0: (f32, f32),
+    s1: (f32, f32),
+) {
+    let continues =
+        last_end.is_some_and(|p| (p.0 - s0.0).abs() < 0.25 && (p.1 - s0.1).abs() < 0.25);
+    if continues {
+        let _ = write!(path, "L{:.1},{:.1} ", s1.0, s1.1);
+    } else {
+        let _ = write!(path, "M{:.1},{:.1} L{:.1},{:.1} ", s0.0, s0.1, s1.0, s1.1);
+    }
+    *last_end = Some(s1);
+}
+
+const fn svg_font_attrs(font: MapLabelFont) -> (&'static str, &'static str, &'static str) {
+    match font {
+        MapLabelFont::DisplaySerif => ("'Cinzel', Georgia, 'Times New Roman', serif", "", "600"),
+        MapLabelFont::ItalicSerif => (
+            "'EB Garamond', Georgia, 'Times New Roman', serif",
+            " font-style=\"italic\"",
+            "400",
+        ),
+        MapLabelFont::SerifMedium => (
+            "'Source Serif 4', Georgia, 'Times New Roman', serif",
+            "",
+            "600",
+        ),
+        MapLabelFont::Serif => (
+            "'Source Serif 4', Georgia, 'Times New Roman', serif",
+            "",
+            "400",
+        ),
+    }
+}
+
+/// Proportional Latin serif glyph advance estimate (in em) for renderer-neutral SVG placement.
+fn estimate_latin_glyph_width_em(font: MapLabelFont, ch: char) -> f64 {
+    let base = match ch {
+        ' ' => 0.28,
+        'i' | 'l' | 'I' | 'j' | '\'' | '.' | ',' | '-' => 0.30,
+        'f' | 'r' | 't' | 'J' => 0.40,
+        'm' | 'w' | 'M' | 'W' => 0.86,
+        c if c.is_ascii_uppercase() => 0.68,
+        c if !c.is_ascii() => 0.92,
+        _ => 0.52,
+    };
+    match font {
+        MapLabelFont::DisplaySerif => base * 1.08,
+        MapLabelFont::ItalicSerif => base * 0.92,
+        MapLabelFont::SerifMedium => base * 1.02,
+        MapLabelFont::Serif => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::engine::{BuildCancellation, BuildResultHash};
+    use crate::generators::human::{
+        CivilizationGenerator, HabitatGenerator, ResourceTradeGenerator, SettlementRouteGenerator,
+        ToponymyGenerator,
+    };
+    use crate::generators::natural::{
+        generate_atlas_minerals_preview, AtlasMetallogenicEnvironment, AtlasTerrainGenerator,
+        AtlasTerrainRequest,
+    };
+    use crate::view::SphericalPresentationSource;
+    use crate::world::human::HumanGeographyMode;
+    use crate::world::natural::{MineralCatalogSpec, MineralPreset, NaturalQualityProfile};
+    use crate::world::spatial::SurfaceRef;
+    use crate::world::RootSeed;
+
+    #[test]
+    fn global_map_svg_export_renders_all_layers_and_projections_on_seed42() {
+        let mut req = AtlasTerrainRequest::default();
+        req.author.seed = 42;
+        req.quality = NaturalQualityProfile::Draft;
+        let cancel = BuildCancellation::new();
+
+        let atlas = AtlasTerrainGenerator::generate(&req, &cancel).expect("atlas seed 42");
+        let snap = atlas.snapshot();
+        let habitat = HabitatGenerator::generate(snap, &cancel).expect("habitat");
+        let civ = CivilizationGenerator::generate(
+            snap,
+            &habitat,
+            HumanGeographyMode::Civilization,
+            42,
+            &cancel,
+        )
+        .expect("civilization");
+        let sr = SettlementRouteGenerator::generate(snap, &habitat, &civ, 42, &cancel)
+            .expect("settlement routes");
+        let toponymy = ToponymyGenerator::generate(snap, &civ, &sr, 42, &cancel).expect("toponymy");
+
+        let human_geom = PreparedHumanGlobeGeometry::build(snap, &habitat, &civ, &sr);
+        let map_labels = PreparedMapLabels::build(snap, &civ, &sr, &toponymy, &human_geom);
+
+        let env = AtlasMetallogenicEnvironment::build(snap);
+        let catalog = MineralCatalogSpec::from_preset(MineralPreset::FantasyWorld);
+        let minerals = generate_atlas_minerals_preview(snap, &env, &catalog, 42).expect("minerals");
+        let trade = ResourceTradeGenerator::generate(snap, &habitat, &civ, &sr, &minerals)
+            .expect("M3b resource trade");
+
+        let surface_ref = SurfaceRef::try_for_spherical(snap.surface()).expect("surface ref");
+        let source = SphericalPresentationSource::new(
+            RootSeed::new(42),
+            surface_ref,
+            BuildResultHash::new(*snap.fingerprint()),
+            1,
+        );
+        let locator = SphericalEntityLocator::new(source, snap.surface()).expect("locator");
+
+        let rivers: Vec<RiverPolylineSegment> = snap
+            .rivers()
+            .iter()
+            .map(|seg| RiverPolylineSegment {
+                start: seg.endpoints[0],
+                end: seg.endpoints[1],
+                width_m: Some(seg.width_m),
+            })
+            .collect();
+
+        let input = GlobalMapSvgInput {
+            surface: snap.surface(),
+            locator: &locator,
+            atlas: Some(snap),
+            fill_colors: &[],
+            use_fine_terrain_relief: true,
+            display_radius_m: f64::from(HYPSOMETRIC_DISPLAY_RADIUS_M),
+            composite_overlay: None,
+            rivers: &rivers,
+            human_geometry: Some(&human_geom),
+            map_labels: Some(&map_labels),
+            minerals: Some(&minerals),
+            resource_trade: Some(&trade),
+            attribution_text: "Map generated with Sekai",
+        };
+
+        let opts = GlobalMapSvgOptions {
+            show_passes: true,
+            show_deposits: true,
+            show_resource_trade: true,
+            ..GlobalMapSvgOptions::default()
+        };
+        let t0 = Instant::now();
+        let svg = render_global_map_svg(&input, &opts);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(svg.starts_with("<svg "), "must start with <svg>");
+        assert!(svg.trim_end().ends_with("</svg>"), "must close </svg>");
+        assert!(
+            svg.contains("href=\"data:image/png;base64,iVBORw0KGgo"),
+            "must embed a valid base64 PNG relief backdrop"
+        );
+        for layer_id in [
+            "id=\"proj-clip\"",
+            "id=\"graticule\"",
+            "id=\"rivers\"",
+            "id=\"borders\"",
+            "id=\"waterways\"",
+            "id=\"roads\"",
+            "id=\"resource-trade\"",
+            "id=\"passes\"",
+            "id=\"settlements\"",
+            "id=\"mineral-deposits\"",
+            "id=\"place-labels\"",
+            "id=\"projection-frame\"",
+            "id=\"header\"",
+            "id=\"footer\"",
+        ] {
+            assert!(
+                svg.contains(layer_id),
+                "exported SVG must include {layer_id}"
+            );
+        }
+        assert!(
+            svg.contains("Map generated with Sekai"),
+            "attribution badge text must appear when enabled"
+        );
+
+        let eq_opts = GlobalMapSvgOptions {
+            width_px: 1_280,
+            raster_width_px: 640,
+            projection: SphericalProjection::new(SphericalProjectionKind::Equirectangular, 0.75)
+                .expect("equirectangular"),
+            ..GlobalMapSvgOptions::default()
+        };
+        let eq_svg = render_global_map_svg(&input, &eq_opts);
+        assert!(eq_svg.starts_with("<svg ") && eq_svg.trim_end().ends_with("</svg>"));
+        assert!(eq_svg.contains("Equirectangular"));
+
+        if let Ok(out_path) = std::env::var("SEKAI_TEST_GLOBAL_SVG_OUT") {
+            std::fs::write(&out_path, svg.as_bytes()).expect("write preview svg");
+        }
+
+        eprintln!(
+            "[Global SVG seed42] size={:.1} KB time={elapsed_ms:.1} ms",
+            svg.len() as f64 / 1024.0
+        );
+    }
+}

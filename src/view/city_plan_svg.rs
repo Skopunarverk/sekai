@@ -9,6 +9,10 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::fmt::Write as _;
 
+use super::svg_util::{
+    encode_base64, encode_stored_rgb_png, hex_rgb, rgba_css, write_points, write_svg_polyline,
+    xml_escape,
+};
 use crate::view::CITY_PLAN_PALETTE;
 use crate::world::human::{
     CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind, LocalCityPlan,
@@ -1278,158 +1282,6 @@ fn write_svg_labels_and_chrome(
     let _ = writeln!(out, "</g>");
 }
 
-fn write_svg_polyline(out: &mut String, pts: &[(f32, f32)], stroke: &str, width: f32) {
-    let _ = write!(out, "<polyline points=\"");
-    write_points(out, pts);
-    let _ = writeln!(out, "\" stroke=\"{stroke}\" stroke-width=\"{width:.2}\"/>");
-}
-
-fn write_points(out: &mut String, pts: &[(f32, f32)]) {
-    for (i, &(x, y)) in pts.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let _ = write!(out, "{x:.1},{y:.1}");
-    }
-}
-
-fn hex_rgb(c: [u8; 3]) -> String {
-    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
-}
-
-fn rgba_css(c: [u8; 4]) -> String {
-    format!(
-        "rgba({},{},{},{:.2})",
-        c[0],
-        c[1],
-        c[2],
-        f32::from(c[3]) / 255.0
-    )
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-// ============================================================================
-// Zero-Dependency Lossless Stored-DEFLATE RGB PNG & Base64 Encoders
-// ============================================================================
-
-fn encode_stored_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let row_bytes = (width as usize) * 3;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        raw.push(0u8); // Filter type 0: None
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgb[start..start + row_bytes]);
-    }
-
-    // Wrap raw scanlines in valid RFC 1950 zlib stream using uncompressed DEFLATE stored blocks.
-    let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.push(0x78); // CMF: deflate, 32K window
-    zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
-    const MAX_BLOCK: usize = 65_535;
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(MAX_BLOCK);
-        let is_last = offset + len == raw.len();
-        zlib.push(u8::from(is_last)); // BFINAL | BTYPE=00 (stored)
-        let len_u16 = len as u16;
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 128);
-    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // truecolor RGB
-    write_png_chunk(&mut png, *b"IHDR", &ihdr);
-    write_png_chunk(&mut png, *b"IDAT", &zlib);
-    write_png_chunk(&mut png, *b"IEND", &[]);
-    png
-}
-
-fn write_png_chunk(dst: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    dst.extend_from_slice(&kind);
-    dst.extend_from_slice(data);
-    let mut crc = 0xFFFF_FFFF_u32;
-    crc = crc32_update(crc, &kind);
-    crc = crc32_update(crc, data);
-    dst.extend_from_slice(&(!crc).to_be_bytes());
-}
-
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + u32::from(b)) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1442,15 +1294,6 @@ mod tests {
     };
     use crate::world::CellId;
     use std::f32::consts::PI;
-
-    #[test]
-    fn stored_rgb_png_has_valid_signature_and_chunks() {
-        let rgb = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128];
-        let png = encode_stored_rgb_png(2, 2, &rgb);
-        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
-        assert_eq!(&png[12..16], b"IHDR");
-        assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
-    }
 
     #[test]
     fn render_city_plan_svg_embeds_terrain_buildings_labels_and_cartouche() {
