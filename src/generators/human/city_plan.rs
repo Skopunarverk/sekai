@@ -72,9 +72,6 @@ pub fn classify_city_morphology(
     {
         return CityMorphology::WaterfrontSpine;
     }
-    if matches!(culture, Some(CultureArchetype::Highland)) {
-        return CityMorphology::PassRibbon;
-    }
     if (port_kind.has_river() && has_river)
         || matches!(
             culture,

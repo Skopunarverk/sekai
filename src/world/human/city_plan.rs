@@ -22,7 +22,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 7;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 8;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).

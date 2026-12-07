@@ -187,3 +187,13 @@
   3. **多边形自交解结、渐进内缩与边角填实**：`clean_simple_polygon_with_insets` 在内缩前切除微短边、>160° 针尖折返与小角自交领结，`inset_polygon_per_edge` 采用渐进缩放斜接与角平分线凹安全回退（禁止对凹街区调用全局半平面凸裁切）；`build_watabou_parks` 按结构拐角（转角 `>= 20.6°`）切分放射花坛并保留整段弧墙外廓；仅对紧致度 `>= 0.56` 且覆盖率 `>= 52%` 的地块启用 `create_watabou_ortho_building`；单屋级角块与临街小角屋取消随机删空；
   4. **版本提升与回归门禁**：`CITY_PLAN_GENERATOR_VERSION` 升至 `7`；`tests/m6_local_city_plan.rs` 新增码头贴墙距离（`<= 26 m`）与滨河驳岸覆盖/中位水距回归校验。
 - **依据与出处**：Watabou *TownGeneratorOS* (`Polygon.hx` `inset`、`wards/Park.hx` `Cutter.radial`)、经典 2D 偏移边折叠与平面自交解结几何（直骨架局部边退化处理），以及规则栅格 45° 对角邻域 $\sqrt{2}\cdot\text{cell\_m}$ 干岸间距分析与 Seed 42 四城实测。
+
+### 修订 R12（2026-12-06）：城镇合理性纠偏（形态分类、桥门直跨、锐角突出部修剪与比例园林）
+
+- **动机**：在保留幻想世界轻松宜居氛围的前提下，修正四处明显违背地理与城防常识的失真：（1）非关隘的高原平地商镇（如伊托洛尔）仅因 `Highland` 文化被标为「关隘带状要塞」；（2）滨河桥门外寻路在 `inner_mask` 外侧 1 格宽的驳岸边沿绕行百余米再斜跨河（如乌科尔穆南门）；（3）城墙外缘偶现 `< 35°` 无法布防的锐角突出尖刺（如伊托洛尔东北角）；（4）中小城内放射园林面积甚至达到集市广场的 2.5–3 倍并紧邻堆叠。
+- **改进项（[city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan.rs)、[city_plan_layout.rs](file:///D:/hemifuture/sekai-cities-roads/src/generators/human/city_plan_layout.rs)、[src/world/human/city_plan.rs](file:///D:/hemifuture/sekai-cities-roads/src/world/human/city_plan.rs)）**：
+  1. `classify_city_morphology` 仅在真实关隘（`is_pass_town`）时归为 `PassRibbon`，平地高原商镇回归 `OrganicMarket`；
+  2. `prune_acute_perimeter_salients` 剔除紧凑度 `< 0.36` 且含 `< 35°` 锐角尖刺的外缘街区（同时维持单连通内城）；
+  3. `astar_outer_approach` 增加城墙外贴边绕行代价（`+2.6`），`route_and_smooth_streets` 优先选取桥头距桥门 `<= 48 m` 的直跨河方案；
+  4. `assign_watabou_ward_archetypes` 控制城内园林数量（关隘至多 1 处、常规大中城 1–2 处）并对超出广场面积 `1.15×` 的超大街区施以惩罚；`CITY_PLAN_GENERATOR_VERSION` 升至 `8`。
+- **刻意保留项**：单岸筑城 + 对岸桥头外郭、错缝椭圆规划城弧道与高密度城内街区作为幻想世界观下的自然表现予以保留；房屋阴影与坡屋顶受光已改为 UI 层默认关闭的可选开关「建筑光影」（`show_building_shading`）。

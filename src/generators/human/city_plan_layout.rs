@@ -409,7 +409,7 @@ pub(super) fn build_watabou_city_layout(
     );
 
     // 5. Snap any inner-ward vertex protruding over water or far bank onto near dry shoreline,
-    //    then absorb any tiny dry waterfront V-notch wedges revealed between snapped wards.
+    //    absorb tiny dry waterfront V-notch wedges, and prune indefensible acute needle salients.
     snap_inner_waterfront_vertices(&mut complex, plaza_ward, &same_bank, terrain);
     absorb_post_snap_waterfront_notches(
         &mut complex,
@@ -418,6 +418,7 @@ pub(super) fn build_watabou_city_layout(
         &same_bank,
         terrain,
     );
+    prune_acute_perimeter_salients(&mut complex, plaza_ward, citadel_ward, terrain);
 
     // 6. Extract single continuous curtain wall + IN-PLACE shared-vertex wall smoothing
     //    + real-road-aligned Gates + Watabou outer-ward gate splitting!
@@ -1488,6 +1489,80 @@ fn absorb_post_snap_waterfront_notches(
     }
 }
 
+/// Drops perimeter inner wards that collapse into indefensible acute needle salients
+/// (compactness `< 0.36` with a `< 35 deg` outer spike and `<= 2` inner neighbors),
+/// keeping the remaining walled core strictly single-connected.
+fn prune_acute_perimeter_salients(
+    complex: &mut SharedWardComplex,
+    plaza_ward: usize,
+    citadel_ward: Option<usize>,
+    terrain: &TerrainView<'_>,
+) {
+    let mut dropped_any = false;
+    for wid in 0..complex.wards.len() {
+        if wid == plaza_ward
+            || Some(wid) == citadel_ward
+            || !complex.wards[wid].archetype.is_inner()
+        {
+            continue;
+        }
+        let inner_nbs = complex.wards[wid]
+            .neighbors
+            .iter()
+            .filter(|&&nb| complex.wards[nb].archetype.is_inner())
+            .count();
+        if inner_nbs > 2 || complex.wards[wid].compactness >= 0.36 {
+            continue;
+        }
+        let poly = complex.ward_polygon(wid);
+        let m = poly.len();
+        if m < 3 {
+            continue;
+        }
+        let mut min_interior_angle = PI;
+        for i in 0..m {
+            let prev = poly[(i + m - 1) % m];
+            let curr = poly[i];
+            let next = poly[(i + 1) % m];
+            let d1 = norm2(prev.x_m - curr.x_m, prev.y_m - curr.y_m);
+            let d2 = norm2(next.x_m - curr.x_m, next.y_m - curr.y_m);
+            let ang = (d1.0 * d2.0 + d1.1 * d2.1).clamp(-1.0, 1.0).acos();
+            min_interior_angle = min_interior_angle.min(ang);
+        }
+        if min_interior_angle >= 0.61 {
+            // >= 35 deg: not a needle salient.
+            continue;
+        }
+        // Only prune if removing `wid` keeps the inner city single-connected.
+        let prev_arch = complex.wards[wid].archetype;
+        complex.wards[wid].archetype = WardArchetype::Wild;
+        let inner_total = complex
+            .wards
+            .iter()
+            .filter(|w| w.archetype.is_inner())
+            .count();
+        let mut visited = HashSet::new();
+        let mut q = VecDeque::new();
+        visited.insert(plaza_ward);
+        q.push_back(plaza_ward);
+        while let Some(u) = q.pop_front() {
+            for &nb in &complex.wards[u].neighbors {
+                if complex.wards[nb].archetype.is_inner() && visited.insert(nb) {
+                    q.push_back(nb);
+                }
+            }
+        }
+        if visited.len() == inner_total {
+            dropped_any = true;
+        } else {
+            complex.wards[wid].archetype = prev_arch;
+        }
+    }
+    if dropped_any {
+        complex.refresh_geometry(terrain);
+    }
+}
+
 // ============================================================================
 // Stage 4: Curtain Wall Extraction, In-Place Shared-Vertex Smoothing & Gates
 // ============================================================================
@@ -2185,6 +2260,7 @@ fn route_and_smooth_streets(
             }
         }
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut fallback_crossing = None;
         for (_, vid, bearing) in crossings {
             let Some(path) = path_to_plaza(vid).filter(|path| path.len() >= 2) else {
                 continue;
@@ -2195,10 +2271,26 @@ fn route_and_smooth_streets(
             else {
                 continue;
             };
+            let direct = approach
+                .1
+                .first()
+                .and_then(|b| b.points.first())
+                .is_some_and(|p| p.distance_to(point) <= 48.0);
+            if direct {
+                approaches.push(approach);
+                gate_vids.push(vid);
+                inner_artery_chains.push(path);
+                fallback_crossing = None;
+                break;
+            }
+            if fallback_crossing.is_none() {
+                fallback_crossing = Some((approach, vid, path));
+            }
+        }
+        if let Some((approach, vid, path)) = fallback_crossing {
             approaches.push(approach);
             gate_vids.push(vid);
             inner_artery_chains.push(path);
-            break;
         }
     }
 
@@ -2777,6 +2869,27 @@ fn astar_outer_approach(
             }
             if inner_mask[v] && v != s_idx {
                 cost_mult += 28.0; // Stay outside the city walls!
+            } else if surf == CitySurfaceKind::DryLand {
+                let px = (nx as f32 + 0.5) * terrain.cell_m;
+                let py = (ny as f32 + 0.5) * terrain.cell_m;
+                if start.distance_to(CityPoint2::new(px, py)) > terrain.cell_m * 2.5 {
+                    // Discourage skirting long distances along a narrow strip outside the quay wall
+                    // instead of bridging directly across the river at the bridge gate.
+                    let touches_wall = [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)]
+                        .into_iter()
+                        .any(|(wx, wy)| {
+                            let ax = nx + wx;
+                            let ay = ny + wy;
+                            ax >= 0
+                                && ax < gw as isize
+                                && ay >= 0
+                                && ay < gh as isize
+                                && inner_mask[ay as usize * gw + ax as usize]
+                        });
+                    if touches_wall {
+                        cost_mult += 2.6;
+                    }
+                }
             }
             let tentative = g_score[u] + step_len * cost_mult;
             if tentative < g_score[v] {
@@ -3216,51 +3329,44 @@ fn assign_watabou_ward_archetypes(
         }
     }
 
-    // 4. Civic Parks (`Park.hx`): 1-3 lush green groves spaced cleanly across the urban fabric!
+    // 4. Civic Parks (`Park.hx`): proportional fantasy gardens (1 in towns/passes, up to 2 in
+    //    larger cities), preferring compact medium wards so parks never dwarf the Market Plaza!
     let inner_total = complex
         .wards
         .iter()
         .filter(|w| w.archetype.is_inner())
         .count();
-    let target_parks = if inner_total >= 28 {
-        3
-    } else if inner_total >= 18 {
+    let target_parks = if boundary.morphology == CityMorphology::PassRibbon {
+        usize::from(inner_total >= 12)
+    } else if inner_total >= 22 {
         2
-    } else if inner_total >= 11 {
+    } else if inner_total >= 10 {
         1
     } else {
         0
     };
+    let plaza_area = complex.wards[plaza_ward].area.max(1_200.0);
     let mut park_wards: Vec<usize> = Vec::new();
     for _ in 0..target_parks {
         let best_pos = unassigned
             .iter()
             .enumerate()
             .filter(|(_, &w)| {
-                !complex.borders(w, plaza_ward)
+                complex.wards[w].area >= 480.0
+                    && !complex.borders(w, plaza_ward)
                     && park_wards.iter().all(|&pw| !complex.borders(w, pw))
             })
             .max_by(|(_, &a), (_, &b)| {
-                // Prefer compact mid-ring wards spaced away from existing parks.
-                let da = park_wards
-                    .iter()
-                    .map(|&pw| {
-                        complex.wards[a]
-                            .centroid
-                            .distance_to(complex.wards[pw].centroid)
-                    })
-                    .fold(200.0_f32, f32::min);
-                let db = park_wards
-                    .iter()
-                    .map(|&pw| {
-                        complex.wards[b]
-                            .centroid
-                            .distance_to(complex.wards[pw].centroid)
-                    })
-                    .fold(200.0_f32, f32::min);
-                let sa = complex.wards[a].compactness * 60.0 + da * 0.35;
-                let sb = complex.wards[b].compactness * 60.0 + db * 0.35;
-                sa.total_cmp(&sb)
+                let score_park = |wid: usize| -> f32 {
+                    let w = &complex.wards[wid];
+                    let min_sep = park_wards
+                        .iter()
+                        .map(|&pw| w.centroid.distance_to(complex.wards[pw].centroid))
+                        .fold(200.0_f32, f32::min);
+                    let oversize_pen = ((w.area - plaza_area * 1.15).max(0.0) / plaza_area) * 58.0;
+                    w.compactness * 60.0 + min_sep.min(220.0) * 0.35 - oversize_pen
+                };
+                score_park(a).total_cmp(&score_park(b))
             })
             .map(|(idx, _)| idx);
         if let Some(pos) = best_pos {
