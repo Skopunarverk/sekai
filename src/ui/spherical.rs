@@ -1664,6 +1664,8 @@ pub struct MineralViewState {
     pub show_deposits: bool,
     /// Whether the continuous mineral potential heatmap is composited onto the map/globe.
     pub show_heatmap: bool,
+    /// Whether M3b resource trade corridors, mining spurs, and chokepoint rings are painted.
+    pub show_resource_trade: bool,
     /// Optional category filter applied identically to markers, heatmap, and hover inspector.
     pub category_filter: Option<crate::world::natural::MineralCategory>,
     /// Optional focused species stable ASCII ID.
@@ -2357,7 +2359,7 @@ fn show_quick_overlay_bar(
         + usize::from(has_human)
         + 2 * usize::from(has_civ)
         + 3 * usize::from(has_routes)
-        + usize::from(has_minerals);
+        + 2 * usize::from(has_minerals);
     let active_elements = usize::from(has_civ && state.show_place_labels)
         + usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
@@ -2368,7 +2370,8 @@ fn show_quick_overlay_bar(
         + usize::from(has_routes && state.show_waterways)
         + usize::from(has_routes && state.show_settlements)
         + usize::from(has_human && state.show_passes)
-        + usize::from(mineral_view.as_ref().is_some_and(|m| m.show_deposits));
+        + usize::from(mineral_view.as_ref().is_some_and(|m| m.show_deposits))
+        + usize::from(mineral_view.as_ref().is_some_and(|m| m.show_resource_trade));
     let elem_button = egui::Button::new(
         egui::RichText::new(format!("要素 ({active_elements}/{total_elements})"))
             .size(11.5)
@@ -2472,6 +2475,14 @@ fn show_quick_overlay_bar(
             if ui.checkbox(&mut show_m, "矿藏点位").changed() {
                 m_view.show_deposits = show_m;
             }
+            let mut show_trade = m_view.show_resource_trade;
+            if ui
+                .checkbox(&mut show_trade, "资源商路（矿业支线·跨国贸易）")
+                .on_hover_text("M3b 矿藏-聚落采矿支线、多式联运战略资源商路与关隘／港口贸易咽喉")
+                .changed()
+            {
+                m_view.show_resource_trade = show_trade;
+            }
         }
         ui.separator();
         let mut badge = state.show_attribution_badge;
@@ -2518,6 +2529,17 @@ fn show_mineral_subribbon(
                 {
                     m_view.show_heatmap = !m_view.show_heatmap;
                     state.mark_overlay_dirty();
+                }
+                if theme::soft_pill(
+                    ui,
+                    m_view.show_resource_trade,
+                    "资源商路",
+                    DomainAccent::Terrain,
+                )
+                .on_hover_text("叠加 M3b 矿业支线、战略资源贸易走廊与关隘／港口咽喉光环")
+                .clicked()
+                {
+                    m_view.show_resource_trade = !m_view.show_resource_trade;
                 }
 
                 ui.separator();
@@ -4749,6 +4771,498 @@ pub(crate) fn paint_mineral_deposits(
         painter.galley(egui::pos2(gx + 9.5, foot_y), galley, muted);
         gx += 9.5 + text_w + 8.0;
     }
+}
+
+/// Paints M3b overland mining spurs, strategic multimodal resource trade corridors, and
+/// pass/port trade chokepoint rings over both 2D map projections and the 3D globe.
+///
+/// Automatically respects `m_view.focused_species_id` and `m_view.category_filter` so
+/// selecting a single mineral isolates its mining spurs and trade arteries live.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_resource_trade_overlay(
+    ui: &egui::Ui,
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+    atlas: &crate::world::natural::AtlasTerrainSnapshot,
+    human_geom: &crate::view::PreparedHumanGlobeGeometry,
+    minerals: &crate::world::natural::MineralLayerSnapshot,
+    trade: &crate::world::human::ResourceTradeSnapshot,
+    m_view: &MineralViewState,
+) {
+    use crate::view::{
+        project_spherical_arc_split_at_seam, RESOURCE_CHOKEPOINT_RING_RGBA,
+        RESOURCE_MINING_SPUR_RGBA, RESOURCE_TRADE_CORRIDOR_CASING_RGBA,
+        RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA, RESOURCE_TRADE_CORRIDOR_INTL_RGBA,
+    };
+
+    if !m_view.show_resource_trade || rect.width() < 200.0 || rect.height() < 120.0 {
+        return;
+    }
+
+    let painter = ui.painter_at(rect);
+    let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
+    let to_pos = |p: [f64; 2]| rect.min + egui::vec2(p[0] as f32, p[1] as f32);
+
+    let map_transform = match state.view_mode() {
+        SphericalViewMode::Map => crate::view::MapScreenTransform::new(
+            state.projection(),
+            state.map_camera(),
+            canvas_size,
+        ),
+        SphericalViewMode::Globe => None,
+    };
+    let zoom = match state.view_mode() {
+        SphericalViewMode::Map => state.map_camera().zoom(state.projection().kind()) as f32,
+        SphericalViewMode::Globe => state.globe_camera().orthographic_scale() as f32,
+    };
+    let zoom_w = (0.85 + 0.25 * zoom.ln().max(0.0)).clamp(0.85, 1.85);
+
+    let focused_idx = m_view.focused_species_id.as_deref().and_then(|fid| {
+        minerals
+            .catalog()
+            .species
+            .iter()
+            .position(|s| s.id == fid && s.enabled)
+    });
+    let species_matches = |s_idx: usize| -> bool {
+        let Some(spec) = minerals.catalog().species.get(s_idx) else {
+            return false;
+        };
+        if !spec.enabled {
+            return false;
+        }
+        if let Some(fi) = focused_idx {
+            return s_idx == fi;
+        }
+        m_view
+            .category_filter
+            .is_none_or(|cat| spec.category == cat)
+    };
+
+    let paint_arc_segment = |a: crate::world::spatial::UnitVector3,
+                             b: crate::world::spatial::UnitVector3,
+                             stroke: egui::Stroke,
+                             dashed: bool| match state.view_mode() {
+        SphericalViewMode::Map => {
+            let Some(transform) = map_transform else {
+                return;
+            };
+            for [p0, p1] in project_spherical_arc_split_at_seam(state.projection(), a, b) {
+                let s0 = to_pos(transform.to_screen(crate::view::ProjectionPoint::new(
+                    f64::from(p0[0]),
+                    f64::from(p0[1]),
+                )));
+                let s1 = to_pos(transform.to_screen(crate::view::ProjectionPoint::new(
+                    f64::from(p1[0]),
+                    f64::from(p1[1]),
+                )));
+                if !rect
+                    .expand(40.0)
+                    .intersects(egui::Rect::from_two_pos(s0, s1))
+                {
+                    continue;
+                }
+                if dashed {
+                    paint_dashed_segment(&painter, s0, s1, stroke, 5.0, 3.5);
+                } else {
+                    painter.line_segment([s0, s1], stroke);
+                }
+            }
+        }
+        SphericalViewMode::Globe => {
+            let Some(s0) = state
+                .globe_camera()
+                .project_visible_point_to_screen(a.components(), canvas_size)
+            else {
+                return;
+            };
+            let Some(s1) = state
+                .globe_camera()
+                .project_visible_point_to_screen(b.components(), canvas_size)
+            else {
+                return;
+            };
+            let p0 = to_pos(s0);
+            let p1 = to_pos(s1);
+            if dashed {
+                paint_dashed_segment(&painter, p0, p1, stroke, 5.0, 3.5);
+            } else {
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+    };
+
+    // Build quick lookup from SettlementId -> dry-land 3D direction.
+    let settlement_dirs: std::collections::HashMap<
+        crate::world::human::SettlementId,
+        crate::world::spatial::UnitVector3,
+    > = human_geom
+        .settlements()
+        .iter()
+        .map(|s| (s.id, s.direction))
+        .collect();
+    let cells = atlas.surface().cells();
+
+    // 1. Overland mining spurs linking off-city deposits to their host mining towns.
+    let default_spur_col = rgba(RESOURCE_MINING_SPUR_RGBA);
+    let casing_col = rgba(RESOURCE_TRADE_CORRIDOR_CASING_RGBA);
+    for spur in trade.mining_spurs() {
+        if !species_matches(spur.species_index) {
+            continue;
+        }
+        let Some(dep) = minerals.deposits().get(spur.deposit_index) else {
+            continue;
+        };
+        let col = if focused_idx.is_some() || m_view.category_filter.is_some() {
+            minerals
+                .catalog()
+                .species
+                .get(spur.species_index)
+                .map_or(default_spur_col, |s| {
+                    egui::Color32::from_rgba_unmultiplied(
+                        s.color_srgb[0],
+                        s.color_srgb[1],
+                        s.color_srgb[2],
+                        220,
+                    )
+                })
+        } else {
+            default_spur_col
+        };
+        let mut pts: Vec<crate::world::spatial::UnitVector3> = Vec::with_capacity(spur.cells.len());
+        pts.push(dep.position);
+        for &c in spur
+            .cells
+            .iter()
+            .skip(1)
+            .take(spur.cells.len().saturating_sub(2))
+        {
+            if let Some(cell) = cells.get(c.raw() as usize) {
+                pts.push(cell.centroid);
+            }
+        }
+        if let Some(&host_dir) = settlement_dirs.get(&spur.host_settlement) {
+            pts.push(host_dir);
+        } else if let Some(&last_c) = spur.cells.last() {
+            if let Some(cell) = cells.get(last_c.raw() as usize) {
+                pts.push(cell.centroid);
+            }
+        }
+        let spur_stroke = egui::Stroke::new(1.5 * zoom_w, col);
+        for seg in pts.windows(2) {
+            paint_arc_segment(seg[0], seg[1], spur_stroke, true);
+        }
+    }
+
+    // 2. Strategic multimodal resource trade corridors (reusing smoothed M2/M3a polylines!).
+    let max_flow = trade
+        .route_metrics()
+        .iter()
+        .map(|m| m.total_flow)
+        .fold(0.0_f32, f32::max)
+        .max(1e-3);
+    let intl_col = rgba(RESOURCE_TRADE_CORRIDOR_INTL_RGBA);
+    let dom_col = rgba(RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA);
+    let has_filter = focused_idx.is_some() || m_view.category_filter.is_some();
+
+    for poly in human_geom.routes() {
+        let Some(m) = trade.route_metric(poly.id) else {
+            continue;
+        };
+        if m.total_flow <= 1e-4 {
+            continue;
+        }
+        let matched_flow = if has_filter {
+            m.top_species
+                .iter()
+                .filter(|c| species_matches(c.species_index))
+                .map(|c| c.flow)
+                .sum::<f32>()
+        } else {
+            m.total_flow
+        };
+        if !has_filter && !m.is_strategic_corridor {
+            continue;
+        }
+        if has_filter && matched_flow <= max_flow * 0.025 {
+            continue;
+        }
+
+        let norm = (matched_flow / max_flow).sqrt().clamp(0.25, 1.0);
+        let core_w = (1.6 + 2.4 * norm) * zoom_w;
+        let casing_w = core_w + 1.8 * zoom_w;
+        let core_col = if let Some(fi) = focused_idx {
+            minerals.catalog().species.get(fi).map_or(intl_col, |s| {
+                egui::Color32::from_rgba_unmultiplied(
+                    s.color_srgb[0],
+                    s.color_srgb[1],
+                    s.color_srgb[2],
+                    236,
+                )
+            })
+        } else if m.cross_border_flow >= m.total_flow * 0.35 {
+            intl_col
+        } else {
+            dom_col
+        };
+        let is_water = !poly.tier.is_land();
+        let casing_stroke = egui::Stroke::new(casing_w, casing_col);
+        let core_stroke = egui::Stroke::new(core_w, core_col);
+        for seg in poly.points.windows(2) {
+            paint_arc_segment(seg[0], seg[1], casing_stroke, is_water);
+            paint_arc_segment(seg[0], seg[1], core_stroke, is_water);
+        }
+    }
+
+    // 3. Strategic trade chokepoint rings (major pass towns & hub ports).
+    let ring_col = rgba(RESOURCE_CHOKEPOINT_RING_RGBA);
+    let ring_r = (6.8 * zoom_w).clamp(5.5, 12.0);
+    for &sid in trade.chokepoints() {
+        let Some(&dir) = settlement_dirs.get(&sid) else {
+            continue;
+        };
+        let screen_pos = match state.view_mode() {
+            SphericalViewMode::Map => {
+                let Some(transform) = map_transform else {
+                    continue;
+                };
+                let Some(proj) =
+                    crate::view::project_unit_direction(state.projection(), dir.components())
+                else {
+                    continue;
+                };
+                to_pos(transform.to_screen(crate::view::ProjectionPoint::new(proj[0], proj[1])))
+            }
+            SphericalViewMode::Globe => {
+                let Some(s) = state
+                    .globe_camera()
+                    .project_visible_point_to_screen(dir.components(), canvas_size)
+                else {
+                    continue;
+                };
+                to_pos(s)
+            }
+        };
+        if !rect.contains(screen_pos) {
+            continue;
+        }
+        painter.circle_stroke(
+            screen_pos,
+            ring_r + 1.0,
+            egui::Stroke::new(2.4_f32, casing_col),
+        );
+        painter.circle_stroke(screen_pos, ring_r, egui::Stroke::new(1.5_f32, ring_col));
+    }
+}
+
+fn paint_dashed_segment(
+    painter: &egui::Painter,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    stroke: egui::Stroke,
+    dash_px: f32,
+    gap_px: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 1e-3 {
+        return;
+    }
+    let dir = delta / len;
+    let step = dash_px + gap_px;
+    let mut t = 0.0_f32;
+    while t < len {
+        let end = (t + dash_px).min(len);
+        painter.line_segment([a + dir * t, a + dir * end], stroke);
+        t += step;
+    }
+}
+
+/// Renders the M3b mineral-settlement & resource-trade inspector card directly beneath the
+/// primary inspector when a settlement, route, or polity/deposit cell is selected.
+pub(crate) fn show_resource_trade_inspector_section(
+    ui: &mut egui::Ui,
+    entity: Option<SelectedSurfaceEntity>,
+    civ: &crate::world::human::CivilizationSnapshot,
+    sr: &crate::world::human::SettlementRouteSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+    minerals: &crate::world::natural::MineralLayerSnapshot,
+    trade: &crate::world::human::ResourceTradeSnapshot,
+) {
+    let Some(entity) = entity else {
+        return;
+    };
+    let species_name = |idx: usize| -> String {
+        minerals
+            .catalog()
+            .species
+            .get(idx)
+            .map_or_else(|| format!("矿种 #{idx}"), |s| s.name.clone())
+    };
+    let fmt_commodities = |list: &[crate::world::human::CommodityAmount]| -> String {
+        if list.is_empty() {
+            return "无".to_owned();
+        }
+        list.iter()
+            .map(|c| format!("{}({:.0})", species_name(c.species_index), c.flow))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    let title;
+    match entity {
+        SelectedSurfaceEntity::Settlement(sid) => {
+            title = "矿产特产与资源贸易（M3b）";
+            if let Some(p) = trade.settlement_profile(sid) {
+                if !p.top_specialties.is_empty() {
+                    rows.push(("主导特产", fmt_commodities(&p.top_specialties)));
+                } else {
+                    rows.push(("主导特产", "无直辖矿产（消费／过境中心）".to_owned()));
+                }
+                rows.push((
+                    "矿业腹地",
+                    format!(
+                        "{} 处矿点｜有效产出 {:.0}",
+                        p.attached_deposits.len(),
+                        p.total_supply
+                    ),
+                ));
+                if !p.top_imports.is_empty() {
+                    rows.push(("主要输入", fmt_commodities(&p.top_imports)));
+                }
+                let choke_tag = if p.is_chokepoint {
+                    "｜战略贸易咽喉"
+                } else {
+                    ""
+                };
+                rows.push((
+                    "多式联运货流",
+                    format!(
+                        "输出 {:.0} · 输入 {:.0} · 过境 {:.0}{choke_tag}",
+                        p.export_flow, p.import_flow, p.transit_flow
+                    ),
+                ));
+            }
+        }
+        SelectedSurfaceEntity::Route(rid) => {
+            title = "商路资源货流（M3b）";
+            if let Some(m) = trade.route_metric(rid) {
+                let tier_label = if m.is_strategic_corridor {
+                    if m.cross_border_flow >= m.total_flow * 0.35 {
+                        "跨国战略资源商路"
+                    } else {
+                        "国内核心资源干线"
+                    }
+                } else if m.total_flow > 0.0 {
+                    "常规物资通商线"
+                } else {
+                    "无矿产资源货流"
+                };
+                rows.push(("商路定位", tier_label.to_owned()));
+                if m.total_flow > 0.0 {
+                    let intl_pct = (m.cross_border_flow / m.total_flow * 100.0).clamp(0.0, 100.0);
+                    rows.push((
+                        "货流统计",
+                        format!("总货流 {:.0}｜跨国占比 {:.0}%", m.total_flow, intl_pct),
+                    ));
+                    rows.push(("主导货种", fmt_commodities(&m.top_species)));
+                }
+            }
+        }
+        SelectedSurfaceEntity::Cell(cell) => {
+            title = "区域矿产与政权贸易（M3b）";
+            // 1. Deposits located directly in this cell.
+            let cell_deps: Vec<_> = minerals
+                .deposits()
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.cell == cell)
+                .collect();
+            for (dep_idx, dep) in cell_deps {
+                if let Some(att) = trade.deposit_attachment(dep_idx) {
+                    let host_txt = att.host_settlement.map_or_else(
+                        || "远离聚落（未开发）".to_owned(),
+                        |sid| {
+                            names
+                                .settlement_name(sid)
+                                .map_or_else(|| format!("聚落 #{}", sid.raw()), |n| n.zh.clone())
+                        },
+                    );
+                    rows.push((
+                        "本格矿点归属",
+                        format!(
+                            "{}（{}）→ {}｜运距 {:.0} km",
+                            species_name(dep.species_index),
+                            text::localized_mineral_grade(dep.grade),
+                            host_txt,
+                            att.travel_cost_km
+                        ),
+                    ));
+                }
+            }
+            // 2. If cell hosts a settlement, show its specialties concisely.
+            if let Some(s) = sr.settlement_at(cell) {
+                if let Some(p) = trade.settlement_profile(s.id) {
+                    if !p.top_specialties.is_empty() {
+                        rows.push(("聚落特产", fmt_commodities(&p.top_specialties)));
+                    }
+                }
+            }
+            // 3. Owning polity resource summary in Civilization mode.
+            if civ.mode().is_civilization() {
+                if let Some(polity) = civ.polity_at(cell) {
+                    if let Some(pp) = trade.polity_profile(polity.id) {
+                        rows.push((
+                            "政权矿产总览",
+                            format!(
+                                "{}：{} 处矿点｜产出 {:.0}",
+                                polity_name_label(names, polity.id),
+                                pp.deposit_count,
+                                pp.total_output
+                            ),
+                        ));
+                        if !pp.top_produced.is_empty() {
+                            rows.push(("政权主产", fmt_commodities(&pp.top_produced)));
+                        }
+                        if !pp.top_imports.is_empty() {
+                            rows.push(("政权主要进口", fmt_commodities(&pp.top_imports)));
+                        }
+                        rows.push((
+                            "跨国贸易收支",
+                            format!("出口 {:.0} · 进口 {:.0}", pp.export_flow, pp.import_flow),
+                        ));
+                    }
+                }
+            }
+        }
+        SelectedSurfaceEntity::Edge(_) => return,
+    }
+
+    if rows.is_empty() {
+        return;
+    }
+
+    let p = theme::palette(ui);
+    ui.add_space(6.0);
+    theme::section_card(ui, Some(DomainAccent::Warn), Some(title), |ui| {
+        for (label, value) in rows {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{label}："))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::rgb(p.ink_secondary)),
+                );
+                ui.label(
+                    egui::RichText::new(value)
+                        .size(11.5)
+                        .color(theme::rgb(p.ink_primary)),
+                );
+            });
+        }
+    });
 }
 
 fn paint_mineral_shape(

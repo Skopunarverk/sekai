@@ -447,3 +447,61 @@ pub const SEA_PERSISTENCE_RATIO: f64 = 0.55;
 /// Smallest water body called an ocean (洋) rather than a sea (海): the Arctic Ocean, the
 /// smallest IHO ocean, at 15.558 million km^2 (Eakins & Sharman 2010, ETOPO1 volumes).
 pub const OCEAN_MIN_AREA_KM2: f64 = 15_558_000.0;
+
+// ---------------------------------------------------------------------------
+// M3b: Mineral-Settlement Catchment, Mining Spurs, & Multimodal Resource Trade
+// ---------------------------------------------------------------------------
+
+/// Identity version for the M3b `ResourceTradeSnapshot` artifact and fingerprint.
+///
+/// Bump whenever deposit-to-settlement catchment, mining spur routing, commodity
+/// gravity allocation, or strategic corridor classification changes published output
+/// (`AGENTS.md` artifact versioning rule).
+pub const HUMAN_RESOURCE_TRADE_MODEL_VERSION: u32 = 1;
+
+/// Maximum overland static travel cost (`km` flat-road equivalent, ~4–5 Voronoi hops)
+/// for binding an inland mineral deposit to its nearest reachable mining town
+/// (Von Thünen 1826 / Christaller 1933 hinterland catchment; M3b spec §2.1).
+pub const MINERAL_MINING_MAX_COST_KM: f64 = 650.0;
+
+/// Maximum great-circle distance (`km`) for binding a shallow continental-shelf mineral
+/// deposit to its nearest coastal settlement (M3b spec §2.1).
+pub const MINERAL_OFFSHORE_MAX_DIST_KM: f64 = 420.0;
+
+/// Exponential haulage-distance decay scale (`km` road-eq) attenuating remote deposit
+/// effective output at its host settlement (author prior calibrated to 136 km mesh; M3b spec §2.1).
+pub const MINERAL_MINING_DECAY_KM: f64 = 320.0;
+
+/// Cumulative route-length share (top 18% of trade-carrying routes by commodity flow)
+/// highlighted as strategic resource trade corridors (M3b spec §2.3).
+pub const STRATEGIC_TRADE_CORRIDOR_SHARE: f64 = 0.18;
+
+/// Relative mass-conservation tolerance for Wilson (1967) production-constrained commodity
+/// flow allocation (`|sum_j F_ij(m) - S_i(m)| <= 1e-5 * S_i(m)`; M3b spec §2.3).
+pub const RESOURCE_TRADE_CONSERVATION_REL_TOL: f64 = 1.0e-5;
+
+/// Monotonic output multiplier by mineral ore-grade tier (author prior aligned with
+/// `MineralGrade` in `src/world/natural/minerals.rs`; M3b spec §2.1).
+pub const fn mineral_grade_output_multiplier(grade: crate::world::natural::MineralGrade) -> f64 {
+    use crate::world::natural::MineralGrade;
+    match grade {
+        MineralGrade::Poor => 0.55,
+        MineralGrade::Moderate => 1.00,
+        MineralGrade::Rich => 1.60,
+        MineralGrade::Bonanza => 2.50,
+    }
+}
+
+/// Strategic trade-value weight by mineral category (author prior; M3b spec §2.1).
+pub const fn mineral_category_trade_weight(
+    category: crate::world::natural::MineralCategory,
+) -> f64 {
+    use crate::world::natural::MineralCategory;
+    match category {
+        MineralCategory::Metal => 1.20,
+        MineralCategory::Precious => 1.60,
+        MineralCategory::Energy => 1.10,
+        MineralCategory::Industrial => 0.90,
+        MineralCategory::Fantasy => 1.80,
+    }
+}

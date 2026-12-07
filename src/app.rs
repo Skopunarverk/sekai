@@ -66,11 +66,12 @@ use crate::{
         spherical::{
             apply_spherical_canvas_action, derived_pick_rows,
             interact_spherical_canvas_with_minerals, paint_mineral_deposits,
-            paint_spherical_attribution_badge, paint_spherical_canvas_legend,
-            paint_spherical_graticule, paint_spherical_place_labels,
-            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_hover_panel, show_spherical_inspector, SphericalCanvasAction,
-            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
+            paint_resource_trade_overlay, paint_spherical_attribution_badge,
+            paint_spherical_canvas_legend, paint_spherical_graticule, paint_spherical_place_labels,
+            queue_spherical_canvas_callback, show_resource_trade_inspector_section,
+            show_spherical_controls, show_spherical_derived_pick, show_spherical_hover_panel,
+            show_spherical_inspector, SphericalCanvasAction, SphericalCanvasState,
+            SphericalDerivedPick, SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -1016,6 +1017,16 @@ struct PreviewMineralLayer {
     layer: Arc<crate::world::natural::MineralLayerSnapshot>,
 }
 
+/// Cached M3b mineral-settlement & multimodal resource trade snapshot keyed by upstream
+/// terrain, settlement-route, and mineral layer identities.
+struct CachedResourceTrade {
+    terrain_fingerprint: [u8; 32],
+    sr_fingerprint: [u8; 32],
+    mineral_generation_hash: [u8; 32],
+    is_preview: bool,
+    snapshot: Arc<crate::world::human::ResourceTradeSnapshot>,
+}
+
 /// A committed authoring session and the current in-memory display resources.
 pub struct TemplateApp {
     world_origin: PersistedWorldOrigin,
@@ -1059,6 +1070,8 @@ pub struct TemplateApp {
     published_minerals: Option<PublishedMineralLayer>,
     /// Transient drag preview mineral layer for unapplied UI edits.
     preview_minerals: Option<PreviewMineralLayer>,
+    /// Cached M3b resource trade layer synchronized live with the active mineral layer.
+    resource_trade: Option<CachedResourceTrade>,
     mineral_view: crate::ui::spherical::MineralViewState,
     mineral_editor: mineral_panel::MineralPanelEditorState,
     mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
@@ -1239,6 +1252,7 @@ impl Default for TemplateApp {
             site_climatology: site_climatology::SiteClimatologyPanel::default(),
             published_minerals: None,
             preview_minerals: None,
+            resource_trade: None,
             mineral_view: crate::ui::spherical::MineralViewState::default(),
             mineral_editor: mineral_panel::MineralPanelEditorState::default(),
             mineral_validation_error: None,
@@ -2889,6 +2903,14 @@ impl TemplateApp {
             .map(|published| Arc::clone(&published.layer))
     }
 
+    /// Returns the active M3b resource trade snapshot in O(1), synchronized with the active
+    /// mineral layer and published world.
+    fn active_resource_trade_arc(&self) -> Option<Arc<crate::world::human::ResourceTradeSnapshot>> {
+        self.resource_trade
+            .as_ref()
+            .map(|cached| Arc::clone(&cached.snapshot))
+    }
+
     /// Synchronizes the engine-published `AtlasMineralsArtifact` against the published
     /// `AtlasFieldDocument` and committed authoring revision, plus any transient drag preview.
     ///
@@ -2907,6 +2929,7 @@ impl TemplateApp {
         let Some((terrain_art, env_art, terrain_fp, root_seed)) = atlas_inputs else {
             self.published_minerals = None;
             self.preview_minerals = None;
+            self.resource_trade = None;
             return;
         };
 
@@ -3029,6 +3052,55 @@ impl TemplateApp {
             }
         } else if self.preview_minerals.take().is_some() && self.mineral_view.show_heatmap {
             self.spherical_canvas_state.mark_overlay_dirty();
+        }
+
+        // Synchronize M3b resource trade snapshot in O(1) when upstream identities match.
+        let active_mineral_meta = if let Some(preview) = &self.preview_minerals {
+            Some((preview.generation_hash, true, Arc::clone(&preview.layer)))
+        } else {
+            self.published_minerals.as_ref().map(|published| {
+                (
+                    published.generation_hash,
+                    false,
+                    Arc::clone(&published.layer),
+                )
+            })
+        };
+        let Some((mineral_gen_hash, is_preview, active_minerals)) = active_mineral_meta else {
+            self.resource_trade = None;
+            return;
+        };
+        let next_trade = self.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref()?;
+            let atlas = presentation.document().atlas()?;
+            let sr_fp = *atlas.settlement_routes().fingerprint();
+            let already_fresh = self.resource_trade.as_ref().is_some_and(|cached| {
+                cached.terrain_fingerprint == terrain_fp
+                    && cached.sr_fingerprint == sr_fp
+                    && cached.mineral_generation_hash == mineral_gen_hash
+                    && cached.is_preview == is_preview
+            });
+            if already_fresh {
+                return None;
+            }
+            let generated = crate::generators::human::ResourceTradeGenerator::generate(
+                atlas.snapshot(),
+                atlas.habitat(),
+                atlas.civilization(),
+                atlas.settlement_routes(),
+                &active_minerals,
+            )
+            .ok()?;
+            Some(CachedResourceTrade {
+                terrain_fingerprint: terrain_fp,
+                sr_fingerprint: sr_fp,
+                mineral_generation_hash: mineral_gen_hash,
+                is_preview,
+                snapshot: Arc::new(generated),
+            })
+        });
+        if let Some(fresh) = next_trade {
+            self.resource_trade = Some(fresh);
         }
     }
 
@@ -3413,6 +3485,21 @@ impl TemplateApp {
                         );
                         paint_spherical_graticule(ui, &self.spherical_canvas_state, rect);
                         if let Some(layer) = mineral_layer.as_deref() {
+                            if let (Some(atlas_doc), Some(trade)) = (
+                                presentation.document().atlas(),
+                                self.active_resource_trade_arc().as_deref(),
+                            ) {
+                                paint_resource_trade_overlay(
+                                    ui,
+                                    &self.spherical_canvas_state,
+                                    rect,
+                                    atlas_doc.snapshot(),
+                                    atlas_doc.human_geometry(),
+                                    layer,
+                                    trade,
+                                    &self.mineral_view,
+                                );
+                            }
                             paint_mineral_deposits(
                                 ui,
                                 &self.spherical_canvas_state,
@@ -4425,6 +4512,8 @@ impl eframe::App for TemplateApp {
                                     });
                                 }
                                 StudioSidebarTab::Inspect => {
+                                    let active_minerals = self.active_mineral_layer_arc();
+                                    let active_trade = self.active_resource_trade_arc();
                                     self.spherical_presentation.read_resource(|current| {
                                         let Some(presentation) = current.as_ref() else {
                                             crate::ui::theme::tinted_card(ui, |ui| {
@@ -4439,6 +4528,25 @@ impl eframe::App for TemplateApp {
                                         ) {
                                             Ok(model) => {
                                                 show_spherical_inspector(ui, model);
+                                                if let (
+                                                    Some(atlas_doc),
+                                                    Some(minerals),
+                                                    Some(trade),
+                                                ) = (
+                                                    presentation.document().atlas(),
+                                                    active_minerals.as_deref(),
+                                                    active_trade.as_deref(),
+                                                ) {
+                                                    show_resource_trade_inspector_section(
+                                                        ui,
+                                                        model.entity(),
+                                                        atlas_doc.civilization(),
+                                                        atlas_doc.settlement_routes(),
+                                                        atlas_doc.toponymy(),
+                                                        minerals,
+                                                        trade,
+                                                    );
+                                                }
                                                 if let (
                                                     Some(crate::view::SelectedSurfaceEntity::Settlement(sid)),
                                                     Some(atlas_doc),

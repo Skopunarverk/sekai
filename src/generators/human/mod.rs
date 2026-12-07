@@ -6,6 +6,7 @@ mod civilization;
 mod geofeatures;
 mod gravity;
 mod habitat;
+mod resource_trade;
 mod routing;
 mod settlements;
 mod toponymy;
@@ -41,6 +42,7 @@ pub use city_plan::{
 pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};
+pub use resource_trade::{ResourceTradeGenerationError, ResourceTradeGenerator};
 pub use routing::{build_route_network, RouteBuildError};
 pub use toponymy::{ToponymyGenerationError, ToponymyGenerator};
 

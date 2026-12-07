@@ -1533,6 +1533,14 @@ pub const MINERAL_LABEL_SHADOW_RGBA: [u8; 4] = [5, 7, 11, 240];
 pub const MINERAL_LEGEND_STROKE_DARK_RGBA: [u8; 4] = [0, 0, 0, 150];
 pub const MINERAL_LEGEND_STROKE_LIGHT_RGBA: [u8; 4] = [18, 22, 28, 125];
 
+/// High-contrast sRGBA palette tokens for M3b resource trade corridors, mining spurs,
+/// and strategic chokepoint rings over 2D/3D shaded relief.
+pub const RESOURCE_TRADE_CORRIDOR_CASING_RGBA: [u8; 4] = [20, 14, 8, 212];
+pub const RESOURCE_TRADE_CORRIDOR_INTL_RGBA: [u8; 4] = [250, 206, 82, 236];
+pub const RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA: [u8; 4] = [226, 154, 72, 198];
+pub const RESOURCE_MINING_SPUR_RGBA: [u8; 4] = [224, 176, 94, 210];
+pub const RESOURCE_CHOKEPOINT_RING_RGBA: [u8; 4] = [255, 226, 108, 242];
+
 /// Ink, soft micro-halo, and drop-shadow sRGBA colors for one M5 cartographic label class.
 ///
 /// Sekai's shaded relief and deep bathymetry form a rich mid-to-dark canvas in both UI

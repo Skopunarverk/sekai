@@ -5,6 +5,7 @@ mod civilization;
 pub mod constants;
 mod fields;
 mod habitat;
+mod resource_trade;
 mod routes;
 mod toponymy;
 
@@ -24,11 +25,14 @@ pub use civilization::{
     CultureArchetype, CultureId, HumanGeographyMode, NaturalRegion, Polity, PolityId, RegionId,
 };
 pub use constants::{
-    CIVILIZATION_PALETTE_SLOTS, HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX,
-    HUMAN_CIVILIZATION_MODEL_VERSION, HUMAN_HABITAT_MODEL_VERSION,
+    mineral_category_trade_weight, mineral_grade_output_multiplier, CIVILIZATION_PALETTE_SLOTS,
+    HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX, HUMAN_CIVILIZATION_MODEL_VERSION,
+    HUMAN_HABITAT_MODEL_VERSION, HUMAN_RESOURCE_TRADE_MODEL_VERSION,
     HUMAN_SETTLEMENT_ROUTES_MODEL_VERSION, HUMAN_TOPONYMY_MODEL_VERSION, MAJOR_LANDMASS_MIN_CITIES,
-    MAJOR_RIVER_DISCHARGE_M3_S, PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M,
-    PASS_MIN_VALLEY_DROP_M, RIVER_DISCHARGE_REF_M3_S,
+    MAJOR_RIVER_DISCHARGE_M3_S, MINERAL_MINING_DECAY_KM, MINERAL_MINING_MAX_COST_KM,
+    MINERAL_OFFSHORE_MAX_DIST_KM, PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M,
+    PASS_MIN_VALLEY_DROP_M, RESOURCE_TRADE_CONSERVATION_REL_TOL, RIVER_DISCHARGE_REF_M3_S,
+    STRATEGIC_TRADE_CORRIDOR_SHARE,
 };
 pub use fields::{habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas};
 pub use habitat::{
@@ -36,6 +40,10 @@ pub use habitat::{
     evaluate_cell_habitability, evaluate_cell_habitability_from_atlas, ocean_cell_is_ice_free,
     river_freshwater_score, CellHabitInputs, HabitabilityEvaluation, HabitabilityVeto,
     HabitatSnapshot, HabitatValidationError, MountainPass,
+};
+pub use resource_trade::{
+    CommodityAmount, DepositAttachment, MiningSpur, PolityResourceProfile, ResourceTradeSnapshot,
+    ResourceTradeValidationError, RouteTradeMetrics, SettlementTradeProfile,
 };
 pub use routes::{
     is_major_landmass, is_navigable_river_reach, PortKind, RawRouteSegment, RawWaterKind,
