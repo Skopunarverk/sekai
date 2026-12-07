@@ -36,6 +36,7 @@ pub(crate) struct CityPlanViewerState {
     show_tensor_field: bool,
     show_zones: bool,
     show_buildings: bool,
+    show_building_shading: bool,
     zoom: f32,
     pan_m: Vec2,
     terrain_texture: Option<TextureHandle>,
@@ -55,6 +56,7 @@ impl CityPlanViewerState {
             show_tensor_field: false,
             show_zones: true,
             show_buildings: true,
+            show_building_shading: false,
             zoom: 1.0,
             pan_m: Vec2::ZERO,
             terrain_texture: None,
@@ -227,6 +229,7 @@ impl CityPlanViewerState {
             ui.checkbox(&mut self.show_tensor_field, "张量引导场");
             ui.checkbox(&mut self.show_zones, "城区 & 农垦");
             ui.checkbox(&mut self.show_buildings, "建筑轮廓");
+            ui.checkbox(&mut self.show_building_shading, "建筑光影");
             ui.separator();
             if ui.button("重置视图").clicked() {
                 self.zoom = 1.0;
@@ -363,15 +366,33 @@ impl CityPlanViewerState {
         paint_roads_and_bridges(&painter, &plan, scale, &world_to_screen);
         paint_harbor_piers(&painter, &plan, scale, &world_to_screen);
         paint_parks(&painter, &plan, scale, &world_to_screen);
-        paint_plaza(&painter, &plan, scale, &world_to_screen);
+        paint_plaza(
+            &painter,
+            &plan,
+            scale,
+            self.show_building_shading,
+            &world_to_screen,
+        );
 
         // 4f. Strictly terrain-clipped buildings (with Watabou double-stroke compound fusion).
         if self.show_buildings {
-            paint_buildings(&painter, &plan, scale, &world_to_screen);
+            paint_buildings(
+                &painter,
+                &plan,
+                scale,
+                self.show_building_shading,
+                &world_to_screen,
+            );
         }
 
         // 4g. Citadel keep, Cathedral basilica, Curtain Walls, Towers & Gatehouses.
-        paint_upper_landmarks(&painter, &plan, scale, &world_to_screen);
+        paint_upper_landmarks(
+            &painter,
+            &plan,
+            scale,
+            self.show_building_shading,
+            &world_to_screen,
+        );
         paint_walls_and_gates(&painter, &plan, scale, &world_to_screen);
 
         // 4i. Badges, scale bar & north arrow.
@@ -1136,6 +1157,7 @@ fn paint_plaza(
     painter: &egui::Painter,
     plan: &LocalCityPlan,
     _scale: f32,
+    show_shading: bool,
     to_screen: &impl Fn(CityPoint2) -> Pos2,
 ) {
     let pal = &CITY_PLAN_PALETTE;
@@ -1159,9 +1181,13 @@ fn paint_plaza(
                 continue;
             }
             let p_scr: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
-            let sh: Vec<Pos2> = p_scr.iter().map(|&p| pos2(p.x + 1.4, p.y + 1.6)).collect();
-            paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
-            paint_pitched_roof(painter, &p_scr, rgb(pal.landmark_gold), outline, 155);
+            if show_shading {
+                let sh: Vec<Pos2> = p_scr.iter().map(|&p| pos2(p.x + 1.4, p.y + 1.6)).collect();
+                paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
+                paint_pitched_roof(painter, &p_scr, rgb(pal.landmark_gold), outline, 155);
+            } else {
+                paint_polygon_filled(painter, &p_scr, rgb(pal.landmark_gold), outline);
+            }
         }
     }
 }
@@ -1199,6 +1225,7 @@ fn paint_buildings(
     painter: &egui::Painter,
     plan: &LocalCityPlan,
     scale: f32,
+    show_shading: bool,
     to_screen: &impl Fn(CityPoint2) -> Pos2,
 ) {
     let pal = &CITY_PLAN_PALETTE;
@@ -1209,23 +1236,26 @@ fn paint_buildings(
     let sh_dx = (1.0 * (scale / 0.65)).clamp(0.8, 1.8);
     let sh_dy = (1.2 * (scale / 0.65)).clamp(1.0, 2.0);
 
-    // 1. Cast shadows under all buildings first so adjacent roofs stay razor sharp.
-    for b in &plan.buildings {
-        if b.footprint.len() < 3 {
-            continue;
+    // 1. Optional cast shadows under all buildings first so adjacent roofs stay razor sharp.
+    if show_shading {
+        for b in &plan.buildings {
+            if b.footprint.len() < 3 {
+                continue;
+            }
+            let shadow_poly: Vec<Pos2> = b
+                .footprint
+                .iter()
+                .map(|&p| {
+                    let s = to_screen(p);
+                    pos2(s.x + sh_dx, s.y + sh_dy)
+                })
+                .collect();
+            paint_polygon_filled(painter, &shadow_poly, shadow_fill, Stroke::NONE);
         }
-        let shadow_poly: Vec<Pos2> = b
-            .footprint
-            .iter()
-            .map(|&p| {
-                let s = to_screen(p);
-                pos2(s.x + sh_dx, s.y + sh_dy)
-            })
-            .collect();
-        paint_polygon_filled(painter, &shadow_poly, shadow_fill, Stroke::NONE);
     }
 
-    // 2. Standalone buildings (`compound_id == 0`) with 2.5D pitched-roof shading & ridge crest.
+    // 2. Standalone buildings (`compound_id == 0`): crisp flat fill by default, or optional
+    //    2.5D pitched-roof shading & ridge crest when `show_shading` is enabled.
     let mut compound_indices: Vec<usize> = Vec::new();
     for (idx, b) in plan.buildings.iter().enumerate() {
         if b.footprint.len() < 3 {
@@ -1237,7 +1267,7 @@ fn paint_buildings(
         }
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
         let fill = roof_fill_for_building(b.zone, b.tone);
-        if b.zone == CityBuildingZone::NomadTent {
+        if !show_shading || b.zone == CityBuildingZone::NomadTent {
             paint_polygon_filled(painter, &poly, fill, outline);
         } else {
             paint_pitched_roof(painter, &poly, fill, outline, 128);
@@ -1245,8 +1275,8 @@ fn paint_buildings(
     }
 
     // 3. Compound buildings (`compound_id > 0`) rendered via Watabou's double-stroke union trick:
-    //    stroke all sub-rectangles first, then fill pitched roofs without stroke so internal
-    //    joints vanish into ONE seamless L/U/T-shaped manor or farmstead silhouette!
+    //    stroke all sub-rectangles first, then fill without stroke so internal joints vanish
+    //    into ONE seamless L/U/T-shaped manor or farmstead silhouette!
     for &idx in &compound_indices {
         let b = &plan.buildings[idx];
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
@@ -1256,7 +1286,11 @@ fn paint_buildings(
         let b = &plan.buildings[idx];
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
         let fill = roof_fill_for_building(b.zone, b.tone);
-        paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 138);
+        if show_shading {
+            paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 138);
+        } else {
+            paint_polygon_filled(painter, &poly, fill, Stroke::NONE);
+        }
     }
 }
 
@@ -1264,6 +1298,7 @@ fn paint_upper_landmarks(
     painter: &egui::Painter,
     plan: &LocalCityPlan,
     scale: f32,
+    show_shading: bool,
     to_screen: &impl Fn(CityPoint2) -> Pos2,
 ) {
     let pal = &CITY_PLAN_PALETTE;
@@ -1291,18 +1326,20 @@ fn paint_upper_landmarks(
                 } else {
                     rgb(pal.landmark_gold)
                 };
-                for part in &lm.parts {
-                    if part.len() < 3 {
-                        continue;
+                if show_shading {
+                    for part in &lm.parts {
+                        if part.len() < 3 {
+                            continue;
+                        }
+                        let sh: Vec<Pos2> = part
+                            .iter()
+                            .map(|&p| {
+                                let s = to_screen(p);
+                                pos2(s.x + 2.0 * zoom_w, s.y + 2.3 * zoom_w)
+                            })
+                            .collect();
+                        paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
                     }
-                    let sh: Vec<Pos2> = part
-                        .iter()
-                        .map(|&p| {
-                            let s = to_screen(p);
-                            pos2(s.x + 2.0 * zoom_w, s.y + 2.3 * zoom_w)
-                        })
-                        .collect();
-                    paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
                 }
                 for part in &lm.parts {
                     if part.len() < 3 {
@@ -1316,7 +1353,11 @@ fn paint_upper_landmarks(
                         continue;
                     }
                     let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
-                    paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 165);
+                    if show_shading {
+                        paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 165);
+                    } else {
+                        paint_polygon_filled(painter, &poly, fill, Stroke::NONE);
+                    }
                 }
             }
             CityLandmarkKind::Plaza => {}
