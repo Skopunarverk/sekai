@@ -92,8 +92,8 @@ pub(crate) use spherical_mesh::{
 pub use spherical_mesh::{
     project_amplified_map, project_unit_direction, river_width_vectors, AmplifiedMapVertex,
     AmplifiedSurfaceMesh, GlobeVertex, PreparedGlobeMesh, PreparedProjectedMap,
-    ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment, RiverWidthVectors,
-    SphericalMeshBudgets, SphericalMeshError,
+    ProjectedAmplifiedMap, ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment,
+    RiverWidthVectors, SphericalMeshBudgets, SphericalMeshError,
 };
 pub use spherical_picking::{
     intersect_unit_sphere, RayError, RaySphereHit, SphericalEntityLocator, SphericalPickingError,

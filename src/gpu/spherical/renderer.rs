@@ -1966,40 +1966,71 @@ impl SphericalFieldRenderer {
     /// Writes one fixed-size mode-specific camera/value uniform.
     /// Installs (or replaces) the projected amplified map mesh, rebased
     /// about `origin` (the camera center on the projection plane).
+    ///
+    /// Streams vertices in bounded chunks so GPU upload never allocates a
+    /// full-mesh staging copy, and rejects uploads exceeding `max_buffer_size`
+    /// without mutating the currently installed buffers.
     pub fn set_amplified_map_mesh(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[crate::view::AmplifiedMapVertex],
-        indices: &[u32],
+        mesh: &crate::view::AmplifiedSurfaceMesh,
+        projected: &crate::view::ProjectedAmplifiedMap,
         origin: [f64; 2],
-    ) {
-        self.amplified_map_origin = origin;
-        let gpu_vertices: Vec<GpuAmplifiedMapVertex> = vertices
-            .iter()
-            .map(|vertex| GpuAmplifiedMapVertex {
-                position: [
-                    (vertex.position[0] - origin[0]) as f32,
-                    (vertex.position[1] - origin[1]) as f32,
-                ],
-                color: vertex.color,
-                dry_source: vertex.dry_source,
-                owner_cell: vertex.owner_cell,
-                atlas: vertex.atlas,
-                seam: vertex.seam,
-            })
-            .collect();
-        (
-            self.amplified_map_vertex_buffer,
-            self.amplified_map_index_buffer,
-            self.amplified_map_index_count,
-        ) = upload_amplified_buffers(
+    ) -> Result<(), SphericalRenderError> {
+        let base_positions = projected.base_positions();
+        let seam_vertices = projected.seam_vertices();
+        let base_count = base_positions.len();
+        debug_assert_eq!(base_count, mesh.directions().len());
+        let (vertex_buffer, index_buffer, index_count) = upload_amplified_streamed(
             device,
             queue,
             "Spherical Amplified Map",
-            bytemuck::cast_slice(&gpu_vertices),
-            indices,
-        );
+            projected.vertex_count(),
+            projected.indices(),
+            |start, count, staging: &mut Vec<GpuAmplifiedMapVertex>| {
+                let end = start + count;
+                if start < base_count {
+                    let base_end = end.min(base_count);
+                    for (offset, position) in base_positions[start..base_end].iter().enumerate() {
+                        let i = start + offset;
+                        staging.push(GpuAmplifiedMapVertex {
+                            position: [
+                                (position[0] - origin[0]) as f32,
+                                (position[1] - origin[1]) as f32,
+                            ],
+                            color: mesh.colors()[i],
+                            dry_source: mesh.dry_sources()[i],
+                            owner_cell: mesh.owner_cells()[i],
+                            atlas: mesh.atlas_vertex(i),
+                            seam: AtlasSeamSample::default(),
+                        });
+                    }
+                }
+                if end > base_count {
+                    let seam_start = start.saturating_sub(base_count);
+                    let seam_end = end - base_count;
+                    for vertex in &seam_vertices[seam_start..seam_end] {
+                        staging.push(GpuAmplifiedMapVertex {
+                            position: [
+                                (vertex.position[0] - origin[0]) as f32,
+                                (vertex.position[1] - origin[1]) as f32,
+                            ],
+                            color: vertex.color,
+                            dry_source: vertex.dry_source,
+                            owner_cell: vertex.owner_cell,
+                            atlas: vertex.atlas,
+                            seam: vertex.seam,
+                        });
+                    }
+                }
+            },
+        )?;
+        self.amplified_map_origin = origin;
+        self.amplified_map_vertex_buffer = vertex_buffer;
+        self.amplified_map_index_buffer = index_buffer;
+        self.amplified_map_index_count = index_count;
+        Ok(())
     }
 
     /// Installs (or replaces) the direction-domain amplified globe mesh,
@@ -2010,37 +2041,40 @@ impl SphericalFieldRenderer {
         queue: &wgpu::Queue,
         mesh: &crate::view::AmplifiedSurfaceMesh,
         anchor: [f64; 3],
-    ) {
-        self.amplified_globe_anchor = anchor;
-        self.amplified_atlas = mesh.has_atlas_vertices();
-        let gpu_vertices: Vec<GpuAmplifiedGlobeVertex> = mesh
-            .directions()
-            .iter()
-            .zip(mesh.colors())
-            .enumerate()
-            .map(|(i, (direction, color))| GpuAmplifiedGlobeVertex {
-                dry_source: mesh.dry_sources()[i],
-                owner_cell: mesh.owner_cells()[i],
-                position: [
-                    (direction[0] - anchor[0]) as f32,
-                    (direction[1] - anchor[1]) as f32,
-                    (direction[2] - anchor[2]) as f32,
-                ],
-                color: *color,
-                atlas: mesh.atlas_vertex(i),
-            })
-            .collect();
-        (
-            self.amplified_globe_vertex_buffer,
-            self.amplified_globe_index_buffer,
-            self.amplified_globe_index_count,
-        ) = upload_amplified_buffers(
+    ) -> Result<(), SphericalRenderError> {
+        let directions = mesh.directions();
+        let colors = mesh.colors();
+        let dry_sources = mesh.dry_sources();
+        let owner_cells = mesh.owner_cells();
+        let (vertex_buffer, index_buffer, index_count) = upload_amplified_streamed(
             device,
             queue,
             "Spherical Amplified Globe",
-            bytemuck::cast_slice(&gpu_vertices),
+            directions.len(),
             mesh.indices(),
-        );
+            |start, count, staging: &mut Vec<GpuAmplifiedGlobeVertex>| {
+                for (offset, direction) in directions[start..start + count].iter().enumerate() {
+                    let i = start + offset;
+                    staging.push(GpuAmplifiedGlobeVertex {
+                        dry_source: dry_sources[i],
+                        owner_cell: owner_cells[i],
+                        position: [
+                            (direction[0] - anchor[0]) as f32,
+                            (direction[1] - anchor[1]) as f32,
+                            (direction[2] - anchor[2]) as f32,
+                        ],
+                        color: colors[i],
+                        atlas: mesh.atlas_vertex(i),
+                    });
+                }
+            },
+        )?;
+        self.amplified_globe_anchor = anchor;
+        self.amplified_atlas = mesh.has_atlas_vertices();
+        self.amplified_globe_vertex_buffer = vertex_buffer;
+        self.amplified_globe_index_buffer = index_buffer;
+        self.amplified_globe_index_count = index_count;
+        Ok(())
     }
 
     /// Installs (or replaces) the display river polylines, rebased about
@@ -3380,36 +3414,78 @@ fn upload_instance_buffer(
     (Some(buffer), count)
 }
 
-/// Uploads one amplified vertex/index pair, or clears it for empty input.
-fn upload_amplified_buffers(
+/// Bounded vertex-staging chunk for amplified mesh uploads (~3.2 MiB for map,
+/// ~2.6 MiB for globe) so GPU uploads avoid allocating a full-mesh CPU copy.
+const AMPLIFIED_UPLOAD_CHUNK_VERTICES: usize = 32_768;
+
+/// Streams one amplified vertex/index pair into GPU buffers in bounded chunks,
+/// or clears it for empty input, rejecting buffers larger than `max_buffer_size`.
+fn upload_amplified_streamed<V: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &'static str,
-    vertex_bytes: &[u8],
+    vertex_count: usize,
     indices: &[u32],
-) -> (Option<wgpu::Buffer>, Option<wgpu::Buffer>, u32) {
+    mut fill_chunk: impl FnMut(usize, usize, &mut Vec<V>),
+) -> Result<(Option<wgpu::Buffer>, Option<wgpu::Buffer>, u32), SphericalRenderError> {
     let Ok(index_count) = u32::try_from(indices.len()) else {
-        return (None, None, 0);
+        return Ok((None, None, 0));
     };
-    if vertex_bytes.is_empty() || indices.is_empty() {
-        return (None, None, 0);
+    if vertex_count == 0 || indices.is_empty() {
+        return Ok((None, None, 0));
+    }
+    let stride = std::mem::size_of::<V>() as u64;
+    let max_buffer = device.limits().max_buffer_size;
+    let vertex_bytes = (vertex_count as u64).checked_mul(stride).ok_or(
+        SphericalRenderError::BufferLimitExceeded {
+            resource: label,
+            required: u64::MAX,
+            max: max_buffer,
+        },
+    )?;
+    let index_bytes = (indices.len() as u64) * std::mem::size_of::<u32>() as u64;
+    if vertex_bytes > max_buffer {
+        return Err(SphericalRenderError::BufferLimitExceeded {
+            resource: label,
+            required: vertex_bytes,
+            max: max_buffer,
+        });
+    }
+    if index_bytes > max_buffer {
+        return Err(SphericalRenderError::BufferLimitExceeded {
+            resource: label,
+            required: index_bytes,
+            max: max_buffer,
+        });
     }
     let vertex_buffer = create_buffer(
         device,
         label,
-        vertex_bytes.len() as u64,
+        vertex_bytes,
         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     );
-    queue.write_buffer(&vertex_buffer, 0, vertex_bytes);
-    let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+    let chunk_len = vertex_count.min(AMPLIFIED_UPLOAD_CHUNK_VERTICES);
+    let mut staging = Vec::with_capacity(chunk_len);
+    let mut start = 0;
+    while start < vertex_count {
+        let count = (vertex_count - start).min(chunk_len);
+        staging.clear();
+        fill_chunk(start, count, &mut staging);
+        queue.write_buffer(
+            &vertex_buffer,
+            (start as u64) * stride,
+            bytemuck::cast_slice(&staging),
+        );
+        start += count;
+    }
     let index_buffer = create_buffer(
         device,
         label,
-        index_bytes.len() as u64,
+        index_bytes,
         wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
     );
-    queue.write_buffer(&index_buffer, 0, index_bytes);
-    (Some(vertex_buffer), Some(index_buffer), index_count)
+    queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+    Ok((Some(vertex_buffer), Some(index_buffer), index_count))
 }
 
 /// Builds the vertex-color pipeline for one amplified presenter.

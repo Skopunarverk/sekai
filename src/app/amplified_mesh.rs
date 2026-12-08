@@ -72,8 +72,14 @@ const VIEW_MARGIN_FRACTION: f64 = 0.25;
 /// Camera-space depth beyond which a globe direction counts as hidden;
 /// slightly behind the limb so silhouette cells keep detail.
 const GLOBE_HIDDEN_DEPTH: f64 = -0.15;
-/// Batch-cache bound in cached leaves (≈36 bytes per leaf).
-const CACHE_LEAF_CAPACITY: usize = 4_000_000;
+/// Batch-cache bound in resident heap bytes across all cached batches.
+/// Native keeps ~160 MiB (matching the original 4M × 36 B design budget);
+/// 32-bit WebAssembly keeps 64 MiB so consecutive LOD refinements stay well
+/// inside the 2 GiB shared linear-memory ceiling.
+#[cfg(not(target_arch = "wasm32"))]
+const CACHE_BYTE_CAPACITY: usize = 160 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const CACHE_BYTE_CAPACITY: usize = 64 * 1024 * 1024;
 /// The world-install selection before any camera drives the detail: the
 /// M1 Task 4R uniform global density.
 const INITIAL_UNIFORM_LEAF_LEVEL: u8 = 2;
@@ -875,44 +881,96 @@ fn node_intersects_viewport(cap: &ViewCap, corners: &[UnitVector3; 3]) -> bool {
 }
 
 /// One cached batch mesh in local index space.
+///
+/// `owner_cells` is omitted because every vertex in a batch belongs to
+/// `batch.cell`. For Atlas batches, `colors` and `dry_sources` stay empty
+/// (uniform `UNREAD_CORNER_COLOR` and `0`) and are materialized on assembly.
 struct CachedBatch {
     directions: Vec<[f64; 3]>,
     colors: Vec<[u8; 4]>,
     dry_sources: Vec<u32>,
-    owner_cells: Vec<u32>,
     atlas: Vec<AtlasDisplayVertex>,
     indices: Vec<u32>,
     leaves: u32,
+    bytes: usize,
     last_used: u64,
 }
 
-/// The worker-owned incremental batch cache with a leaf-count bound.
+impl CachedBatch {
+    fn heap_bytes(&self) -> usize {
+        self.directions.capacity() * std::mem::size_of::<[f64; 3]>()
+            + self.colors.capacity() * std::mem::size_of::<[u8; 4]>()
+            + self.dry_sources.capacity() * std::mem::size_of::<u32>()
+            + self.atlas.capacity() * std::mem::size_of::<AtlasDisplayVertex>()
+            + self.indices.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+/// The worker-owned incremental batch cache with an exact heap-byte bound.
 #[derive(Default)]
 pub(super) struct BatchCache {
     entries: HashMap<DetailBatch, CachedBatch>,
     generation: u64,
-    cached_leaves: usize,
+    cached_bytes: usize,
 }
 
 impl BatchCache {
-    fn evict_unused(&mut self) {
-        if self.cached_leaves <= CACHE_LEAF_CAPACITY {
+    /// Evicts stale entries (from earlier generations) until resident bytes fit
+    /// within `target_bytes`, freeing previous-zoom memory before new batches allocate.
+    fn evict_stale_to(&mut self, target_bytes: usize) {
+        if self.cached_bytes <= target_bytes {
             return;
         }
         let generation = self.generation;
-        let mut stale: Vec<(DetailBatch, u64, u32)> = self
+        let mut stale: Vec<(DetailBatch, u64)> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.last_used != generation)
-            .map(|(key, entry)| (*key, entry.last_used, entry.leaves))
+            .map(|(key, entry)| (*key, entry.last_used))
             .collect();
-        stale.sort_by_key(|(_, last_used, _)| *last_used);
-        for (key, _, leaves) in stale {
-            if self.cached_leaves <= CACHE_LEAF_CAPACITY {
+        stale.sort_by_key(|(_, last_used)| *last_used);
+        for (key, _) in stale {
+            if self.cached_bytes <= target_bytes {
                 break;
             }
-            self.entries.remove(&key);
-            self.cached_leaves -= leaves as usize;
+            self.remove(&key);
+        }
+    }
+
+    /// Trims resident cache entries to `capacity_bytes`, evicting stale entries
+    /// oldest-first and then cheap shallow batches if a single selection exceeds
+    /// the cache budget.
+    fn trim_to(&mut self, capacity_bytes: usize) {
+        self.evict_stale_to(capacity_bytes);
+        if self.cached_bytes <= capacity_bytes {
+            return;
+        }
+        let mut current: Vec<(DetailBatch, u32)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.leaves))
+            .collect();
+        // Evict cheap shallow batches (L1/L2) first; keep expensive deep subtrees warm.
+        current.sort_by_key(|(_, leaves)| *leaves);
+        for (key, _) in current {
+            if self.cached_bytes <= capacity_bytes {
+                break;
+            }
+            self.remove(&key);
+        }
+    }
+
+    fn insert(&mut self, key: DetailBatch, mut entry: CachedBatch) {
+        entry.last_used = self.generation;
+        self.cached_bytes += entry.bytes;
+        if let Some(replaced) = self.entries.insert(key, entry) {
+            self.cached_bytes -= replaced.bytes;
+        }
+    }
+
+    fn remove(&mut self, key: &DetailBatch) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.cached_bytes -= removed.bytes;
         }
     }
 }
@@ -930,18 +988,24 @@ pub(super) fn build_detail_mesh(
     cache: &mut BatchCache,
 ) -> Option<AmplifiedSurfaceMesh> {
     cache.generation += 1;
-    let missing: Vec<DetailBatch> = selection
-        .batches
-        .iter()
-        .filter(|batch| !cache.entries.contains_key(batch))
-        .copied()
-        .collect();
-    for (batch, built) in missing
-        .iter()
-        .zip(build_batches_striped(context, &missing)?)
-    {
-        cache.cached_leaves += built.leaves as usize;
-        cache.entries.insert(*batch, built);
+    let mut missing = Vec::new();
+    let mut missing_leaves = 0_usize;
+    for &batch in &selection.batches {
+        if let Some(entry) = cache.entries.get_mut(&batch) {
+            entry.last_used = cache.generation;
+        } else {
+            missing_leaves += batch.leaves();
+            missing.push(batch);
+        }
+    }
+    let is_atlas = matches!(context.evaluator, DetailEvaluator::Atlas { .. });
+    let bytes_per_leaf_est = if is_atlas { 96 } else { 40 };
+    let incoming_bytes = missing_leaves.saturating_mul(bytes_per_leaf_est);
+    cache.evict_stale_to(CACHE_BYTE_CAPACITY.saturating_sub(incoming_bytes));
+
+    let built = build_batches_striped(context, &missing)?;
+    for (batch, entry) in missing.into_iter().zip(built) {
+        cache.insert(batch, entry);
     }
     let vertex_count = selection
         .batches
@@ -949,29 +1013,38 @@ pub(super) fn build_detail_mesh(
         .map(|batch| cache.entries[batch].directions.len())
         .sum();
     let mut directions = Vec::with_capacity(vertex_count);
-    let mut colors = Vec::with_capacity(vertex_count);
-    let mut dry_sources = Vec::with_capacity(vertex_count);
+    let mut colors = if is_atlas {
+        vec![UNREAD_CORNER_COLOR; vertex_count]
+    } else {
+        Vec::with_capacity(vertex_count)
+    };
+    let mut dry_sources = if is_atlas {
+        vec![0; vertex_count]
+    } else {
+        Vec::with_capacity(vertex_count)
+    };
     let mut owner_cells = Vec::with_capacity(vertex_count);
-    let mut atlas = match context.evaluator {
-        DetailEvaluator::Atlas { .. } => Vec::with_capacity(vertex_count),
-        DetailEvaluator::Formation(_) => Vec::new(),
+    let mut atlas = if is_atlas {
+        Vec::with_capacity(vertex_count)
+    } else {
+        Vec::new()
     };
     let mut indices = Vec::with_capacity(selection.leaves * TRIANGLE_CORNERS);
     for batch in &selection.batches {
-        let entry = cache
-            .entries
-            .get_mut(batch)
-            .expect("missing batches were just built");
-        entry.last_used = cache.generation;
+        let entry = &cache.entries[batch];
         let base = u32::try_from(directions.len()).ok()?;
+        let count = entry.directions.len();
         directions.extend_from_slice(&entry.directions);
-        colors.extend_from_slice(&entry.colors);
-        dry_sources.extend_from_slice(&entry.dry_sources);
-        owner_cells.extend_from_slice(&entry.owner_cells);
-        atlas.extend_from_slice(&entry.atlas);
+        if !is_atlas {
+            colors.extend_from_slice(&entry.colors);
+            dry_sources.extend_from_slice(&entry.dry_sources);
+        } else {
+            atlas.extend_from_slice(&entry.atlas);
+        }
+        owner_cells.resize(owner_cells.len() + count, batch.cell);
         indices.extend(entry.indices.iter().map(|&index| base + index));
     }
-    cache.evict_unused();
+    cache.trim_to(CACHE_BYTE_CAPACITY);
     AmplifiedSurfaceMesh::with_sources(
         directions,
         colors,
@@ -1123,9 +1196,17 @@ fn build_batch<'a>(
             );
         }
     }
-    let mut colors = vec![UNREAD_CORNER_COLOR; directions.len()];
-    let mut dry_sources = vec![0; directions.len()];
-    let mut owner_cells = vec![cell.raw(); directions.len()];
+    let mut colors = if atlas.is_empty() {
+        vec![UNREAD_CORNER_COLOR; directions.len()]
+    } else {
+        Vec::new()
+    };
+    let mut dry_sources = if atlas.is_empty() {
+        vec![0; directions.len()]
+    } else {
+        Vec::new()
+    };
+    let base_vertices = directions.len();
     for (leaf, triangle) in triangles.chunks_exact_mut(TRIANGLE_CORNERS).enumerate() {
         if atlas.is_empty() {
             let reading = &readings[leaf];
@@ -1149,24 +1230,29 @@ fn build_batch<'a>(
                 continue;
             }
             atlas.push(first);
-            colors.push(UNREAD_CORNER_COLOR);
-            dry_sources.push(0);
         }
         let provoking = u32::try_from(directions.len()).ok()?;
         directions.push(directions[triangle[0] as usize]);
-        owner_cells.push(cell.raw());
         triangle[0] = provoking;
     }
-    Some(CachedBatch {
+    if directions.len() > base_vertices {
+        directions.shrink_to_fit();
+        colors.shrink_to_fit();
+        dry_sources.shrink_to_fit();
+        atlas.shrink_to_fit();
+    }
+    let mut cached = CachedBatch {
         directions,
         colors,
         dry_sources,
-        owner_cells,
         atlas,
         indices: triangles,
         leaves: batch.leaves() as u32,
+        bytes: 0,
         last_used: 0,
-    })
+    };
+    cached.bytes = cached.heap_bytes();
+    Some(cached)
 }
 
 /// Accumulates physical face normals weighted by their 3D areas at shared vertices.
@@ -2209,7 +2295,7 @@ mod tests {
             assert_eq!(cold.colors(), other.colors());
             assert_eq!(cold.indices(), other.indices());
         }
-        assert!(cold_cache.cached_leaves <= CACHE_LEAF_CAPACITY);
+        assert!(cold_cache.cached_bytes <= CACHE_BYTE_CAPACITY);
     }
 
     #[test]
@@ -2239,5 +2325,53 @@ mod tests {
             picked_reading(&context, (&batches, &mesh), direction, map_view(1.0)).unwrap();
         assert_eq!(level, 2, "the displayed subtree has one coarse leaf");
         assert_eq!(reading, context.evaluator.read(direction, 2));
+    }
+
+    /// Regression for the web WASM OOM on consecutive zooms: `BatchCache` must
+    /// track exact heap bytes, evict stale generations before allocating new
+    /// batches, and enforce its byte cap even when one selection exceeds it
+    /// (evicting cheap shallow batches before deep ones).
+    #[test]
+    fn batch_cache_tracks_bytes_evicts_stale_first_and_enforces_cap() {
+        let context = test_context();
+        let mut cache = BatchCache::default();
+        let coarse = uniform_selection(&context, 1);
+        let fine = uniform_selection(&context, 2);
+
+        let _ = build_detail_mesh(&context, &coarse, &mut cache).unwrap();
+        let sum_bytes = |cache: &BatchCache| -> usize {
+            cache.entries.values().map(CachedBatch::heap_bytes).sum()
+        };
+        assert_eq!(cache.cached_bytes, sum_bytes(&cache));
+        assert!(cache.cached_bytes > 0);
+        let coarse_bytes = cache.cached_bytes;
+
+        // Building a disjoint selection marks the previous generation stale.
+        // Evicting stale entries to a tight budget must free all coarse entries
+        // while keeping current entries intact.
+        let _ = build_detail_mesh(&context, &fine, &mut cache).unwrap();
+        assert_eq!(cache.cached_bytes, sum_bytes(&cache));
+        assert!(cache.entries.len() == coarse.batches.len() + fine.batches.len());
+
+        cache.evict_stale_to(cache.cached_bytes.saturating_sub(coarse_bytes));
+        assert_eq!(cache.cached_bytes, sum_bytes(&cache));
+        assert!(
+            cache
+                .entries
+                .values()
+                .all(|entry| entry.last_used == cache.generation),
+            "stale entries from the previous zoom must be evicted before current ones"
+        );
+
+        // Even when the current generation alone exceeds the budget, `trim_to`
+        // enforces the byte ceiling and evicts smaller batches first.
+        let half_budget = cache.cached_bytes / 2;
+        cache.trim_to(half_budget);
+        assert_eq!(cache.cached_bytes, sum_bytes(&cache));
+        assert!(
+            cache.cached_bytes <= half_budget,
+            "cache bytes {} must not exceed budget {half_budget}",
+            cache.cached_bytes
+        );
     }
 }

@@ -460,9 +460,8 @@ struct DetailPoll {
 /// UI thread only rebases and uploads.
 struct AmplifiedDetailPayload {
     mesh: crate::view::AmplifiedSurfaceMesh,
-    map_vertices: Vec<crate::view::AmplifiedMapVertex>,
-    map_indices: Vec<u32>,
-    /// The map projection used to build `map_vertices`; verified on install so
+    map_projected: crate::view::ProjectedAmplifiedMap,
+    /// The map projection used to build `map_projected`; verified on install so
     /// a concurrent projection switch never overwrites the screen with stale vertices.
     projection: crate::view::SphericalProjection,
     rivers: Vec<crate::view::RiverPolylineSegment>,
@@ -606,7 +605,7 @@ fn execute_detail_rebuild(
             return DetailRebuildAnswer::Failed("细节网格装配失败".to_owned());
         };
         let projection = request.view.projection();
-        let (map_vertices, map_indices) = crate::view::project_amplified_map(&mesh, projection);
+        let map_projected = crate::view::project_amplified_map(&mesh, projection);
         log::debug!(
             "detail rebuild #{}: zoom {:.0}, canvas {:?}, {} leaves, selection {:016x}, {:.0} ms",
             request.serial,
@@ -617,8 +616,7 @@ fn execute_detail_rebuild(
             started.elapsed().as_secs_f64() * 1e3
         );
         DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
-            map_vertices,
-            map_indices,
+            map_projected,
             projection,
             rivers: amplified_mesh::build_river_polylines(context, &selection),
             selection_hash: selection.hash,
@@ -725,17 +723,18 @@ mod amplified_detail_engine_tests {
             vec![0, 1, 2],
         )
         .expect("one triangle is a valid amplified mesh");
+        let projection = crate::view::SphericalProjection::new(
+            crate::view::SphericalProjectionKind::EqualEarth,
+            0.0,
+        )
+        .expect("equal earth at 0 rad is valid");
+        let map_projected = crate::view::project_amplified_map(&mesh, projection);
         DetailRebuildResult {
             world_identity: (0, None),
             answer: DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
                 mesh,
-                map_vertices: Vec::new(),
-                map_indices: Vec::new(),
-                projection: crate::view::SphericalProjection::new(
-                    crate::view::SphericalProjectionKind::EqualEarth,
-                    0.0,
-                )
-                .expect("equal earth at 0 rad is valid"),
+                map_projected,
+                projection,
                 rivers: Vec::new(),
                 selection_hash,
                 pick_batches: Vec::new(),
@@ -944,7 +943,6 @@ struct PreparedWorldPublication {
     expected_packet: Option<Arc<crate::gpu::spherical::SphericalGpuPacket>>,
     stage_cache: MemoryStageCache,
     amplified: Option<AmplifiedDisplayBundle>,
-    projected: Option<Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     graph: AppRuntimeGraph,
     stage_ids: Vec<String>,
 }
@@ -1069,10 +1067,6 @@ pub struct TemplateApp {
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
     river_radius_m: Option<f64>,
-    /// The active mesh's pre-projected map geometry (worker-produced;
-    /// recomputed on the UI thread only when the projection changes).
-    amplified_map_projected:
-        Option<std::sync::Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     world_build: Option<PendingWorldBuild>,
     pending_open_build: Option<PendingOpenBuild>,
     pending_rebuild: Option<BuildStamp>,
@@ -1250,7 +1244,6 @@ impl Default for TemplateApp {
             amplified_mesh: None,
             amplified_pick_batches: None,
             amplified_context: None,
-            amplified_map_projected: None,
             amplified_detail: None,
             river_polylines: None,
             river_radius_m: None,
@@ -1501,7 +1494,8 @@ impl TemplateApp {
         // GPU or validation step must leave no mesh, rivers or detail engine
         // behind (and no engine that could overwrite the install error).
         self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(&mut renderer, render_state);
+        self.upload_amplified_display(&mut renderer, render_state, None)
+            .map_err(SphericalPresentationError::from)?;
 
         render_state
             .renderer
@@ -1532,7 +1526,6 @@ impl TemplateApp {
                 self.amplified_mesh = Some(std::sync::Arc::new(bundle.mesh));
                 self.amplified_pick_batches = Some(bundle.pick_batches);
                 self.amplified_context = Some(std::sync::Arc::clone(&bundle.detail));
-                self.amplified_map_projected = None;
                 self.river_polylines = Some(std::sync::Arc::new(bundle.rivers));
                 self.river_radius_m = Some(bundle.river_radius_m);
                 self.amplified_detail = Some(spawn_amplified_detail_engine(
@@ -1548,7 +1541,6 @@ impl TemplateApp {
                 self.amplified_mesh = None;
                 self.amplified_pick_batches = None;
                 self.amplified_context = None;
-                self.amplified_map_projected = None;
                 self.amplified_detail = None;
                 self.river_polylines = None;
                 self.river_radius_m = None;
@@ -1590,27 +1582,36 @@ impl TemplateApp {
                 .projection();
             // Guard against a projection switch that landed while the worker was
             // projecting the old map view: re-project the fresh 3D mesh cleanly.
-            let (map_vertices, map_indices) = if payload.projection == current_projection {
-                (payload.map_vertices, payload.map_indices)
+            let map_projected = if payload.projection == current_projection {
+                payload.map_projected
             } else {
                 crate::view::project_amplified_map(&payload.mesh, current_projection)
             };
             self.amplified_mesh = Some(std::sync::Arc::new(payload.mesh));
             self.amplified_pick_batches = Some(payload.pick_batches);
-            self.amplified_map_projected = Some(std::sync::Arc::new((map_vertices, map_indices)));
             self.river_polylines = Some(std::sync::Arc::new(payload.rivers));
             let mut uploaded = false;
+            let mut upload_error = None;
             if let Some(render_state) = self.render_state.clone() {
                 let mut egui_renderer = render_state.renderer.write();
                 if let Some(renderer) = egui_renderer
                     .callback_resources
                     .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
                 {
-                    self.upload_amplified_display(renderer, &render_state);
-                    uploaded = true;
+                    match self.upload_amplified_display(
+                        renderer,
+                        &render_state,
+                        Some(&map_projected),
+                    ) {
+                        Ok(()) => uploaded = true,
+                        Err(error) => upload_error = Some(error.to_string()),
+                    }
                 }
             }
-            if let Some(engine) = &mut self.amplified_detail {
+            drop(map_projected);
+            if let Some(error) = upload_error {
+                self.spherical_runtime_error = Some(error);
+            } else if let Some(engine) = &mut self.amplified_detail {
                 log::debug!(
                     "detail installed {:016x} (answered #{} of #{}, uploaded {})",
                     selection_hash,
@@ -1750,47 +1751,49 @@ impl TemplateApp {
     }
 
     /// Uploads (or clears) the amplified meshes and river polylines.
+    ///
+    /// Uses `preprojected` when supplied by the detail worker, otherwise
+    /// projects on demand and drops the temporary projection immediately after
+    /// the GPU upload completes.
     fn upload_amplified_display(
         &self,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
+        preprojected: Option<&crate::view::ProjectedAmplifiedMap>,
+    ) -> Result<(), crate::gpu::spherical::SphericalRenderError> {
         match self.amplified_mesh.as_deref() {
             Some(mesh) => {
                 let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-                // The worker pre-projects each fresh mesh; only meshes
-                // installed without a worker payload (world install,
-                // renderer recreation) project here.
                 let computed;
-                let (vertices, indices): (&[crate::view::AmplifiedMapVertex], &[u32]) =
-                    match self.amplified_map_projected.as_deref() {
-                        Some((vertices, indices)) => (vertices, indices),
-                        None => {
-                            let projection = self
-                                .spherical_canvas_state
-                                .presentation_view_state()
-                                .projection();
-                            computed = crate::view::project_amplified_map(mesh, projection);
-                            (&computed.0, &computed.1)
-                        }
-                    };
+                let projected = match preprojected {
+                    Some(projected) => projected,
+                    None => {
+                        let projection = self
+                            .spherical_canvas_state
+                            .presentation_view_state()
+                            .projection();
+                        computed = crate::view::project_amplified_map(mesh, projection);
+                        &computed
+                    }
+                };
                 renderer.set_amplified_map_mesh(
                     &render_state.device,
                     &render_state.queue,
-                    vertices,
-                    indices,
+                    mesh,
+                    projected,
                     map_origin,
-                );
+                )?;
                 renderer.set_amplified_globe_mesh(
                     &render_state.device,
                     &render_state.queue,
                     mesh,
                     globe_anchor,
-                );
+                )?;
             }
             None => renderer.clear_amplified_meshes(),
         }
         self.upload_river_segments(renderer, render_state);
+        Ok(())
     }
 
     /// Uploads (or clears) both presenters' river polyline instances.
@@ -2786,33 +2789,34 @@ impl TemplateApp {
                 &mut gpu,
             )
         })?;
-        let projected = completion.amplified.as_ref().map(|bundle| {
-            let projected = Arc::new(crate::view::project_amplified_map(
-                &bundle.mesh,
-                view.projection(),
-            ));
+        if let Some(bundle) = completion.amplified.as_ref() {
+            let projected = crate::view::project_amplified_map(&bundle.mesh, view.projection());
             let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-            renderer.set_amplified_map_mesh(
-                &render_state.device,
-                &render_state.queue,
-                &projected.0,
-                &projected.1,
-                map_origin,
-            );
-            renderer.set_amplified_globe_mesh(
-                &render_state.device,
-                &render_state.queue,
-                &bundle.mesh,
-                globe_anchor,
-            );
+            renderer
+                .set_amplified_map_mesh(
+                    &render_state.device,
+                    &render_state.queue,
+                    &bundle.mesh,
+                    &projected,
+                    map_origin,
+                )
+                .map_err(SphericalPresentationError::from)?;
+            drop(projected);
+            renderer
+                .set_amplified_globe_mesh(
+                    &render_state.device,
+                    &render_state.queue,
+                    &bundle.mesh,
+                    globe_anchor,
+                )
+                .map_err(SphericalPresentationError::from)?;
             Self::upload_river_segments_for_view(
                 Some((&bundle.rivers, bundle.river_radius_m)),
                 view.projection(),
                 &mut renderer,
                 render_state,
             );
-            projected
-        });
+        }
         Self::upload_coastline_segments(&published, &mut renderer, render_state);
         Self::upload_human_markers(&published, &mut renderer, render_state);
         Ok(PreparedWorldPublication {
@@ -2823,7 +2827,6 @@ impl TemplateApp {
             expected_packet,
             stage_cache: completion.stage_cache,
             amplified: completion.amplified,
-            projected,
             graph: match self.authoring.draft().world_pipeline {
                 WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
                 WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
@@ -2877,7 +2880,6 @@ impl TemplateApp {
             .with_resource(|current| *current = Some(prepared.published));
         self.published_world_token = Some(prepared.token);
         self.store_amplified_bundle(prepared.amplified);
-        self.amplified_map_projected = prepared.projected;
         self.stage_cache = prepared.stage_cache;
         self.spherical_inspector_cache = SphericalInspectorCache::default();
         self.active_runtime_graph = Some(prepared.graph);
@@ -3222,7 +3224,8 @@ impl TemplateApp {
             Ok::<_, AppRuntimeError>(current.state().clone())
         })?;
         self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(renderer, render_state);
+        self.upload_amplified_display(renderer, render_state, None)
+            .map_err(SphericalPresentationError::from)?;
         drop(egui_renderer);
         self.spherical_canvas_state
             .replace_field_state(reconciled_state);
@@ -3271,6 +3274,7 @@ impl TemplateApp {
         });
         match result {
             Ok(invalidation) => {
+                let mut runtime_error = None;
                 // The amplified map mesh is projection-bound; re-project it
                 // whenever the cell map geometry was replaced so both display
                 // modes stay valid after a projection or meridian change.
@@ -3281,19 +3285,16 @@ impl TemplateApp {
                             .presentation_view_state()
                             .projection();
                         let (map_origin, _) = self.amplified_detail_anchors();
-                        let (vertices, indices) =
-                            crate::view::project_amplified_map(&mesh, projection);
-                        renderer.set_amplified_map_mesh(
+                        let projected = crate::view::project_amplified_map(&mesh, projection);
+                        if let Err(error) = renderer.set_amplified_map_mesh(
                             &render_state.device,
                             &render_state.queue,
-                            &vertices,
-                            &indices,
+                            &mesh,
+                            &projected,
                             map_origin,
-                        );
-                        // Keep the stored projection in step with the
-                        // new map geometry for later re-uploads.
-                        self.amplified_map_projected =
-                            Some(std::sync::Arc::new((vertices, indices)));
+                        ) {
+                            runtime_error = Some(error.to_string());
+                        }
                     }
                     self.upload_river_segments(renderer, &render_state);
                     self.spherical_presentation.read_resource(|current| {
@@ -3306,7 +3307,7 @@ impl TemplateApp {
                 } else if invalidation.field_layers() {
                     self.spherical_canvas_state.mark_composite_dirty();
                 }
-                self.spherical_runtime_error = None;
+                self.spherical_runtime_error = runtime_error;
             }
             Err(error) => self.spherical_runtime_error = Some(error),
         }
@@ -6401,10 +6402,6 @@ mod natural_app_tests {
         assert!(
             app.amplified_mesh.is_none(),
             "a failed install must leave no amplified mesh"
-        );
-        assert!(
-            app.amplified_map_projected.is_none(),
-            "a failed install must leave no projected amplified map"
         );
         assert!(
             app.river_polylines.is_none(),
