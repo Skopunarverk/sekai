@@ -113,3 +113,7 @@ opt-level = 2
 [[bin]]
 name = "circulation_compare"
 path = "src/bin/circulation_compare.rs"
+
+[[bin]]
+name = "export_vxatlas"
+path = "src/bin/export_vxatlas.rs"
