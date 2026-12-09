@@ -37,6 +37,8 @@ const FLAG_RIVER: u8 = 1 << 0;
 const FLAG_LAKE: u8 = 1 << 1;
 const FLAG_OCEAN: u8 = 1 << 2;
 const FLAG_COASTAL_CLIFF: u8 = 1 << 3;
+/// 河谷/滨水过渡带掩码（与 `voxim_sekai_synth::FLAG_VALLEY` 对齐）。
+const FLAG_VALLEY: u8 = 1 << 5;
 
 const MAT_SANDSTONE: u8 = 9;
 const MAT_STONE: u8 = 11;
@@ -132,7 +134,18 @@ struct ProjectedRiver {
     bx: f64,
     bz: f64,
     half_width_m: f64,
+    valley_half_width_m: f64,
     depth_m: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RiverSample {
+    /// 处于河道水面内时的水深（米）；河谷坡岸上为 `None`。
+    channel_depth_m: Option<f64>,
+    /// 河谷下切深度（米，河道中心最深，向 `valley_half_width_m` 平滑衰减至 0）。
+    valley_carve_m: f64,
+    /// 是否落在河谷缓坡过渡带内（用于置 `FLAG_VALLEY`）。
+    in_valley: bool,
 }
 
 fn run() -> Result<(), String> {
@@ -362,13 +375,19 @@ fn export_one_tile(
             SurfaceWaterKind::DryLand => 0,
         };
 
-        // 河道叠加：沿真实 Sekai 河段刻出浅河槽并标注 FLAG_RIVER。
+        // 河谷与蜿蜒河道叠加：沿真实 Sekai 河段刻出平滑河谷与曲流河槽，岸坡置 FLAG_VALLEY。
         if sample.water == SurfaceWaterKind::DryLand {
-            if let Some(depth_m) = river_depth_at(rivers, wx, wz) {
-                let surface_m = bed_m;
-                bed_m = surface_m - depth_m;
-                water_m = Some(surface_m);
-                flags |= FLAG_RIVER;
+            let rv = river_sample_at(rivers, wx, wz);
+            if rv.in_valley {
+                flags |= FLAG_VALLEY;
+                if let Some(ch_depth) = rv.channel_depth_m {
+                    let surface_m = bed_m - rv.valley_carve_m;
+                    bed_m = surface_m - ch_depth;
+                    water_m = Some(surface_m);
+                    flags |= FLAG_RIVER;
+                } else if rv.valley_carve_m > 0.0 {
+                    bed_m -= rv.valley_carve_m;
+                }
             }
         }
 
@@ -535,28 +554,103 @@ fn project_local_rivers(
         let az = a_en[1] * m_per_rad;
         let bx = b_en[0] * m_per_rad;
         let bz = b_en[1] * m_per_rad;
-        if ax.max(bx) < min_m || ax.min(bx) > max_m || az.max(bz) < min_m || az.min(bz) > max_m {
-            continue;
-        }
         let half_width_m = (f64::from(seg.width_m) / horizontal_scale * 0.5)
             .max(grid_step_m * 0.75)
             .min(96.0);
-        let depth_m = (1.5 + f64::from(seg.strahler_order) * 0.8).min(6.0);
-        out.push(ProjectedRiver {
-            ax,
-            az,
-            bx,
-            bz,
-            half_width_m,
-            depth_m,
-        });
+        let valley_half_width_m = (half_width_m * 4.5).max(grid_step_m * 4.0).min(180.0);
+        let depth_m = (1.8 + f64::from(seg.strahler_order) * 0.9).min(6.5);
+        let seg_len = (bx - ax).hypot(bz - az);
+        // 依据 Leopold & Wolman (1960) 河谷曲流几何：按河段尺度给 1.5–2.5 个自然大弯，
+        // 振幅取约 0.22 倍波长并用 sin(πt) 包络钉死起止交汇点，保证多河段交汇处零断口。
+        let wavelength_m = (seg_len * 0.55)
+            .max(half_width_m * 2.0 * 12.0)
+            .clamp(420.0, 1400.0);
+        let amp_m = (0.22 * wavelength_m).min(0.24 * seg_len);
+        let pad = valley_half_width_m + amp_m + 32.0;
+        if ax.max(bx) < min_m - pad
+            || ax.min(bx) > max_m + pad
+            || az.max(bz) < min_m - pad
+            || az.min(bz) > max_m + pad
+        {
+            continue;
+        }
+
+        let seed_hash = (u64::from(seg.from_cell) << 32) ^ u64::from(seg.to_cell);
+        let sub_pts = meander_polyline((ax, az), (bx, bz), wavelength_m, amp_m, seed_hash);
+        for w in sub_pts.windows(2) {
+            let (p0, p1) = (w[0], w[1]);
+            if p0.0.max(p1.0) < min_m - valley_half_width_m
+                || p0.0.min(p1.0) > max_m + valley_half_width_m
+                || p0.1.max(p1.1) < min_m - valley_half_width_m
+                || p0.1.min(p1.1) > max_m + valley_half_width_m
+            {
+                continue;
+            }
+            out.push(ProjectedRiver {
+                ax: p0.0,
+                az: p0.1,
+                bx: p1.0,
+                bz: p1.1,
+                half_width_m,
+                valley_half_width_m,
+                depth_m,
+            });
+        }
     }
     out
 }
 
-fn river_depth_at(rivers: &[ProjectedRiver], wx: f64, wz: f64) -> Option<f64> {
-    let mut best_depth = 0.0_f64;
+/// 将直线 Voronoi 河段细分为确定性、端点钉死的自然曲流折线（Leopold & Wolman 1960）。
+fn meander_polyline(
+    a: (f64, f64),
+    b: (f64, f64),
+    wavelength_m: f64,
+    amp_m: f64,
+    seed_hash: u64,
+) -> Vec<(f64, f64)> {
+    let dx = b.0 - a.0;
+    let dz = b.1 - a.1;
+    let len = dx.hypot(dz);
+    if len < 16.0 || amp_m <= 1.0 {
+        return vec![a, b];
+    }
+    let nx = -dz / len;
+    let nz = dx / len;
+    let steps = ((len / 56.0).ceil() as usize).clamp(4, 48);
+    let cycles = (len / wavelength_m).max(1.0);
+    let h1 = seed_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = h1.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let phase1 = ((h1 >> 32) as f64 / f64::from(u32::MAX)) * std::f64::consts::TAU;
+    let phase2 = ((h2 >> 32) as f64 / f64::from(u32::MAX)) * std::f64::consts::TAU;
+
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let env = (std::f64::consts::PI * t).sin();
+        let wave = 0.72 * (std::f64::consts::TAU * cycles * t + phase1).sin()
+            + 0.28 * (std::f64::consts::TAU * 2.0 * cycles * t + phase2).sin();
+        let off = env * amp_m * wave;
+        pts.push((a.0 + dx * t + nx * off, a.1 + dz * t + nz * off));
+    }
+    pts[0] = a;
+    pts[steps] = b;
+    pts
+}
+
+fn river_sample_at(rivers: &[ProjectedRiver], wx: f64, wz: f64) -> RiverSample {
+    let mut best_channel = 0.0_f64;
+    let mut best_valley_carve = 0.0_f64;
+    let mut in_valley = false;
+
     for r in rivers {
+        let pad = r.valley_half_width_m;
+        if wx < r.ax.min(r.bx) - pad
+            || wx > r.ax.max(r.bx) + pad
+            || wz < r.az.min(r.bz) - pad
+            || wz > r.az.max(r.bz) + pad
+        {
+            continue;
+        }
         let dx = r.bx - r.ax;
         let dz = r.bz - r.az;
         let len2 = dx * dx + dz * dz;
@@ -568,15 +662,29 @@ fn river_depth_at(rivers: &[ProjectedRiver], wx: f64, wz: f64) -> Option<f64> {
         let px = r.ax + dx * t;
         let pz = r.az + dz * t;
         let dist = (wx - px).hypot(wz - pz);
-        if dist <= r.half_width_m {
-            let profile = 1.0 - (dist / r.half_width_m).powi(2);
-            best_depth = best_depth.max((r.depth_m * profile).max(1.0));
+        if dist <= r.valley_half_width_m {
+            in_valley = true;
+            let u = ((dist - r.half_width_m) / (r.valley_half_width_m - r.half_width_m).max(1.0))
+                .clamp(0.0, 1.0);
+            let valley_profile = 1.0 - (u * u * (3.0 - 2.0 * u));
+            let carve = (r.depth_m * 1.45) * valley_profile;
+            best_valley_carve = best_valley_carve.max(carve);
+
+            if dist <= r.half_width_m {
+                let ch_profile = 1.0 - (dist / r.half_width_m).powi(2);
+                best_channel = best_channel.max((r.depth_m * ch_profile).max(1.0));
+            }
         }
     }
-    if best_depth > 0.0 {
-        Some(best_depth)
-    } else {
-        None
+
+    RiverSample {
+        channel_depth_m: if best_channel > 0.0 {
+            Some(best_channel)
+        } else {
+            None
+        },
+        valley_carve_m: best_valley_carve,
+        in_valley,
     }
 }
 
@@ -751,10 +859,27 @@ mod tests {
             bx: 100.0,
             bz: 0.0,
             half_width_m: 10.0,
+            valley_half_width_m: 40.0,
             depth_m: 4.0,
         }];
-        assert_eq!(river_depth_at(&r, 50.0, 0.0), Some(4.0));
-        assert!(river_depth_at(&r, 50.0, 5.0).unwrap() < 4.0);
-        assert_eq!(river_depth_at(&r, 50.0, 11.0), None);
+        let center = river_sample_at(&r, 50.0, 0.0);
+        assert_eq!(center.channel_depth_m, Some(4.0));
+        assert!(center.in_valley);
+        let bank = river_sample_at(&r, 50.0, 20.0);
+        assert_eq!(bank.channel_depth_m, None);
+        assert!(bank.in_valley && bank.valley_carve_m > 0.0);
+        let far = river_sample_at(&r, 50.0, 45.0);
+        assert_eq!(far.channel_depth_m, None);
+        assert!(!far.in_valley && far.valley_carve_m == 0.0);
+    }
+
+    #[test]
+    fn meander_polyline_pins_endpoints_and_curves_interior() {
+        let pts = meander_polyline((0.0, 0.0), (1000.0, 0.0), 300.0, 60.0, 42);
+        assert!(pts.len() >= 10);
+        assert_eq!(pts[0], (0.0, 0.0));
+        assert_eq!(*pts.last().unwrap(), (1000.0, 0.0));
+        let max_dev = pts.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+        assert!(max_dev > 15.0 && max_dev <= 60.5);
     }
 }
