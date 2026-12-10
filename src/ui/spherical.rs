@@ -117,6 +117,8 @@ pub enum SphericalCanvasAction {
     RegenerateAsSpherical,
     /// Exports the current global world view as a high-resolution standalone vector SVG.
     ExportGlobalMapSvg,
+    /// Exports the current 2D zoomed/panned camera viewport as a high-resolution regional SVG.
+    ExportViewportMapSvg,
 }
 
 /// Exact downstream work requested by one declarative canvas action.
@@ -519,7 +521,8 @@ impl SphericalCanvasState {
             SphericalCanvasAction::RegenerateAsSpherical => {
                 Ok(SphericalCanvasInvalidation::WORLD_REGENERATION)
             }
-            SphericalCanvasAction::ExportGlobalMapSvg => Ok(SphericalCanvasInvalidation::NONE),
+            SphericalCanvasAction::ExportGlobalMapSvg
+            | SphericalCanvasAction::ExportViewportMapSvg => Ok(SphericalCanvasInvalidation::NONE),
         }
     }
 
@@ -2557,7 +2560,7 @@ fn show_quick_overlay_bar(
         }
     });
 
-    // Global high-resolution vector SVG export trigger.
+    // Global & regional viewport high-resolution vector SVG export menu.
     let export_button = egui::Button::new(
         egui::RichText::new("导出地图")
             .size(11.5)
@@ -2566,15 +2569,35 @@ fn show_quick_overlay_bar(
     .fill(theme::rgb(p.card_bg))
     .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
     .corner_radius(egui::CornerRadius::same(5));
-    if ui
-        .add(export_button)
-        .on_hover_text(
-            "导出当前世界高清矢量 SVG 全图（2048 px，含地形浮雕、叠加图层、河流、国界、路网、水运、资源商路与 M5 地名）",
-        )
-        .clicked()
-    {
-        actions.push(SphericalCanvasAction::ExportGlobalMapSvg);
-    }
+    egui::menu::menu_custom_button(ui, export_button, |ui| {
+        ui.set_min_width(220.0);
+        ui.label(
+            egui::RichText::new("高清矢量 SVG 导出")
+                .strong()
+                .size(12.5)
+                .color(theme::rgb(p.ink_primary)),
+        );
+        ui.add_space(4.0);
+        if ui
+            .button("导出全图（2048 px 矢量 SVG）")
+            .on_hover_text("导出完整世界图幅（1:1 压缩地形浮雕 + 印刷级线宽矢量图层与 M5 地名）")
+            .clicked()
+        {
+            actions.push(SphericalCanvasAction::ExportGlobalMapSvg);
+            ui.close_menu();
+        }
+        let is_2d = state.view_mode() == SphericalViewMode::Map;
+        let view_resp = ui
+            .add_enabled(is_2d, egui::Button::new("导出当前视野（区域高清 SVG）"))
+            .on_hover_text(
+                "按当前二维缩放与平移视野导出 2048 px 区域高清图（自动展开对应缩放级的地形细节、支路与城镇地名）",
+            )
+            .on_disabled_hover_text("请先切换至「二维」地图模式并缩放到目标区域");
+        if view_resp.clicked() {
+            actions.push(SphericalCanvasAction::ExportViewportMapSvg);
+            ui.close_menu();
+        }
+    });
     if let Some(status) = state.global_export_status.clone() {
         let dismiss = ui
             .add(

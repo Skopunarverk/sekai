@@ -50,6 +50,9 @@ noise = "0.9"
 # Fast non-cryptographic hashing for the per-batch lake connectivity memo
 # (small integer keys, no untrusted input); already in the build graph.
 rustc-hash = "2.1"
+# Pure-Rust zlib DEFLATE compression for embedded lossless PNG backdrops in
+# M6 city-plan and global SVG exports; already in the build graph via eframe.
+miniz_oxide = "0.8"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rayon = "1.10"
 

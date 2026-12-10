@@ -78,32 +78,20 @@ pub(super) fn xml_escape(s: &str) -> String {
 }
 
 /// Encodes an 8-bit RGB raster buffer (`width * height * 3` bytes) as a valid RFC 2083 PNG
-/// using uncompressed RFC 1950/1951 DEFLATE stored blocks (zero external dependencies).
+/// using horizontal Sub filtering (PNG filter type 1) and pure-Rust zlib DEFLATE compression.
 pub(super) fn encode_stored_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 3;
     let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
-        raw.push(0u8); // Filter type 0: None
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgb[start..start + row_bytes]);
+        raw.push(1u8); // Filter type 1: Sub (strongly compresses smooth terrain & map gradients)
+        let row = &rgb[y * row_bytes..(y + 1) * row_bytes];
+        for i in 0..row_bytes {
+            let left = if i >= 3 { row[i - 3] } else { 0 };
+            raw.push(row[i].wrapping_sub(left));
+        }
     }
 
-    let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.push(0x78); // CMF: deflate, 32K window
-    zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
-    const MAX_BLOCK: usize = 65_535;
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(MAX_BLOCK);
-        let is_last = offset + len == raw.len();
-        zlib.push(u8::from(is_last)); // BFINAL | BTYPE=00 (stored)
-        let len_u16 = len as u16;
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
 
     let mut png = Vec::with_capacity(zlib.len() + 128);
     png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -137,17 +125,6 @@ fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
         }
     }
     crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + u32::from(b)) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
 }
 
 /// Encodes arbitrary bytes as standard RFC 4648 Base64.
@@ -194,5 +171,8 @@ mod tests {
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
         assert_eq!(&png[12..16], b"IHDR");
         assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.as_raw().as_slice(), &rgb);
     }
 }

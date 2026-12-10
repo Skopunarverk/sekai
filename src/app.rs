@@ -3410,10 +3410,12 @@ impl TemplateApp {
         actions: Vec<SphericalCanvasAction>,
     ) {
         for action in actions {
-            if matches!(action, SphericalCanvasAction::ExportGlobalMapSvg) {
-                self.export_global_map_svg(ctx);
-            } else {
-                self.apply_spherical_action(action);
+            match action {
+                SphericalCanvasAction::ExportGlobalMapSvg => self.export_global_map_svg(ctx, false),
+                SphericalCanvasAction::ExportViewportMapSvg => {
+                    self.export_global_map_svg(ctx, true);
+                }
+                other => self.apply_spherical_action(other),
             }
         }
         self.sync_composite_overlay_if_needed();
@@ -3507,10 +3509,14 @@ impl TemplateApp {
                 let rect = output.response().rect;
                 self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
                 for action in output.into_actions() {
-                    if matches!(action, SphericalCanvasAction::ExportGlobalMapSvg) {
-                        self.export_global_map_svg(ctx);
-                    } else {
-                        self.apply_spherical_action(action);
+                    match action {
+                        SphericalCanvasAction::ExportGlobalMapSvg => {
+                            self.export_global_map_svg(ctx, false);
+                        }
+                        SphericalCanvasAction::ExportViewportMapSvg => {
+                            self.export_global_map_svg(ctx, true);
+                        }
+                        other => self.apply_spherical_action(other),
                     }
                 }
                 self.sync_composite_overlay_if_needed();
@@ -4871,17 +4877,35 @@ impl TemplateApp {
         self.city_plan_viewer.show_window(ctx);
     }
 
-    fn export_global_map_svg(&mut self, ctx: &egui::Context) {
+    fn export_global_map_svg(&mut self, ctx: &egui::Context, viewport_only: bool) {
         use crate::ui::field::localization as text;
         use crate::view::{
             category_color, render_global_map_svg, scalar_color, AreaLabelLayer,
-            CompositeOverlayLayer, GlobalMapSvgInput, GlobalMapSvgOptions, PreparedFieldKind,
-            SphericalProjectionKind, HYPSOMETRIC_DISPLAY_RADIUS_M,
+            CompositeOverlayLayer, GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope,
+            MapScreenTransform, PreparedFieldKind, SphericalProjectionKind,
+            HYPSOMETRIC_DISPLAY_RADIUS_M,
         };
 
         let seed = self.authoring.draft().world_seed;
         let state = &self.spherical_canvas_state;
         let projection = state.presentation_view_state().projection();
+        let scope =
+            if viewport_only {
+                MapScreenTransform::new(projection, state.map_camera(), self.build_canvas_size)
+                    .map_or(GlobalMapSvgScope::FullWorld, |transform| {
+                        let tl = transform.to_projection([0.0, 0.0]);
+                        let br = transform.to_projection(self.build_canvas_size);
+                        GlobalMapSvgScope::Viewport {
+                            min_x: tl.x().min(br.x()),
+                            max_x: tl.x().max(br.x()),
+                            min_y: tl.y().min(br.y()),
+                            max_y: tl.y().max(br.y()),
+                        }
+                    })
+            } else {
+                GlobalMapSvgScope::FullWorld
+            };
+        let is_viewport = matches!(scope, GlobalMapSvgScope::Viewport { .. });
         let active_layers = state.composite_layers().to_vec();
         let opacity = state.composite_opacity();
         let selected_month = state.selected_month();
@@ -4908,6 +4932,9 @@ impl TemplateApp {
             SphericalProjectionKind::Equirectangular => "等距圆柱投影 (Equirectangular)",
         };
         let mut tags: Vec<&str> = Vec::new();
+        if is_viewport {
+            tags.push("当前视野区域图");
+        }
         if active_layers.contains(&CompositeOverlayLayer::Polities) {
             tags.push("政权疆界");
         }
@@ -4978,6 +5005,7 @@ impl TemplateApp {
             let has_civ = atlas_doc.is_some_and(|a| a.civilization().mode().is_civilization());
             let opts = GlobalMapSvgOptions {
                 projection,
+                scope,
                 seed,
                 title: "SEKAI WORLD ATLAS".to_owned(),
                 subtitle,
@@ -5018,7 +5046,9 @@ impl TemplateApp {
         });
 
         let status = match svg {
-            Some(content) => write_global_map_svg(ctx, seed, projection.kind(), &content),
+            Some(content) => {
+                write_global_map_svg(ctx, seed, projection.kind(), is_viewport, &content)
+            }
             None => "当前尚无已发布世界，无法导出地图".to_owned(),
         };
         self.spherical_canvas_state
@@ -5452,6 +5482,7 @@ fn write_global_map_svg(
     _ctx: &egui::Context,
     seed: u64,
     proj: crate::view::SphericalProjectionKind,
+    is_viewport: bool,
     svg: &str,
 ) -> String {
     const EXPORT_DIR: &str = "maps";
@@ -5459,7 +5490,8 @@ fn write_global_map_svg(
         crate::view::SphericalProjectionKind::EqualEarth => "equal-earth",
         crate::view::SphericalProjectionKind::Equirectangular => "equirectangular",
     };
-    let filename = format!("sekai-seed{seed}-{proj_slug}.svg");
+    let suffix = if is_viewport { "-view" } else { "" };
+    let filename = format!("sekai-seed{seed}-{proj_slug}{suffix}.svg");
     let path = std::path::Path::new(EXPORT_DIR).join(filename);
     match std::fs::create_dir_all(EXPORT_DIR).and_then(|()| std::fs::write(&path, svg.as_bytes())) {
         Ok(()) => format!(
@@ -5475,10 +5507,15 @@ fn write_global_map_svg(
     ctx: &egui::Context,
     _seed: u64,
     _proj: crate::view::SphericalProjectionKind,
+    is_viewport: bool,
     svg: &str,
 ) -> String {
     ctx.copy_text(svg.to_owned());
-    "已复制高清矢量全图 SVG 到剪贴板".to_owned()
+    if is_viewport {
+        "已复制当前视野区域 SVG 到剪贴板".to_owned()
+    } else {
+        "已复制高清矢量全图 SVG 到剪贴板".to_owned()
+    }
 }
 
 #[cfg(test)]

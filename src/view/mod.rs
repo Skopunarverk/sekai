@@ -44,7 +44,9 @@ pub(crate) use field_layers::{
     FieldLayerPreparationCounts,
 };
 pub(crate) use field_layers::{prepare_globe_vector_glyphs, prepare_map_vector_glyphs};
-pub use global_map_svg::{render_global_map_svg, GlobalMapSvgInput, GlobalMapSvgOptions};
+pub use global_map_svg::{
+    render_global_map_svg, GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope,
+};
 pub use human_overlay::{
     anchored_spherical_chaikin, human_route_visible_at_px_per_rad, prepare_pass_markers,
     project_spherical_arc_split_at_seam, resolve_dry_anchors, HumanGlobeMarker,
