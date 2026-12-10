@@ -4610,7 +4610,7 @@ pub(crate) fn paint_mineral_deposits(
                 rim
             };
 
-            // Double-framed cartographic pin: dark drop shadow -> crisp bright rim -> vivid fill.
+            // Centered flat double-framed cartographic pin: dark casing -> crisp bright rim -> vivid fill.
             if dep.grade == MineralGrade::Bonanza {
                 painter.circle_stroke(
                     screen_pos,
@@ -4620,8 +4620,8 @@ pub(crate) fn paint_mineral_deposits(
             }
             paint_mineral_shape(
                 &painter,
-                screen_pos + egui::vec2(0.0, 0.8),
-                r + 2.4,
+                screen_pos,
+                r + 2.0,
                 shape,
                 shadow,
                 egui::Stroke::NONE,

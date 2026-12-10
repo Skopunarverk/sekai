@@ -1109,44 +1109,56 @@ fn write_mineral_deposits(
                 1.1 * scale
             );
         }
-        let _ = writeln!(
-            out,
-            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r:.1}\" fill=\"{shadow}\"/>",
-            cx + 0.8 * scale,
-            cy + 0.9 * scale
-        );
+        // Centered flat double-framed symbol matching the exact shape silhouette (no offset blob).
+        let outer_w = 2.2 * scale;
+        let rim_w = 1.0 * scale;
         match mineral_category_shape(sp.category) {
             MineralMarkerShape::Diamond => {
-                let _ = writeln!(
-                    out,
-                    "<polygon points=\"{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                let pts = format!(
+                    "{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}",
                     cy - r * 1.15,
                     cx + r * 1.15,
                     cy + r * 1.15,
-                    cx - r * 1.15,
-                    0.85 * scale
+                    cx - r * 1.15
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"none\" stroke=\"{shadow}\" stroke-width=\"{outer_w:.2}\" stroke-linejoin=\"round\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{rim_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\"/>"
                 );
             }
             MineralMarkerShape::Square => {
                 let side = r * 1.7;
+                let rx = cx - side * 0.5;
+                let ry = cy - side * 0.5;
                 let _ = writeln!(
                     out,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{side:.1}\" height=\"{side:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
-                    cx - side * 0.5,
-                    cy - side * 0.5,
-                    0.85 * scale
+                    "<rect x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{side:.1}\" height=\"{side:.1}\" fill=\"none\" stroke=\"{shadow}\" stroke-width=\"{outer_w:.2}\" stroke-linejoin=\"round\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<rect x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{side:.1}\" height=\"{side:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{rim_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\"/>"
                 );
             }
             MineralMarkerShape::Triangle => {
-                let _ = writeln!(
-                    out,
-                    "<polygon points=\"{cx:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
+                let pts = format!(
+                    "{cx:.1},{:.1} {:.1},{:.1} {:.1},{:.1}",
                     cy - r * 1.2,
                     cx + r * 1.1,
                     cy + r * 0.95,
                     cx - r * 1.1,
-                    cy + r * 0.95,
-                    0.85 * scale
+                    cy + r * 0.95
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"none\" stroke=\"{shadow}\" stroke-width=\"{outer_w:.2}\" stroke-linejoin=\"round\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{rim_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\"/>"
                 );
             }
             MineralMarkerShape::FivePointStar => {
@@ -1167,8 +1179,11 @@ fn write_mineral_deposits(
                 }
                 let _ = writeln!(
                     out,
-                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
-                    0.85 * scale
+                    "<polygon points=\"{pts}\" fill=\"none\" stroke=\"{shadow}\" stroke-width=\"{outer_w:.2}\" stroke-linejoin=\"round\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{rim_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\"/>"
                 );
             }
             MineralMarkerShape::FourPointSparkle => {
@@ -1189,8 +1204,11 @@ fn write_mineral_deposits(
                 }
                 let _ = writeln!(
                     out,
-                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{:.2}\"/>",
-                    0.85 * scale
+                    "<polygon points=\"{pts}\" fill=\"none\" stroke=\"{shadow}\" stroke-width=\"{outer_w:.2}\" stroke-linejoin=\"round\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<polygon points=\"{pts}\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"{rim_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\"/>"
                 );
             }
         }
