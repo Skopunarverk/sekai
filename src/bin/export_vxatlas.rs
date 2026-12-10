@@ -269,10 +269,8 @@ fn run() -> Result<(), String> {
     };
 
     let meta_path = args.out_dir.join("export_meta.json");
-    let meta_json =
-        serde_json::to_vec_pretty(&meta).map_err(|e| format!("serialize meta: {e}"))?;
-    fs::write(&meta_path, meta_json)
-        .map_err(|e| format!("write {}: {e}", meta_path.display()))?;
+    let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| format!("serialize meta: {e}"))?;
+    fs::write(&meta_path, meta_json).map_err(|e| format!("write {}: {e}", meta_path.display()))?;
 
     println!(
         "export_vxatlas ok: atlas_id={} tiles={} ({}x{} m, step={} m) anchor=({:.3}°, {:.3}°) h_scale={} v_scale={} gen={}ms export={}ms land={} ocean={} lake={} river={} height=[{:.1}, {:.1}]m",
@@ -516,13 +514,14 @@ fn resolve_anchor(
         };
         let relief_bonus = (elev / 400.0).min(1.0);
         let score = temperate_bonus + coast_bonus + forest_bonus + relief_bonus;
-        if best.map_or(true, |(b_score, _)| score > b_score) {
+        if best.is_none_or(|(b_score, _)| score > b_score) {
             best = Some((score, dir));
         }
     }
 
-    best.map(|(_, d)| d)
-        .ok_or_else(|| "could not find a suitable land anchor cell on the generated planet".to_owned())
+    best.map(|(_, d)| d).ok_or_else(|| {
+        "could not find a suitable land anchor cell on the generated planet".to_owned()
+    })
 }
 
 fn project_local_rivers(
@@ -536,12 +535,18 @@ fn project_local_rivers(
     let m_per_rad = EARTH_WATER_REFERENCE_RADIUS_M / horizontal_scale;
     let mut out = Vec::new();
     for seg in snapshot.rivers() {
-        let Ok(a_dir) = UnitVector3::new(seg.endpoints[0][0], seg.endpoints[0][1], seg.endpoints[0][2])
-        else {
+        let Ok(a_dir) = UnitVector3::new(
+            seg.endpoints[0][0],
+            seg.endpoints[0][1],
+            seg.endpoints[0][2],
+        ) else {
             continue;
         };
-        let Ok(b_dir) = UnitVector3::new(seg.endpoints[1][0], seg.endpoints[1][1], seg.endpoints[1][2])
-        else {
+        let Ok(b_dir) = UnitVector3::new(
+            seg.endpoints[1][0],
+            seg.endpoints[1][1],
+            seg.endpoints[1][2],
+        ) else {
             continue;
         };
         let (Some(a_en), Some(b_en)) = (
@@ -749,7 +754,9 @@ fn map_forest_density(
     };
     let precip_factor = (annual_precip_mm / 900.0).clamp(0.4, 1.15);
     let land_factor = f64::from(dry_fraction).clamp(0.25, 1.0);
-    (base * precip_factor * land_factor).round().clamp(0.0, 255.0) as u8
+    (base * precip_factor * land_factor)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
