@@ -1,6 +1,7 @@
 //! Parallel human-geography contracts built read-only atop the published natural truth layer T.
 
 mod city_plan;
+mod city_plan_bridge;
 mod civilization;
 pub mod constants;
 mod fields;
@@ -19,6 +20,15 @@ pub use city_plan::{
     CITY_PLAN_MAX_ARABLE_SLOPE_DEG, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
     CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_METROPOLIS_WIDTH_M, CITY_PLAN_QUAY_EDGE_DISTANCE_M,
     CITY_PLAN_REGIONAL_WIDTH_M, CITY_PLAN_TOWN_WIDTH_M, CITY_PLAN_WALL_TOWER_SPACING_M,
+};
+pub use city_plan_bridge::{
+    apply_local_override, export_local_city_plan_to_v1, format_world_fingerprint_hex,
+    CityLocalOverrideV1, CityPlanBridgeError, CityPlanDistrictV1, CityPlanEarthworkV1,
+    CityPlanGateOpeningV1, CityPlanGeoAnchor, CityPlanLinearChainV1, CityPlanLotV1,
+    CityPlanMassingV1, CityPlanNetworksV1, CityPlanNodeV1, CityPlanPhaseV1, CityPlanPlacementV1,
+    CityPlanPlinthPolicyV1, CityPlanRoadEdgeV1, CityPlanV1, DistrictRenameEntryV1,
+    GateOverrideEntryV1, LandmarkRenameEntryV1, RoadJunctionOverrideEntryV1,
+    CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION, CITY_PLAN_V1_SCHEMA_VERSION,
 };
 pub use civilization::{
     classify_culture_archetype, CivilizationSnapshot, CivilizationValidationError, Culture,
