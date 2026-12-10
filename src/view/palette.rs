@@ -1299,6 +1299,18 @@ pub fn mineral_backdrop_ocean_linear(elev_m: f32) -> [f32; 3] {
 /// Neutral inland-lake slate color in linear light for mineral thematic mode.
 pub const MINERAL_BACKDROP_LAKE_LINEAR: [f32; 3] = [0.050, 0.080, 0.118];
 
+/// Clean neutral parchment land color in linear light for the no-overlay base map
+/// (Brewer 2016 figure-ground separation & Azgaar-style atlas base: low-chroma warm land
+/// so coastlines, rivers, roads, settlements, and translucent data overlays stay crisp).
+pub const BASE_MAP_LAND_LINEAR: [f32; 3] = [0.753, 0.708, 0.597];
+
+/// Clean calm cartographic sea color in linear light for the no-overlay base map.
+pub const BASE_MAP_OCEAN_LINEAR: [f32; 3] = [0.300, 0.502, 0.665];
+
+/// Clean freshwater lake color in linear light for the no-overlay base map,
+/// slightly brighter and cooler than ocean water so inland lakes read distinctly.
+pub const BASE_MAP_LAKE_LINEAR: [f32; 3] = [0.208, 0.445, 0.665];
+
 /// Backdrop opacity when mineral potential heatmap is active (strong chroma suppression).
 pub const MINERAL_BACKDROP_HEATMAP_ALPHA: f32 = 0.88;
 

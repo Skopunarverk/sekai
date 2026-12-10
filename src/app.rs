@@ -65,11 +65,12 @@ use crate::{
             P4_WATER_FLUX_UNIT,
         },
         spherical::{
-            apply_spherical_canvas_action, derived_pick_rows,
+            apply_spherical_canvas_action, derived_pick_rows, format_bottom_hover_summary,
             interact_spherical_canvas_with_minerals, paint_mineral_deposits,
             paint_spherical_attribution_badge, paint_spherical_canvas_legend,
-            paint_spherical_graticule, queue_spherical_canvas_callback, show_spherical_controls,
-            show_spherical_derived_pick, show_spherical_hover_panel, show_spherical_inspector,
+            paint_spherical_graticule, paint_spherical_pinned_marker,
+            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
+            show_spherical_hover_panel, show_spherical_inspector, HoverPanelOutcome,
             SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
             SphericalInspectorCache,
         },
@@ -923,6 +924,15 @@ fn hover_derived_pick(
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
     let (cell, direction, _) = state.probed_cell()?;
+    derived_pick_for_direction(state, cell, direction, pick_geometry, presentation)
+}
+
+fn live_hover_derived_pick(
+    state: &SphericalCanvasState,
+    pick_geometry: Option<InstalledDetailPick<'_>>,
+    presentation: &crate::app::PublishedSphericalPresentation,
+) -> Option<SphericalDerivedPick> {
+    let (cell, direction) = state.live_hovered_cell()?;
     derived_pick_for_direction(state, cell, direction, pick_geometry, presentation)
 }
 
@@ -2009,8 +2019,11 @@ impl TemplateApp {
                     },
                 )
             });
+            let clean_base_map =
+                !self.spherical_canvas_state.thematic_fill_active() && !mute_mineral_backdrop;
             if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
                 presentation,
+                clean_base_map,
                 &active_layers,
                 opacity,
                 selected_month,
@@ -3303,9 +3316,9 @@ impl TemplateApp {
                             Self::upload_human_markers(published, renderer, &render_state);
                         }
                     });
-                    self.spherical_canvas_state.mark_composite_dirty();
+                    self.spherical_canvas_state.mark_overlay_dirty();
                 } else if invalidation.field_layers() {
-                    self.spherical_canvas_state.mark_composite_dirty();
+                    self.spherical_canvas_state.mark_overlay_dirty();
                 }
                 self.spherical_runtime_error = runtime_error;
             }
@@ -3346,6 +3359,7 @@ impl TemplateApp {
         if self.spherical_canvas_state.show_hover_panel()
             && self.spherical_presentation.read_resource(Option::is_some)
         {
+            let mut panel_outcome = HoverPanelOutcome::default();
             egui::SidePanel::right("spherical_hover_panel")
                 .frame(crate::ui::theme::side_panel_frame(p))
                 .resizable(true)
@@ -3366,7 +3380,7 @@ impl TemplateApp {
                                 presentation,
                             );
                             let mineral_layer = self.active_mineral_layer_arc();
-                            show_spherical_hover_panel(
+                            panel_outcome = show_spherical_hover_panel(
                                 ui,
                                 presentation,
                                 &self.spherical_canvas_state,
@@ -3377,6 +3391,17 @@ impl TemplateApp {
                         }
                     });
                 });
+            if panel_outcome.unlock_pinned {
+                self.spherical_canvas_state.clear_pinned_probe();
+                ctx.request_repaint();
+            }
+            if panel_outcome.toggle_follow_hover {
+                let next = !self.spherical_canvas_state.inspector_follow_hover();
+                let _ = self
+                    .spherical_canvas_state
+                    .apply(SphericalCanvasAction::SetInspectorFollowHover(next));
+                ctx.request_repaint();
+            }
         }
 
         egui::CentralPanel::default()
@@ -3442,6 +3467,7 @@ impl TemplateApp {
                                 &self.mineral_view,
                             );
                         }
+                        paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
                         paint_spherical_canvas_legend(
                             ui,
                             presentation,
@@ -3735,52 +3761,101 @@ impl eframe::App for TemplateApp {
                 });
             });
 
+        let bottom_hover_summary = if self.spherical_canvas_state.live_hovered_cell().is_some() {
+            let mineral_layer = self.active_mineral_layer_arc();
+            self.spherical_presentation.read_resource(|current| {
+                current.as_ref().and_then(|presentation| {
+                    let derived = live_hover_derived_pick(
+                        &self.spherical_canvas_state,
+                        InstalledDetailPick::from_mesh(
+                            self.amplified_context.as_deref(),
+                            self.amplified_pick_batches.as_deref(),
+                            self.amplified_mesh.as_deref(),
+                            self.mineral_composite_active(),
+                        ),
+                        presentation,
+                    );
+                    format_bottom_hover_summary(
+                        presentation,
+                        &self.spherical_canvas_state,
+                        derived.as_ref(),
+                        mineral_layer.as_deref(),
+                        Some(&self.mineral_view),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
         egui::TopBottomPanel::bottom("bottom_panel")
             .frame(crate::ui::theme::bottom_bar_frame(p))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_accent = if has_published_world {
-                        crate::ui::theme::DomainAccent::Ok
-                    } else {
-                        crate::ui::theme::DomainAccent::Warn
-                    };
-                    crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.0);
-                    ui.label(
-                        egui::RichText::new(match self.active_runtime_graph {
-                            Some(AppRuntimeGraph::CivAtlas) => {
-                                crate::ui::field::localization::ATLAS_SUMMARY_LABEL
-                            }
-                            Some(AppRuntimeGraph::SphericalFormation) => {
-                                FORMATION_SLICE_STATUS_TEXT
-                            }
-                            Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
-                                CURRENT_SLICE_STATUS_TEXT
-                            }
-                            None => crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
-                        })
-                        .size(11.0)
-                        .color(crate::ui::theme::rgb(p.ink_secondary)),
-                    );
-                    if detail_rebuilding {
-                        ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::warn_if_debug_build(ui);
+                    if let Some(cells) = published_cell_count {
+                        let mode_text = match self.spherical_canvas_state.view_mode() {
+                            crate::view::SphericalViewMode::Map => "二维投影",
+                            crate::view::SphericalViewMode::Globe => "三维球体",
+                        };
                         ui.label(
-                            egui::RichText::new("细节重建中…")
+                            egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
+                                .monospace()
                                 .size(11.0)
-                                .color(crate::ui::theme::DomainAccent::Primary.color(p)),
+                                .color(crate::ui::theme::rgb(p.ink_muted)),
                         );
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::warn_if_debug_build(ui);
-                        if let Some(cells) = published_cell_count {
-                            let mode_text = match self.spherical_canvas_state.view_mode() {
-                                crate::view::SphericalViewMode::Map => "二维投影",
-                                crate::view::SphericalViewMode::Globe => "三维球体",
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(summary) = bottom_hover_summary.as_deref() {
+                            crate::ui::theme::paint_dot(
+                                ui,
+                                crate::ui::theme::DomainAccent::Primary.color(p),
+                                3.0,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(summary)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            let dot_accent = if has_published_world {
+                                crate::ui::theme::DomainAccent::Ok
+                            } else {
+                                crate::ui::theme::DomainAccent::Warn
                             };
-                            ui.label(
-                                egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
-                                    .monospace()
+                            crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(match self.active_runtime_graph {
+                                        Some(AppRuntimeGraph::CivAtlas) => {
+                                            crate::ui::field::localization::ATLAS_SUMMARY_LABEL
+                                        }
+                                        Some(AppRuntimeGraph::SphericalFormation) => {
+                                            FORMATION_SLICE_STATUS_TEXT
+                                        }
+                                        Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
+                                            CURRENT_SLICE_STATUS_TEXT
+                                        }
+                                        None => {
+                                            crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL
+                                        }
+                                    })
                                     .size(11.0)
-                                    .color(crate::ui::theme::rgb(p.ink_muted)),
+                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if detail_rebuilding {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("细节重建中…")
+                                    .size(11.0)
+                                    .color(crate::ui::theme::DomainAccent::Primary.color(p)),
                             );
                         }
                     });
@@ -8512,6 +8587,427 @@ mod natural_app_tests {
             preliminary_mean_air_temperature_c_field_id(),
             surface_elevation_m_field_id()
         );
+    }
+
+    #[test]
+    fn hover_panel_width_stays_fixed_across_cells_overlays_and_fractional_dpi() {
+        let mut app = create_cpu_published_app();
+        for layer in [
+            crate::view::CompositeOverlayLayer::Temperature,
+            crate::view::CompositeOverlayLayer::Precipitation,
+            crate::view::CompositeOverlayLayer::Koppen,
+            crate::view::CompositeOverlayLayer::Biome,
+        ] {
+            app.spherical_canvas_state
+                .apply(SphericalCanvasAction::ToggleCompositeLayer(layer))
+                .unwrap();
+        }
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetSelectedMonth(Some(11)))
+            .unwrap();
+
+        let cells: Vec<(crate::world::CellId, crate::world::spatial::UnitVector3)> =
+            app.spherical_presentation.read_resource(|current| {
+                let surface = current.as_ref().unwrap().document().surface_for_ui();
+                surface
+                    .cells()
+                    .iter()
+                    .enumerate()
+                    .step_by(8)
+                    .take(20)
+                    .map(|(i, c)| (crate::world::CellId::from_raw(i as u32), c.centroid))
+                    .collect()
+            });
+        assert!(cells.len() >= 16);
+
+        for pixels_per_point in [1.0_f32, 1.25_f32, 1.5_f32] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_studio_theme(&ctx);
+            let mut widths = Vec::with_capacity(cells.len());
+
+            for &(cell, dir) in &cells {
+                app.spherical_canvas_state
+                    .set_pinned_probe(Some((cell, dir)));
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(pixels_per_point);
+
+                let mut panel_width = 0.0_f32;
+                let _ = ctx.run(raw, |ctx| {
+                    let p = crate::ui::theme::palette_for_ctx(ctx);
+                    let resp = egui::SidePanel::right("spherical_hover_panel")
+                        .frame(crate::ui::theme::side_panel_frame(p))
+                        .resizable(true)
+                        .default_width(256.0)
+                        .min_width(220.0)
+                        .max_width(380.0)
+                        .show(ctx, |ui| {
+                            app.spherical_presentation.read_resource(|current| {
+                                let presentation = current.as_ref().unwrap();
+                                super::show_spherical_hover_panel(
+                                    ui,
+                                    presentation,
+                                    &app.spherical_canvas_state,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            });
+                        });
+                    panel_width = resp.response.rect.width();
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                });
+                widths.push(panel_width);
+            }
+
+            let baseline = widths[0];
+            assert!(
+                (baseline - 256.0).abs() <= 1.0,
+                "expected baseline width near 256.0 at ppp={pixels_per_point}, got {baseline}"
+            );
+            for (frame_idx, &w) in widths.iter().enumerate() {
+                assert!(
+                    (w - baseline).abs() <= 1e-3,
+                    "hover panel width drifted on frame {frame_idx} at ppp={pixels_per_point}: baseline={baseline}, got={w}, widths={widths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_canvas_locks_hover_panel_and_survives_hover_and_overlay_updates() {
+        use crate::ui::spherical::HoverProbeMode;
+
+        let mut app = create_cpu_published_app();
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+
+        let run_canvas_pass = |app: &mut TemplateApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                ..Default::default()
+            };
+            let mut canvas_rect = egui::Rect::NOTHING;
+            let mut actions = Vec::new();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let canvas_state = &mut app.spherical_canvas_state;
+                        let out = app.spherical_presentation.read_resource(|current| {
+                            super::interact_spherical_canvas_with_minerals(
+                                ui,
+                                current.as_ref().unwrap(),
+                                canvas_state,
+                                None,
+                                None,
+                            )
+                        });
+                        canvas_rect = out.response().rect;
+                        actions = out.into_actions();
+                    });
+            });
+            (canvas_rect, actions)
+        };
+
+        // Warm up layout to obtain the actual canvas rect.
+        let (canvas_rect, _) = run_canvas_pass(&mut app, Vec::new());
+        let pos_a = canvas_rect.center() + egui::vec2(-60.0, -20.0);
+        let pos_b = canvas_rect.center() + egui::vec2(90.0, 35.0);
+
+        // 1. Default Click-to-Inspect: hovering updates the bottom live hover target
+        //    without mutating the right-hand inspector until the user clicks.
+        assert!(!app.spherical_canvas_state.inspector_follow_hover());
+        run_canvas_pass(&mut app, vec![egui::Event::PointerMoved(pos_a)]);
+        let (cell_a, _) = app
+            .spherical_canvas_state
+            .live_hovered_cell()
+            .expect("hovering A updates live hover cell");
+        assert_eq!(app.spherical_canvas_state.probed_cell_with_mode(), None);
+
+        // Opting into follow-hover makes the right panel mirror live hover.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetInspectorFollowHover(true))
+            .unwrap();
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::LiveHover))
+        );
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetInspectorFollowHover(false))
+            .unwrap();
+
+        // 2. Click A -> explicitly pinned + emits SelectEntity(Some(Cell(cell_a))).
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, click_actions) = run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            click_actions.iter().any(|a| matches!(
+                a,
+                SphericalCanvasAction::SelectEntity(Some(crate::view::SelectedSurfaceEntity::Cell(c)))
+                    if *c == cell_a
+            )),
+            "expected SelectEntity for cell A, got {click_actions:?}"
+        );
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::Pinned))
+        );
+
+        // 3. Hovering B while A is locked must NOT displace A in the right panel,
+        //    while the bottom hover readout tracks B live.
+        run_canvas_pass(&mut app, vec![egui::Event::PointerMoved(pos_b)]);
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::Pinned))
+        );
+        let (hovered_b, _) = app
+            .spherical_canvas_state
+            .live_hovered_cell()
+            .expect("hovering B updates live bottom probe even while A is pinned");
+        assert_ne!(hovered_b, cell_a);
+
+        // 4. Overlay/field layer refresh must preserve the pinned probe.
+        app.spherical_canvas_state.mark_overlay_dirty();
+        assert_eq!(
+            app.spherical_canvas_state.pinned_probe().map(|(c, _)| c),
+            Some(cell_a)
+        );
+
+        // 5. Clicking B switches the lock cleanly from A to B.
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_b),
+                egui::Event::PointerButton {
+                    pos: pos_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_b),
+                egui::Event::PointerButton {
+                    pos: pos_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (cell_b, _, mode_b) = app
+            .spherical_canvas_state
+            .probed_cell_with_mode()
+            .expect("clicking B pins B");
+        assert_eq!(mode_b, HoverProbeMode::Pinned);
+        assert_ne!(cell_b, cell_a);
+
+        // 6. Pressing Escape unlocks the pinned cell.
+        run_canvas_pass(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.spherical_canvas_state.pinned_probe(), None);
+
+        // 7. World replacement (`mark_composite_dirty`) clears any pinned probe.
+        app.spherical_canvas_state.set_pinned_probe(Some((
+            cell_b,
+            crate::world::spatial::UnitVector3::new(1.0, 0.0, 0.0).unwrap(),
+        )));
+        app.spherical_canvas_state.mark_composite_dirty();
+        assert_eq!(app.spherical_canvas_state.pinned_probe(), None);
+    }
+
+    #[test]
+    fn bottom_hover_summary_shows_only_enabled_layers_and_defaults_to_clean_base_map() {
+        let mut app = create_cpu_published_app();
+        // Default mode is Azgaar-style clean base map with zero thematic overlay.
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+        assert!(app.spherical_canvas_state.composite_layers().is_empty());
+
+        // Clean base map produces opaque land/ocean/lake slots without any thematic overlay.
+        app.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref().unwrap();
+            let base = super::composite_overlay::build_composite_overlay_rgba(
+                presentation,
+                true,
+                &[],
+                0.48,
+                None,
+                None,
+            )
+            .expect("clean base map emits RGBA slots");
+            assert_eq!(base[0][3], 1.0);
+            assert_eq!(base[1][3], 1.0);
+            assert_eq!(base[2][3], 1.0);
+            assert_eq!(
+                [base[0][0], base[0][1], base[0][2]],
+                crate::view::BASE_MAP_LAND_LINEAR
+            );
+            assert_eq!(
+                [base[1][0], base[1][1], base[1][2]],
+                crate::view::BASE_MAP_OCEAN_LINEAR
+            );
+            assert_eq!(
+                [base[2][0], base[2][1], base[2][2]],
+                crate::view::BASE_MAP_LAKE_LINEAR
+            );
+        });
+
+        // Hover the canvas so live_hovered_cell is populated.
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let mut hover_point = egui::Pos2::ZERO;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = app.spherical_presentation.read_resource(|current| {
+                        super::interact_spherical_canvas_with_minerals(
+                            ui,
+                            current.as_ref().unwrap(),
+                            &mut app.spherical_canvas_state,
+                            None,
+                            None,
+                        )
+                    });
+                    hover_point = out.response().rect.center();
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(hover_point)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.spherical_presentation.read_resource(|current| {
+                        let _ = super::interact_spherical_canvas_with_minerals(
+                            ui,
+                            current.as_ref().unwrap(),
+                            &mut app.spherical_canvas_state,
+                            None,
+                            None,
+                        );
+                    });
+                });
+            },
+        );
+
+        let read_summary = |app: &TemplateApp| {
+            app.spherical_presentation.read_resource(|current| {
+                super::format_bottom_hover_summary(
+                    current.as_ref().unwrap(),
+                    &app.spherical_canvas_state,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+
+        // 1. No overlays active -> only coordinates + surface class (no elevation/temp/rain).
+        let base_summary = read_summary(&app).expect("hovering emits bottom summary");
+        assert!(!base_summary.contains("高程"), "got {base_summary}");
+        assert!(!base_summary.contains("水深"), "got {base_summary}");
+        assert!(!base_summary.contains("气温"), "got {base_summary}");
+        assert!(!base_summary.contains("降水"), "got {base_summary}");
+
+        // 2. Toggle Heightmap composite overlay ON -> elevation/depth appears; temp stays absent.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::ToggleCompositeLayer(
+                crate::view::CompositeOverlayLayer::Heightmap,
+            ))
+            .unwrap();
+        let height_summary = read_summary(&app).expect("summary with heightmap overlay");
+        assert!(
+            height_summary.contains("高程") || height_summary.contains("水深"),
+            "expected elevation/depth in {height_summary}"
+        );
+        assert!(!height_summary.contains("气温"), "got {height_summary}");
+
+        // 3. Toggle Heightmap OFF -> returns to clean no-overlay summary.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::ToggleCompositeLayer(
+                crate::view::CompositeOverlayLayer::Heightmap,
+            ))
+            .unwrap();
+        let back_to_base = read_summary(&app).expect("summary after disabling heightmap");
+        assert_eq!(back_to_base, base_summary);
+
+        // 4. Enable thematic elevation fill -> thematic_fill_active becomes true and shows elevation.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SelectFill(
+                surface_elevation_m_field_id(),
+            ))
+            .unwrap();
+        assert!(app.spherical_canvas_state.thematic_fill_active());
+        let thematic_summary = read_summary(&app).expect("summary with thematic heightmap");
+        assert!(
+            thematic_summary.contains("高程") || thematic_summary.contains("水深"),
+            "expected elevation/depth in {thematic_summary}"
+        );
+
+        // 5. Disable thematic fill -> clean base map restored.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetThematicFillActive(false))
+            .unwrap();
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+        assert_eq!(read_summary(&app).as_deref(), Some(base_summary.as_str()));
     }
 }
 
