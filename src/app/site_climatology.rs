@@ -13,13 +13,14 @@ use crate::generators::natural::{
     SiteAnchorCandidate, SiteClimatologyInputs, SiteFootprint,
 };
 use crate::ui::field::localization::{
-    site_capability_label, site_capability_reason_label, SITE_CLIMATOLOGY_HEADING,
-    SITE_EXPORT_LABEL, SITE_EXPORT_MODE_GRID_LABEL, SITE_EXPORT_MODE_LABEL,
-    SITE_EXPORT_MODE_SINGLE_LABEL, SITE_FINGERPRINT_LABEL, SITE_FORMATION_ONLY_HINT,
-    SITE_GRID_NX_LABEL, SITE_GRID_NZ_LABEL, SITE_GRID_SUBGRID_HINT, SITE_HALF_EXTENT_LABEL,
-    SITE_HEADING_LABEL, SITE_MONTH_COLUMNS, SITE_NO_ANCHOR_HINT, SITE_NO_CANDIDATE_HINT,
-    SITE_RECOMMEND_LABEL, SITE_SCALE_LABEL, SITE_UNAVAILABLE_LABEL, SITE_USE_CANDIDATE_LABEL,
-    SITE_USE_SELECTION_LABEL,
+    localized_field_key, site_capability_label, site_capability_reason_label,
+    SITE_CLIMATOLOGY_HEADING, SITE_ENERGY_MONTH_COLUMNS, SITE_EXPORT_LABEL,
+    SITE_EXPORT_MODE_GRID_LABEL, SITE_EXPORT_MODE_LABEL, SITE_EXPORT_MODE_SINGLE_LABEL,
+    SITE_FINGERPRINT_LABEL, SITE_FORMATION_ONLY_HINT, SITE_GRID_NX_LABEL, SITE_GRID_NZ_LABEL,
+    SITE_GRID_SUBGRID_HINT, SITE_HALF_EXTENT_LABEL, SITE_HEADING_LABEL, SITE_MONTH_COLUMNS,
+    SITE_MONTH_TAB_ENERGY_LABEL, SITE_MONTH_TAB_METEO_LABEL, SITE_NOT_APPLICABLE_LABEL,
+    SITE_NO_ANCHOR_HINT, SITE_NO_CANDIDATE_HINT, SITE_RECOMMEND_LABEL, SITE_SCALE_LABEL,
+    SITE_UNAVAILABLE_LABEL, SITE_USE_CANDIDATE_LABEL, SITE_USE_SELECTION_LABEL,
 };
 use crate::view::SelectedSurfaceEntity;
 use crate::world::natural::{
@@ -56,6 +57,14 @@ struct SampledSite {
     requested_outline: Option<Vec<UnitVector3>>,
 }
 
+/// Active monthly table tab in the site-climatology panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MonthTableTab {
+    #[default]
+    Meteorology,
+    EnergyAndOcean,
+}
+
 /// Session-only panel state; it is reset whenever the published world changes.
 pub(crate) struct SiteClimatologyPanel {
     world: Option<[u8; 32]>,
@@ -65,6 +74,7 @@ pub(crate) struct SiteClimatologyPanel {
     export_spatial_grid: bool,
     grid_nx: usize,
     grid_nz: usize,
+    month_tab: MonthTableTab,
     anchor: Option<CellId>,
     candidates: Option<Vec<SiteAnchorCandidate>>,
     sampled: Option<Result<SampledSite, String>>,
@@ -81,6 +91,7 @@ impl Default for SiteClimatologyPanel {
             export_spatial_grid: false,
             grid_nx: DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
             grid_nz: DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
+            month_tab: MonthTableTab::Meteorology,
             anchor: None,
             candidates: None,
             sampled: None,
@@ -187,6 +198,7 @@ impl SiteClimatologyPanel {
                 export_spatial_grid: self.export_spatial_grid,
                 grid_nx: self.grid_nx,
                 grid_nz: self.grid_nz,
+                month_tab: self.month_tab,
                 ..Self::default()
             };
         }
@@ -253,7 +265,7 @@ impl SiteClimatologyPanel {
                 match &self.sampled {
                     Some(Ok(site)) => {
                         ui.add_space(6.0);
-                        show_site(ui, &site.export);
+                        show_site(ui, &site.export, &mut self.month_tab);
                         ui.add_space(6.0);
                         self.show_export(ui);
                     }
@@ -462,9 +474,10 @@ fn format_distance(distance_m: Option<f64>) -> String {
     )
 }
 
-fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
+fn show_site(ui: &mut egui::Ui, site: &SiteClimatology, month_tab: &mut MonthTableTab) {
     let region = &site.region;
     let assessment = &site.anchor_assessment;
+    let summary = &site.climate_summary;
     ui.label(format!(
         "锚点 {:+.2}°, {:+.2}°｜取样边长 {:.0} km{}｜{} 格",
         region.anchor_lat_deg,
@@ -481,13 +494,88 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
         region.cell_count,
     ));
     ui.label(format!(
-        "陆地 {:.0}%｜湖泊 {:.0}%｜高程 {:.0}–{:.0} m（均值 {:.0} m）",
+        "陆地 {:.0}%｜湖泊 {:.0}%｜反照率 {:.2}｜高程 {:.0}–{:.0} m（均值 {:.0} m）",
         region.land_fraction * 100.0,
         region.lake_fraction * 100.0,
+        region.surface_albedo,
         region.elevation_m.min,
         region.elevation_m.max,
         region.elevation_m.mean,
     ));
+    let koppen_key = format!(
+        "field.sekai.core.natural.circulation_koppen_climate.{}",
+        summary.koppen_geiger_key
+    );
+    let koppen_label = localized_field_key(&koppen_key);
+    let veg_label = match summary.potential_vegetation_key {
+        Some(key) => {
+            let veg_key = format!("field.sekai.core.natural.potential_biome.{key}");
+            let base = localized_field_key(&veg_key);
+            if summary.potential_vegetation_extrapolated {
+                format!("{base}（外推）")
+            } else {
+                base.into_owned()
+            }
+        }
+        None => "无陆地".to_owned(),
+    };
+    ui.label(format!(
+        "柯本：{koppen_label}｜植被：{veg_label}｜季风反转 {:.1} m/s",
+        summary.monsoon_wind_reversal_m_s,
+    ));
+    let inv_months = 1.0 / site.months.len().max(1) as f64;
+    let mean_evap: f64 = site
+        .months
+        .iter()
+        .map(|m| m.evaporation_mm_day)
+        .sum::<f64>()
+        * inv_months;
+    let mean_pet: f64 = site
+        .months
+        .iter()
+        .map(|m| m.potential_evapotranspiration_mm_day)
+        .sum::<f64>()
+        * inv_months;
+    let mean_asr: f64 = site
+        .months
+        .iter()
+        .map(|m| m.absorbed_shortwave_w_m2)
+        .sum::<f64>()
+        * inv_months;
+    let mean_olr: f64 = site
+        .months
+        .iter()
+        .map(|m| m.outgoing_longwave_w_m2)
+        .sum::<f64>()
+        * inv_months;
+    ui.label(format!(
+        "年均蒸发 / PET：{mean_evap:.2} / {mean_pet:.2} mm/日｜ASR / OLR：{mean_asr:.0} / {mean_olr:.0} W/m²"
+    ));
+    if site
+        .months
+        .iter()
+        .any(|m| m.sea_surface_temperature_c.is_some())
+    {
+        let mut sst_sum = 0.0_f64;
+        let mut curr_sum = 0.0_f64;
+        let mut count = 0usize;
+        for m in &site.months {
+            if let (Some(sst), Some(curr)) =
+                (m.sea_surface_temperature_c, m.surface_ocean_current_en_m_s)
+            {
+                sst_sum += sst;
+                curr_sum += curr[0].hypot(curr[1]);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            ui.label(format!(
+                "沿海年均 SST：{:.1} °C｜表层洋流均速：{:.2} m/s",
+                sst_sum / count as f64,
+                curr_sum / count as f64,
+            ));
+        }
+    }
     ui.label(format!(
         "离岸 {}（内陆门槛 {:.0} km）｜{}",
         format_distance(assessment.coast_distance_m),
@@ -502,58 +590,116 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
         if status.availability == SiteAvailability::Available {
             continue;
         }
+        let state_label = match status.availability {
+            SiteAvailability::EvaluatedNotApplicable => SITE_NOT_APPLICABLE_LABEL,
+            SiteAvailability::Unavailable | SiteAvailability::Available => SITE_UNAVAILABLE_LABEL,
+        };
         let reason = status.reason.map_or("", site_capability_reason_label);
         ui.weak(format!(
-            "{}：{SITE_UNAVAILABLE_LABEL}（{reason}）",
+            "{}：{state_label}（{reason}）",
             site_capability_label(status.id)
         ));
     }
     if let Some(grid) = &site.spatial_grid {
         show_spatial_grid_summary(ui, grid);
     }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            month_tab,
+            MonthTableTab::Meteorology,
+            SITE_MONTH_TAB_METEO_LABEL,
+        );
+        ui.selectable_value(
+            month_tab,
+            MonthTableTab::EnergyAndOcean,
+            SITE_MONTH_TAB_ENERGY_LABEL,
+        );
+    });
     let dash = || "—".to_owned();
-    egui::Grid::new("site_months")
-        .striped(true)
-        .num_columns(SITE_MONTH_COLUMNS.len())
-        .show(ui, |ui| {
-            for column in SITE_MONTH_COLUMNS {
-                ui.strong(column);
-            }
-            ui.end_row();
-            for month in &site.months {
-                let steering = month
-                    .steering_wind_en_m_s
-                    .unwrap_or(month.near_surface_wind_en_m_s);
-                let orographic_share = (month.precipitation_mm_day > 0.0)
-                    .then(|| month.orographic_precipitation_mm_day / month.precipitation_mm_day);
-                ui.label(month.month.to_string());
-                ui.label(format!("{:.1}", month.air_temperature_c));
-                ui.label(format!("{:.2}", month.precipitation_mm_day));
-                ui.label(
-                    orographic_share.map_or_else(dash, |share| format!("{:.0}%", share * 100.0)),
-                );
-                ui.label(format!("{:.0}%", month.relative_humidity * 100.0));
-                ui.label(format!("{:.1}", steering[0].hypot(steering[1])));
-                ui.label(format!("{:.0}", month.steering_flow_toward_bearing_deg));
-                ui.label(
-                    month
-                        .eady_growth_rate_per_day
-                        .map_or_else(dash, |rate| format!("{rate:.2}")),
-                );
-                ui.label(
-                    month
-                        .wet_day_fraction
-                        .map_or_else(dash, |fraction| format!("{fraction:.2}")),
-                );
-                ui.end_row();
-            }
-        });
+    match *month_tab {
+        MonthTableTab::Meteorology => {
+            egui::Grid::new("site_months")
+                .striped(true)
+                .num_columns(SITE_MONTH_COLUMNS.len())
+                .show(ui, |ui| {
+                    for column in SITE_MONTH_COLUMNS {
+                        ui.strong(column);
+                    }
+                    ui.end_row();
+                    for month in &site.months {
+                        let steering = month
+                            .steering_wind_en_m_s
+                            .unwrap_or(month.near_surface_wind_en_m_s);
+                        let orographic_share = (month.precipitation_mm_day > 0.0).then(|| {
+                            month.orographic_precipitation_mm_day / month.precipitation_mm_day
+                        });
+                        ui.label(month.month.to_string());
+                        ui.label(format!("{:.1}", month.air_temperature_c));
+                        ui.label(format!("{:.2}", month.precipitation_mm_day));
+                        ui.label(
+                            orographic_share
+                                .map_or_else(dash, |share| format!("{:.0}%", share * 100.0)),
+                        );
+                        ui.label(format!("{:.0}%", month.relative_humidity * 100.0));
+                        ui.label(format!("{:.1}", steering[0].hypot(steering[1])));
+                        ui.label(format!("{:.0}", month.steering_flow_toward_bearing_deg));
+                        ui.label(
+                            month
+                                .eady_growth_rate_per_day
+                                .map_or_else(dash, |rate| format!("{rate:.2}")),
+                        );
+                        ui.label(
+                            month
+                                .wet_day_fraction
+                                .map_or_else(dash, |fraction| format!("{fraction:.2}")),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+        MonthTableTab::EnergyAndOcean => {
+            egui::Grid::new("site_energy_months")
+                .striped(true)
+                .num_columns(SITE_ENERGY_MONTH_COLUMNS.len())
+                .show(ui, |ui| {
+                    for column in SITE_ENERGY_MONTH_COLUMNS {
+                        ui.strong(column);
+                    }
+                    ui.end_row();
+                    for month in &site.months {
+                        ui.label(month.month.to_string());
+                        ui.label(format!("{:.2}", month.evaporation_mm_day));
+                        ui.label(format!("{:.2}", month.potential_evapotranspiration_mm_day));
+                        ui.label(format!("{:.0}", month.absorbed_shortwave_w_m2));
+                        ui.label(format!("{:.0}", month.outgoing_longwave_w_m2));
+                        ui.label(
+                            month
+                                .sea_surface_temperature_c
+                                .map_or_else(dash, |sst| format!("{sst:.1}")),
+                        );
+                        ui.label(
+                            month
+                                .surface_ocean_current_en_m_s
+                                .map_or_else(dash, |curr| format!("{:.2}", curr[0].hypot(curr[1]))),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+    }
 }
 
 fn show_spatial_grid_summary(ui: &mut egui::Ui, grid: &SiteClimatologyGrid) {
     let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut p_min, mut p_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut koppen_set = std::collections::BTreeSet::new();
+    let mut coastal_nodes = 0usize;
     for node in &grid.nodes {
+        koppen_set.insert(node.climate_summary.koppen_geiger_key);
+        if node.ocean_fraction > 0.0 {
+            coastal_nodes += 1;
+        }
         if node.months.is_empty() {
             continue;
         }
@@ -572,15 +718,17 @@ fn show_spatial_grid_summary(ui: &mut egui::Ui, grid: &SiteClimatologyGrid) {
     }
     if t_min.is_finite() && p_min.is_finite() {
         ui.label(format!(
-            "V3 空间网格 {}×{}（{} 节点）｜核宽 σ = {:.0} km｜节点年均温 {:.1}–{:.1} °C｜年均降水 {:.2}–{:.2} mm/日",
+            "V4 空间网格 {}×{}（{} 节点）｜核宽 σ = {:.0} km｜含 {} 类柯本气候｜沿海节点 {} 个",
             grid.nx,
             grid.nz,
             grid.nodes.len(),
             grid.kernel_sigma_m / 1_000.0,
-            t_min,
-            t_max,
-            p_min,
-            p_max,
+            koppen_set.len(),
+            coastal_nodes,
+        ));
+        ui.label(format!(
+            "节点年均温 {:.1}–{:.1} °C｜年均降水 {:.2}–{:.2} mm/日",
+            t_min, t_max, p_min, p_max,
         ));
     }
     if grid.sub_grid_interpolated {

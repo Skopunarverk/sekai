@@ -324,10 +324,7 @@ pub(crate) fn surface_net_radiation_w_m2(
 /// Priestley & Taylor (1972) equilibrium potential evapotranspiration (`mm day^-1`)
 /// using Bolton (1980) saturation vapor-pressure slope and Wild et al. (2015)
 /// surface net radiation partitioning.
-pub(crate) fn priestley_taylor_pet_mm_day(
-    air_temperature_c: f64,
-    absorbed_shortwave_w_m2: f64,
-) -> f64 {
+pub fn priestley_taylor_pet_mm_day(air_temperature_c: f64, absorbed_shortwave_w_m2: f64) -> f64 {
     if !air_temperature_c.is_finite() || !absorbed_shortwave_w_m2.is_finite() {
         return 0.0;
     }

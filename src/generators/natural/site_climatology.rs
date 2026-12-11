@@ -7,16 +7,18 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 use crate::world::natural::{
+    classify_koppen_peel_2007, classify_potential_vegetation, climatological_annual_total_mm,
+    climatological_monthly_mean, koppen_key, priestley_taylor_pet_mm_day,
     saturation_specific_humidity_kg_kg, AnchorAssessment, ClimateCapabilityAvailability,
     ClimateCapabilityId, ClimateLayerRole, ClimateModelProfile, GlobalCirculationSnapshot,
     SiteAvailability, SiteCapabilityId, SiteCapabilityReason, SiteCapabilityStatus,
-    SiteClimatology, SiteClimatologyError, SiteClimatologyGrid, SiteClimatologyGridMonth,
-    SiteClimatologyGridNode, SiteClimatologyMonth, SiteClimatologySource, SiteElevationSummary,
-    SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute, SurfaceWaterField,
-    SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS, ANCHOR_RECOMMENDATION_COUNT,
-    CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
-    EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S, MAX_SITE_CLIMATOLOGY_GRID_DIM,
-    MEAN_SOLAR_DAY_SECONDS, MIN_SITE_CLIMATOLOGY_GRID_DIM,
+    SiteClimateSummary, SiteClimatology, SiteClimatologyError, SiteClimatologyGrid,
+    SiteClimatologyGridMonth, SiteClimatologyGridNode, SiteClimatologyMonth, SiteClimatologySource,
+    SiteElevationSummary, SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute,
+    SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
+    ANCHOR_RECOMMENDATION_COUNT, CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT,
+    CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S,
+    MAX_SITE_CLIMATOLOGY_GRID_DIM, MEAN_SOLAR_DAY_SECONDS, MIN_SITE_CLIMATOLOGY_GRID_DIM,
     P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K, SITE_CLIMATOLOGY_GRID_CUTOFF_SIGMAS,
     SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION, SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS,
     SITE_CLIMATOLOGY_SCHEMA_VERSION, STANDARD_GRAVITY_M_S2, WET_DAY_THRESHOLD_MM,
@@ -302,8 +304,10 @@ fn coast_distance_m(
 struct FootprintStatistics {
     cells: Vec<CellId>,
     total_area: f64,
+    ocean_area: f64,
     land_fraction: f64,
     lake_fraction: f64,
+    surface_albedo: f64,
     lake_cells: u32,
     elevation: SiteElevationSummary,
 }
@@ -315,18 +319,23 @@ fn footprint_statistics(
     if cells.is_empty() {
         return Err(SiteClimatologyError::EmptyFootprint);
     }
+    let albedos = inputs.climate.fields().surface_albedo();
     let mut total_area = 0.0;
     let mut land_area = 0.0;
     let mut lake_area = 0.0;
+    let mut ocean_area = 0.0;
+    let mut weighted_albedo = 0.0;
     let mut lake_cells = 0;
     let mut weighted_elevation = 0.0;
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     for cell in &cells {
-        let area = inputs.surface.cells()[cell.raw() as usize].area.get();
-        let elevation = f64::from(inputs.elevation_m[cell.raw() as usize]);
+        let index = cell.raw() as usize;
+        let area = inputs.surface.cells()[index].area.get();
+        let elevation = f64::from(inputs.elevation_m[index]);
         total_area += area;
         weighted_elevation += area * elevation;
+        weighted_albedo += area * f64::from(albedos[index]);
         min = min.min(elevation);
         max = max.max(elevation);
         match inputs.kind(*cell) {
@@ -335,14 +344,16 @@ fn footprint_statistics(
                 lake_area += area;
                 lake_cells += 1;
             }
-            SurfaceWaterKind::Ocean => {}
+            SurfaceWaterKind::Ocean => ocean_area += area,
         }
     }
     Ok(FootprintStatistics {
         cells,
         total_area,
+        ocean_area,
         land_fraction: land_area / total_area,
         lake_fraction: lake_area / total_area,
+        surface_albedo: weighted_albedo / total_area,
         lake_cells,
         elevation: SiteElevationSummary {
             mean: weighted_elevation / total_area,
@@ -425,7 +436,10 @@ pub fn toward_bearing_deg(east_north: [f64; 2]) -> f64 {
         .rem_euclid(360.0)
 }
 
-fn capabilities(climate: &GlobalCirculationSnapshot) -> Vec<SiteCapabilityStatus> {
+fn capabilities(
+    climate: &GlobalCirculationSnapshot,
+    has_ocean_in_footprint: bool,
+) -> Vec<SiteCapabilityStatus> {
     let available = |id| SiteCapabilityStatus {
         id,
         availability: SiteAvailability::Available,
@@ -476,6 +490,16 @@ fn capabilities(climate: &GlobalCirculationSnapshot) -> Vec<SiteCapabilityStatus
             SiteCapabilityReason::P4CapabilityUnavailable,
         ),
     };
+    let coastal_ocean = if has_ocean_in_footprint {
+        available(SiteCapabilityId::CoastalOcean)
+    } else {
+        SiteCapabilityStatus {
+            id: SiteCapabilityId::CoastalOcean,
+            availability: SiteAvailability::EvaluatedNotApplicable,
+            reason: Some(SiteCapabilityReason::NoOceanInFootprint),
+            substitute: None,
+        }
+    };
     vec![
         steering,
         vertical(SiteCapabilityId::VerticalWindShear),
@@ -502,7 +526,42 @@ fn capabilities(climate: &GlobalCirculationSnapshot) -> Vec<SiteCapabilityStatus
             SiteCapabilityReason::CloudsNotImplemented,
         ),
         tropical_cyclones,
+        coastal_ocean,
     ]
+}
+
+fn derive_climate_summary(
+    latitude_rad: f64,
+    land_fraction: f64,
+    ocean_fraction: f64,
+    monthly_temp_c: &[f64; CLIMATE_MONTH_COUNT],
+    monthly_precip_mm_day: &[f64; CLIMATE_MONTH_COUNT],
+    jan_wind_en: [f64; 2],
+    jul_wind_en: [f64; 2],
+) -> SiteClimateSummary {
+    let temp_f32: [f32; CLIMATE_MONTH_COUNT] =
+        std::array::from_fn(|month| monthly_temp_c[month] as f32);
+    let precip_f32: [f32; CLIMATE_MONTH_COUNT] =
+        std::array::from_fn(|month| monthly_precip_mm_day[month] as f32);
+    let is_ocean = land_fraction == 0.0 && ocean_fraction > 0.0;
+    let koppen_id = classify_koppen_peel_2007(is_ocean, latitude_rad, &temp_f32, &precip_f32);
+    let (potential_vegetation_key, potential_vegetation_extrapolated) = if land_fraction > 0.0 {
+        let annual_mean_temp_c = f64::from(climatological_monthly_mean(&temp_f32));
+        let annual_precip_mm = climatological_annual_total_mm(&precip_f32);
+        let (key, extrapolated) =
+            classify_potential_vegetation(annual_mean_temp_c, annual_precip_mm);
+        (Some(key), extrapolated)
+    } else {
+        (None, false)
+    };
+    let monsoon_wind_reversal_m_s =
+        (jul_wind_en[0] - jan_wind_en[0]).hypot(jul_wind_en[1] - jan_wind_en[1]);
+    SiteClimateSummary {
+        koppen_geiger_key: koppen_key(koppen_id),
+        potential_vegetation_key,
+        potential_vegetation_extrapolated,
+        monsoon_wind_reversal_m_s,
+    }
 }
 
 fn cell_relative_humidity(temperature_c: f64, specific_humidity_kg_kg: f64) -> f64 {
@@ -552,18 +611,26 @@ pub fn sample_site_climatology(
     let (east, north) = canonical_east_north_basis(anchor);
     let fields = inputs.climate.fields();
     let separation = layer_midpoint_separation_m(inputs.climate);
-    let months = (0..CLIMATE_MONTH_COUNT)
+    let has_ocean = statistics.ocean_area > 0.0;
+    let months: Vec<SiteClimatologyMonth> = (0..CLIMATE_MONTH_COUNT)
         .map(|month| {
-            let mut sums = [0.0_f64; 5];
+            let mut sums = [0.0_f64; 9];
             let mut near = [0.0_f64; 2];
             let mut upper = [0.0_f64; 2];
             let mut shear = [0.0_f64; 2];
+            let mut sst_sum = 0.0_f64;
+            let mut ocean_current = [0.0_f64; 2];
             for cell in &statistics.cells {
                 let index = cell.raw() as usize;
-                let weight = inputs.surface.cells()[index].area.get() / statistics.total_area;
+                let area = inputs.surface.cells()[index].area.get();
+                let weight = area / statistics.total_area;
                 let temperature =
                     f64::from(fields.monthly_air_temperature_c().values()[index][month]);
                 let humidity = f64::from(fields.monthly_specific_humidity().values()[index][month]);
+                let asr =
+                    f64::from(fields.monthly_absorbed_shortwave_w_m2().values()[index][month]);
+                let olr = f64::from(fields.monthly_outgoing_longwave_w_m2().values()[index][month]);
+                let evap = f64::from(fields.monthly_evaporation_mm_day().values()[index][month]);
                 sums[0] += weight * temperature;
                 sums[1] += weight
                     * f64::from(fields.monthly_precipitation_mm_day().values()[index][month]);
@@ -573,20 +640,37 @@ pub fn sample_site_climatology(
                     );
                 sums[3] += weight * humidity;
                 sums[4] += weight * cell_relative_humidity(temperature, humidity);
-                let accumulate = |target: &mut [f64; 2], vector: [f32; 3]| {
+                sums[5] += weight * evap;
+                sums[6] += weight * priestley_taylor_pet_mm_day(temperature, asr);
+                sums[7] += weight * asr;
+                sums[8] += weight * olr;
+                let accumulate = |target: &mut [f64; 2], vector: [f32; 3], scale: f64| {
                     let [e, n] = project_onto_basis(vector, east, north);
-                    target[0] += weight * e;
-                    target[1] += weight * n;
+                    target[0] += scale * e;
+                    target[1] += scale * n;
                 };
                 accumulate(
                     &mut near,
                     fields.near_surface_wind_m_s().values()[index][month],
+                    weight,
                 );
                 if let Some(field) = fields.upper_wind_m_s() {
-                    accumulate(&mut upper, field.values()[index][month]);
+                    accumulate(&mut upper, field.values()[index][month], weight);
                 }
                 if let Some(field) = fields.vertical_wind_shear_m_s() {
-                    accumulate(&mut shear, field.values()[index][month]);
+                    accumulate(&mut shear, field.values()[index][month], weight);
+                }
+                if has_ocean && inputs.kind(*cell) == SurfaceWaterKind::Ocean {
+                    let ocean_weight = area / statistics.ocean_area;
+                    sst_sum += ocean_weight
+                        * f64::from(
+                            fields.monthly_sea_surface_temperature_c().values()[index][month],
+                        );
+                    accumulate(
+                        &mut ocean_current,
+                        fields.surface_ocean_current_m_s().values()[index][month],
+                        ocean_weight,
+                    );
                 }
             }
             let steering = fields.upper_wind_m_s().map(|_| upper);
@@ -599,6 +683,10 @@ pub fn sample_site_climatology(
                 air_temperature_c: sums[0],
                 precipitation_mm_day: sums[1],
                 orographic_precipitation_mm_day: sums[2],
+                evaporation_mm_day: sums[5],
+                potential_evapotranspiration_mm_day: sums[6],
+                absorbed_shortwave_w_m2: sums[7],
+                outgoing_longwave_w_m2: sums[8],
                 specific_humidity_kg_kg: sums[3],
                 relative_humidity: sums[4],
                 near_surface_wind_en_m_s: near,
@@ -606,6 +694,8 @@ pub fn sample_site_climatology(
                 wind_shear_en_m_s: shear,
                 steering_flow_toward_bearing_deg: toward_bearing_deg(steering.unwrap_or(near)),
                 eady_growth_rate_per_day: eady,
+                sea_surface_temperature_c: has_ocean.then_some(sst_sum),
+                surface_ocean_current_en_m_s: has_ocean.then_some(ocean_current),
                 wet_day_fraction: None,
                 p_wet_given_dry: None,
                 p_wet_given_wet: None,
@@ -613,6 +703,20 @@ pub fn sample_site_climatology(
             }
         })
         .collect();
+
+    let monthly_temp_c: [f64; CLIMATE_MONTH_COUNT] =
+        std::array::from_fn(|m| months[m].air_temperature_c);
+    let monthly_precip_mm_day: [f64; CLIMATE_MONTH_COUNT] =
+        std::array::from_fn(|m| months[m].precipitation_mm_day);
+    let climate_summary = derive_climate_summary(
+        latitude,
+        statistics.land_fraction,
+        statistics.ocean_area / statistics.total_area,
+        &monthly_temp_c,
+        &monthly_precip_mm_day,
+        months[0].near_surface_wind_en_m_s,
+        months[6].near_surface_wind_en_m_s,
+    );
 
     Ok(SiteClimatology {
         schema_version: SITE_CLIMATOLOGY_SCHEMA_VERSION,
@@ -631,16 +735,21 @@ pub fn sample_site_climatology(
             cell_count: statistics.cells.len() as u32,
             land_fraction: statistics.land_fraction,
             lake_fraction: statistics.lake_fraction,
+            surface_albedo: statistics.surface_albedo,
             elevation_m: statistics.elevation,
         },
         anchor_assessment: assessment,
+        climate_summary,
         wet_day_threshold_mm: WET_DAY_THRESHOLD_MM,
-        capabilities: capabilities(inputs.climate),
+        capabilities: capabilities(inputs.climate, has_ocean),
         months,
         methods: SiteMethods {
             aggregation: "area_weighted_centroids_in_rotated_gnomonic_square_v1",
             wind_projection: "tangent_vector_onto_anchor_east_north_v1",
             relative_humidity: "cell_q_over_p4_bolton_saturation_area_mean_v1",
+            potential_evapotranspiration:
+                "priestley_taylor_1972_wild_2015_surface_net_rad_cell_mean_v1",
+            coastal_ocean: "ocean_cells_only_weighted_mean_v1",
             steering_flow_bearing: "toward_bearing_atan2_east_north_v1",
             eady_growth_rate: if inputs.climate.profile()
                 == ClimateModelProfile::DiagnosticSeasonalV1
@@ -649,6 +758,9 @@ pub fn sample_site_climatology(
             } else {
                 "lindzen_farrell_1980_dry_standard_lapse_v1"
             },
+            koppen_geiger: "peel_finlayson_mcmahon_2007_table1_v1",
+            potential_vegetation: "whittaker_ricklefs_navarro_2025_v1",
+            monsoon_reversal: "near_surface_wind_jul_minus_jan_norm_v1",
             wet_day_threshold: "new_et_al_2002_cru_cl_2_0_gt_0_1_mm",
         },
         spatial_grid: None,
@@ -682,12 +794,13 @@ fn cells_within_angle(
 }
 
 /// Samples the region summary plus a regular `nx x nz` spatial climate grid in
-/// game canonical `(x_m, z_m)` coordinates (`schema_version = 3`).
+/// game canonical `(x_m, z_m)` coordinates (`schema_version = 4`).
 ///
 /// Each grid node is projected back onto the sphere via `gnomonic_inverse`
 /// (Snyder 1987, §22), aggregated from published Voronoi cells with an area-weighted
 /// geodesic Gaussian kernel (`sigma = SITE_CLIMATOLOGY_GRID_SIGMA_SPACINGS * climate_spacing_m`),
-/// and its wind vectors are projected onto that node's local geographic `[east, north]` basis.
+/// and its wind and ocean-current vectors are projected onto that node's local
+/// geographic `[east, north]` basis.
 ///
 /// # Arguments
 ///
@@ -699,7 +812,7 @@ fn cells_within_angle(
 ///
 /// # Returns
 ///
-/// A V3 [`SiteClimatology`] containing both the V2 region summary and `spatial_grid = Some(...)`.
+/// A V4 [`SiteClimatology`] containing both the region summary and `spatial_grid = Some(...)`.
 ///
 /// # Errors
 ///
@@ -780,29 +893,57 @@ pub fn sample_site_climatology_grid(
                 *w *= inv_total_w;
             }
 
+            let albedos = fields.surface_albedo();
             let mut elev = 0.0_f64;
             let mut land = 0.0_f64;
+            let mut ocean_w_sum = 0.0_f64;
+            let mut surface_albedo = 0.0_f64;
             for &(idx, norm) in &weighted_cells {
                 elev += norm * f64::from(inputs.elevation_m[idx]);
-                if inputs.kind(CellId::from_raw(idx as u32)) == SurfaceWaterKind::DryLand {
-                    land += norm;
+                surface_albedo += norm * f64::from(albedos[idx]);
+                match inputs.kind(CellId::from_raw(idx as u32)) {
+                    SurfaceWaterKind::DryLand => land += norm,
+                    SurfaceWaterKind::Ocean => ocean_w_sum += norm,
+                    SurfaceWaterKind::Lake => {}
                 }
             }
+            let has_ocean_node = ocean_w_sum > 0.0;
+            let inv_ocean_w = if has_ocean_node {
+                1.0 / ocean_w_sum
+            } else {
+                0.0
+            };
 
-            let months = (0..CLIMATE_MONTH_COUNT)
+            let months: Vec<SiteClimatologyGridMonth> = (0..CLIMATE_MONTH_COUNT)
                 .map(|month| {
                     let mut temp = 0.0_f64;
                     let mut precip = 0.0_f64;
+                    let mut evap = 0.0_f64;
+                    let mut pet = 0.0_f64;
+                    let mut asr_sum = 0.0_f64;
+                    let mut olr_sum = 0.0_f64;
                     let mut rh_sum = 0.0_f64;
                     let mut near = [0.0_f64; 2];
                     let mut upper = [0.0_f64; 2];
+                    let mut sst_sum = 0.0_f64;
+                    let mut ocean_current = [0.0_f64; 2];
 
                     for &(idx, norm) in &weighted_cells {
                         let t = f64::from(fields.monthly_air_temperature_c().values()[idx][month]);
                         let q = f64::from(fields.monthly_specific_humidity().values()[idx][month]);
+                        let asr = f64::from(
+                            fields.monthly_absorbed_shortwave_w_m2().values()[idx][month],
+                        );
+                        let olr =
+                            f64::from(fields.monthly_outgoing_longwave_w_m2().values()[idx][month]);
                         temp += norm * t;
                         precip += norm
                             * f64::from(fields.monthly_precipitation_mm_day().values()[idx][month]);
+                        evap += norm
+                            * f64::from(fields.monthly_evaporation_mm_day().values()[idx][month]);
+                        pet += norm * priestley_taylor_pet_mm_day(t, asr);
+                        asr_sum += norm * asr;
+                        olr_sum += norm * olr;
                         rh_sum += norm * cell_relative_humidity(t, q);
 
                         let [ne, nn] = project_onto_basis(
@@ -818,6 +959,22 @@ pub fn sample_site_climatology_grid(
                             upper[0] += norm * ue;
                             upper[1] += norm * un;
                         }
+                        if has_ocean_node
+                            && inputs.kind(CellId::from_raw(idx as u32)) == SurfaceWaterKind::Ocean
+                        {
+                            let ow = norm * inv_ocean_w;
+                            sst_sum += ow
+                                * f64::from(
+                                    fields.monthly_sea_surface_temperature_c().values()[idx][month],
+                                );
+                            let [ce, cn] = project_onto_basis(
+                                fields.surface_ocean_current_m_s().values()[idx][month],
+                                east,
+                                north,
+                            );
+                            ocean_current[0] += ow * ce;
+                            ocean_current[1] += ow * cn;
+                        }
                     }
 
                     let steering = fields.upper_wind_m_s().map(|_| upper);
@@ -826,15 +983,35 @@ pub fn sample_site_climatology_grid(
                         month: (month + 1) as u8,
                         air_temperature_c: temp,
                         precipitation_mm_day: precip,
+                        evaporation_mm_day: evap,
+                        potential_evapotranspiration_mm_day: pet,
+                        absorbed_shortwave_w_m2: asr_sum,
+                        outgoing_longwave_w_m2: olr_sum,
                         relative_humidity: rh_sum,
                         near_surface_wind_en_m_s: near,
                         steering_wind_en_m_s: steering,
                         steering_flow_toward_bearing_deg: toward_bearing_deg(
                             steering.unwrap_or(near),
                         ),
+                        sea_surface_temperature_c: has_ocean_node.then_some(sst_sum),
+                        surface_ocean_current_en_m_s: has_ocean_node.then_some(ocean_current),
                     }
                 })
                 .collect();
+
+            let node_temp_c: [f64; CLIMATE_MONTH_COUNT] =
+                std::array::from_fn(|m| months[m].air_temperature_c);
+            let node_precip_mm_day: [f64; CLIMATE_MONTH_COUNT] =
+                std::array::from_fn(|m| months[m].precipitation_mm_day);
+            let climate_summary = derive_climate_summary(
+                lat_rad,
+                land,
+                ocean_w_sum,
+                &node_temp_c,
+                &node_precip_mm_day,
+                months[0].near_surface_wind_en_m_s,
+                months[6].near_surface_wind_en_m_s,
+            );
 
             nodes.push(SiteClimatologyGridNode {
                 ix: ix as u32,
@@ -845,6 +1022,9 @@ pub fn sample_site_climatology_grid(
                 lon_deg: lon_rad.to_degrees(),
                 elevation_m: elev,
                 land_fraction: land,
+                ocean_fraction: ocean_w_sum,
+                surface_albedo,
+                climate_summary,
                 months,
             });
         }

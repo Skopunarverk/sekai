@@ -15,13 +15,14 @@ use sekai::generators::natural::{
 };
 use sekai::generators::spatial::GeodesicVoronoiBuilder;
 use sekai::world::natural::{
-    expected_global_circulation_dense_state_bytes, saturation_specific_humidity_kg_kg,
-    site_climatology_fingerprint, ClimateBudgetReport, ClimateCapabilitySet, ClimateCheckpoint,
-    ClimateLayerLayout, ClimateModelProfile, ClimateQuantizationId, ClimateRemapReport,
-    ClimateSolveReport, GlobalCirculationFields, GlobalCirculationSnapshot, MonthlyScalarField,
-    MonthlyVector3Field, NaturalQualityProfile, ProductionIntegratorId, SiteAvailability,
-    SiteCapabilityId, SiteClimatology, SiteClimatologyError, SiteClimatologySource, SiteRegion,
-    SiteSubstitute, SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
+    expected_global_circulation_dense_state_bytes, priestley_taylor_pet_mm_day,
+    saturation_specific_humidity_kg_kg, site_climatology_fingerprint, ClimateBudgetReport,
+    ClimateCapabilitySet, ClimateCheckpoint, ClimateLayerLayout, ClimateModelProfile,
+    ClimateQuantizationId, ClimateRemapReport, ClimateSolveReport, GlobalCirculationFields,
+    GlobalCirculationSnapshot, MonthlyScalarField, MonthlyVector3Field, NaturalQualityProfile,
+    ProductionIntegratorId, SiteAvailability, SiteCapabilityId, SiteCapabilityReason,
+    SiteClimatology, SiteClimatologyError, SiteClimatologySource, SiteRegion, SiteSubstitute,
+    SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
     ANCHOR_RECOMMENDATION_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
     GLOBAL_CIRCULATION_SCHEMA_V2, SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION,
     SITE_CLIMATOLOGY_SCHEMA_VERSION, WET_DAY_THRESHOLD_MM,
@@ -282,9 +283,21 @@ fn c2_export_samples_area_weighted_anchor_projected_climate() {
     assert!(region.cell_count >= 2, "{}", region.cell_count);
 
     let latitude = region.anchor_lat_deg.to_radians();
+    assert!((region.surface_albedo - 0.1).abs() < 1.0e-6);
+    assert_eq!(site.climate_summary.koppen_geiger_key, "cf");
+    assert!(site.climate_summary.potential_vegetation_key.is_some());
+    assert!(!site.climate_summary.potential_vegetation_extrapolated);
+    assert!(site.climate_summary.monsoon_wind_reversal_m_s < 1.0e-12);
+    let expected_pet = priestley_taylor_pet_mm_day(12.0, 240.0);
     for month in &site.months {
         assert!((month.air_temperature_c - 12.0).abs() < 1.0e-9);
         assert!((month.precipitation_mm_day - 2.0).abs() < 1.0e-9);
+        assert!(month.evaporation_mm_day.abs() < 1.0e-9);
+        assert!((month.potential_evapotranspiration_mm_day - expected_pet).abs() < 1.0e-9);
+        assert!((month.absorbed_shortwave_w_m2 - 240.0).abs() < 1.0e-9);
+        assert!((month.outgoing_longwave_w_m2 - 240.0).abs() < 1.0e-9);
+        assert!(month.sea_surface_temperature_c.is_none());
+        assert!(month.surface_ocean_current_en_m_s.is_none());
         let expected_rh = f64::from(0.008_f32) / saturation_specific_humidity_kg_kg(12.0);
         assert!((month.relative_humidity - expected_rh).abs() < 1.0e-9);
         // Neighbouring cells' bases rotate slightly; the projection stays
@@ -315,6 +328,19 @@ fn c2_export_samples_area_weighted_anchor_projected_climate() {
     assert_eq!(
         site.availability(SiteCapabilityId::SteeringWind),
         SiteAvailability::Available
+    );
+    let coastal = site
+        .capabilities
+        .iter()
+        .find(|status| status.id == SiteCapabilityId::CoastalOcean)
+        .unwrap();
+    assert_eq!(
+        coastal.availability,
+        SiteAvailability::EvaluatedNotApplicable
+    );
+    assert_eq!(
+        coastal.reason,
+        Some(SiteCapabilityReason::NoOceanInFootprint)
     );
 
     let again = export(ClimateModelProfile::C2LayeredV1);
@@ -595,6 +621,236 @@ fn spatial_grid_export_preserves_uniform_tracks_gradient_and_rejects_bad_dims() 
             "expected drier eastward: {we_precips:?}"
         );
     }
+}
+
+/// 契约（V4 修订 R4）：验证蒸散、Priestley–Taylor PET、ASR/OLR、静态反照率、
+/// 仅海洋格加权的沿海 SST 与表层洋流（绝不被陆地假值污染）、季风反转 `|u_Jul - u_Jan|`，
+/// 以及内陆 / 沿海 / 纯海洋三种场景下的柯本与潜在植被带摘要（单站点与空间网格同源）。
+#[test]
+fn v4_export_captures_energy_coastal_ocean_monsoon_and_biome_summaries() {
+    let surface = surface();
+    let water = surface_water(surface);
+    let elevation = elevation(surface);
+    let count = surface.cells().len();
+
+    // 1 月东风 (+4, 0)，7 月西风 (-6, 0) → 季风反转幅度精确为 10 m/s。
+    let near_wind = MonthlyVector3Field::from_values(
+        surface
+            .cells()
+            .iter()
+            .map(|cell| {
+                let (east, _north) = canonical_east_north_basis(cell.centroid);
+                std::array::from_fn(|m| {
+                    let u_e = if m == 6 { -6.0 } else { 4.0 };
+                    std::array::from_fn(|axis| (u_e * east[axis]) as f32)
+                })
+            })
+            .collect(),
+    )
+    .unwrap();
+    let upper_wind = local_vectors(surface, [2.0, 1.0]);
+    let shear = exact_shear(&upper_wind, &near_wind);
+
+    // 海洋格 SST = 22°C、洋流 [0.5, 0]；陆地格填合法区间内截然不同的 -2°C 与 [3, 3] 以证伪非海洋掩码泄漏。
+    let mut sst_vals = Vec::with_capacity(count);
+    let mut curr_vals = Vec::with_capacity(count);
+    for (idx, cell) in surface.cells().iter().enumerate() {
+        let (east, north) = canonical_east_north_basis(cell.centroid);
+        if water.get(idx) == Some(SurfaceWaterKind::Ocean) {
+            sst_vals.push([22.0_f32; 12]);
+            let vec = std::array::from_fn(|axis| (0.5 * east[axis]) as f32);
+            curr_vals.push([vec; 12]);
+        } else {
+            sst_vals.push([-2.0_f32; 12]);
+            let vec = std::array::from_fn(|axis| (3.0 * east[axis] + 3.0 * north[axis]) as f32);
+            curr_vals.push([vec; 12]);
+        }
+    }
+
+    let fields = GlobalCirculationFields::new_c2(
+        near_wind,
+        upper_wind,
+        shear,
+        MonthlyVector3Field::from_values(curr_vals).unwrap(),
+        scalar(count, 26.0),
+        MonthlyScalarField::from_values(sst_vals).unwrap(),
+        vec![0.22; count],
+        scalar(count, 280.0),
+        scalar(count, 255.0),
+        scalar(count, 10.0),
+        scalar(count, 900.0),
+        scalar(count, 0.016),
+        scalar(count, 1.8),
+        scalar(count, 8.0),
+        scalar(count, 0.5),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 0.0),
+        scalar(count, 4.0),
+    )
+    .unwrap();
+    let checkpoint = ClimateCheckpoint::new(
+        NaturalQualityProfile::Draft,
+        ClimateModelProfile::C2LayeredV1,
+        ProductionIntegratorId::SplitExplicitRk3V1,
+        *CubedSphereGrid::new(FACE_RESOLUTION, surface.radius().get())
+            .unwrap()
+            .fingerprint(),
+        [2; 32],
+        global_circulation_model_fingerprint(ClimateModelProfile::C2LayeredV1),
+        [3; 32],
+        ClimateQuantizationId::DeterministicF64V1,
+        24,
+        fields.fingerprint(),
+    )
+    .unwrap();
+    let climate = GlobalCirculationSnapshot::new(
+        GLOBAL_CIRCULATION_SCHEMA_V2,
+        SurfaceRef::for_spherical(surface),
+        ClimateLayerLayout::for_profile(ClimateModelProfile::C2LayeredV1),
+        ProductionIntegratorId::SplitExplicitRk3V1,
+        ClimateCapabilitySet::for_profile(ClimateModelProfile::C2LayeredV1),
+        checkpoint,
+        ClimateSolveReport::new(
+            2,
+            24,
+            192,
+            0,
+            1.0,
+            1.0e-5,
+            0.41,
+            expected_global_circulation_dense_state_bytes(
+                NaturalQualityProfile::Draft,
+                ClimateModelProfile::C2LayeredV1,
+                count as u32,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        ClimateBudgetReport::new(1.0e-10, 2.0e-10, 3.0e-10, 4.0e-9, 5.0e-10).unwrap(),
+        ClimateRemapReport::new(1.0e-13, 2.0e-13, 3.0e-13, 4.0e-13, 5.0e-8, 100, 100).unwrap(),
+        fields,
+    )
+    .unwrap();
+    let inputs = SiteClimatologyInputs {
+        surface,
+        climate: &climate,
+        surface_water: &water,
+        elevation_m: &elevation,
+        climate_face_resolution: FACE_RESOLUTION,
+    };
+    let expected_pet = priestley_taylor_pet_mm_day(26.0, 280.0);
+
+    // A. 20°S 海岸线锚点：足迹同时跨干陆与海洋。
+    let coastal_target = sekai::world::spatial::UnitVector3::new(
+        (-20.0_f64).to_radians().cos(),
+        0.0,
+        (-20.0_f64).to_radians().sin(),
+    )
+    .unwrap();
+    let coastal_anchor = surface
+        .cells()
+        .iter()
+        .min_by(|a, b| {
+            central_angle(a.centroid, coastal_target)
+                .total_cmp(&central_angle(b.centroid, coastal_target))
+        })
+        .unwrap()
+        .id;
+    let coastal_region = SiteRegion::new(coastal_anchor, 0.0, 60.0, 8_192.0).unwrap();
+    let coastal_grid =
+        sample_site_climatology_grid(&inputs, &coastal_region, source(), 3, 3).unwrap();
+
+    assert_eq!(coastal_grid.schema_version, SITE_CLIMATOLOGY_SCHEMA_VERSION);
+    assert_eq!(
+        coastal_grid.availability(SiteCapabilityId::CoastalOcean),
+        SiteAvailability::Available
+    );
+    assert!((coastal_grid.region.surface_albedo - 0.22).abs() < 1.0e-6);
+    assert_eq!(coastal_grid.climate_summary.koppen_geiger_key, "af");
+    assert_eq!(
+        coastal_grid.climate_summary.potential_vegetation_key,
+        Some("tropical_rain_forest")
+    );
+    assert!(
+        !coastal_grid
+            .climate_summary
+            .potential_vegetation_extrapolated
+    );
+    assert!(
+        (coastal_grid.climate_summary.monsoon_wind_reversal_m_s - 10.0).abs() < 0.2,
+        "reversal={}",
+        coastal_grid.climate_summary.monsoon_wind_reversal_m_s
+    );
+    for month in &coastal_grid.months {
+        assert!((month.evaporation_mm_day - 1.8).abs() < 1.0e-5);
+        assert!((month.potential_evapotranspiration_mm_day - expected_pet).abs() < 1.0e-6);
+        assert!((month.absorbed_shortwave_w_m2 - 280.0).abs() < 1.0e-5);
+        assert!((month.outgoing_longwave_w_m2 - 255.0).abs() < 1.0e-5);
+        // 严格仅海洋格加权：绝不被陆地格的 -50°C 与 [9, 9] m/s 污染。
+        assert!(
+            (month.sea_surface_temperature_c.unwrap() - 22.0).abs() < 1.0e-5,
+            "coastal SST leaked land value: {:?}",
+            month.sea_surface_temperature_c
+        );
+        let curr = month.surface_ocean_current_en_m_s.unwrap();
+        assert!(
+            (curr[0] - 0.5).abs() < 0.05 && curr[1].abs() < 0.05,
+            "coastal current leaked land value: {curr:?}"
+        );
+    }
+
+    // 跨海岸 3x3 空间网格：北排 (iz=0) 纯陆地无海洋，南排 (iz=2) 含海洋格并保持准确 SST。
+    let grid = coastal_grid.spatial_grid.as_ref().unwrap();
+    let north_node = &grid.nodes[1]; // ix=1, iz=0
+    let south_node = &grid.nodes[2 * 3 + 1]; // ix=1, iz=2
+    assert!((north_node.surface_albedo - 0.22).abs() < 1.0e-6);
+    assert!((south_node.surface_albedo - 0.22).abs() < 1.0e-6);
+    assert!(
+        north_node.ocean_fraction < south_node.ocean_fraction,
+        "expected more ocean southward: north={} south={}",
+        north_node.ocean_fraction,
+        south_node.ocean_fraction
+    );
+    assert!(south_node.ocean_fraction > 0.5);
+    for month in &south_node.months {
+        assert!((month.evaporation_mm_day - 1.8).abs() < 1.0e-5);
+        assert!((month.potential_evapotranspiration_mm_day - expected_pet).abs() < 1.0e-6);
+        assert!((month.absorbed_shortwave_w_m2 - 280.0).abs() < 1.0e-5);
+        assert!((month.outgoing_longwave_w_m2 - 255.0).abs() < 1.0e-5);
+        assert!((month.sea_surface_temperature_c.unwrap() - 22.0).abs() < 1.0e-5);
+        let curr = month.surface_ocean_current_en_m_s.unwrap();
+        assert!((curr[0] - 0.5).abs() < 0.05 && curr[1].abs() < 0.05);
+    }
+
+    // B. 60°S 纯海洋锚点：柯本为 ocean，潜在陆地植被为 None。
+    let ocean_target = sekai::world::spatial::UnitVector3::new(
+        (-60.0_f64).to_radians().cos(),
+        0.0,
+        (-60.0_f64).to_radians().sin(),
+    )
+    .unwrap();
+    let ocean_anchor = surface
+        .cells()
+        .iter()
+        .min_by(|a, b| {
+            central_angle(a.centroid, ocean_target)
+                .total_cmp(&central_angle(b.centroid, ocean_target))
+        })
+        .unwrap()
+        .id;
+    let ocean_region = SiteRegion::new(ocean_anchor, 0.0, 1.0, 8_192.0).unwrap();
+    let ocean_site = sample_site_climatology(&inputs, &ocean_region, source()).unwrap();
+    assert_eq!(ocean_site.region.land_fraction, 0.0);
+    assert_eq!(ocean_site.climate_summary.koppen_geiger_key, "ocean");
+    assert_eq!(ocean_site.climate_summary.potential_vegetation_key, None);
+    assert!(!ocean_site.climate_summary.potential_vegetation_extrapolated);
+    assert_eq!(
+        ocean_site.availability(SiteCapabilityId::CoastalOcean),
+        SiteAvailability::Available
+    );
+    assert!((ocean_site.months[0].sea_surface_temperature_c.unwrap() - 22.0).abs() < 1.0e-5);
 }
 
 mod support;

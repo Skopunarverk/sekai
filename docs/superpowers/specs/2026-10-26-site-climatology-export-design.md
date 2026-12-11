@@ -563,3 +563,38 @@ sekai 重新生成导致下列任一身份变化时，必须重新导出；Voxim
   2. 打开「站点气候」面板，在地图选点或点「推荐锚点 → 使用」，默认处于「V2 单站点」，确认导出指纹与 12 个月表格正常。
   3. 切换导出格式为「V3 空间网格」，调整 `nx`、`nz`（如 `5×5`），确认面板展示节点数、核宽与温/降水范围，且当请求区域小于气候格距时显示平滑插值提示，导出指纹随模式与维数变化。
   4. 点击「导出」，确认写入 JSON 中 `schema_version` 为 `3`、包含 `spatial_grid.nodes`，且在单层诊断气候下各节点月项的 `steering_wind_en_m_s` 为 `null`。
+
+## 15. 修订 R4：V4 二期物理、沿海海洋与生态气候摘要导出（2026-12-06）
+
+面向 Voxim 二期多气候带天气模型（NHMM）与大区域空间气候消费需求，本修订将 `SiteClimatology` 单站点与空间网格导出统一升版至 `schema_version = 4`（`SITE_CLIMATOLOGY_SCHEMA_VERSION = 4`、`SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION = 4`；单站点仍省略 `spatial_grid` 键，所有既有字段名与单位完全保持向后兼容），在顶层足迹与每个空间网格节点上以同一 SSOT 算法补齐物理辐射、蒸散、沿海海洋与生态/季风摘要。
+
+### 15.1 新增导出字段与每项承重技术出处
+
+- **地表蒸散、TOA 辐射收支与静态反照率**（单站点 `SiteRegionSummary` / `SiteClimatologyMonth` 与空间网格 `SiteClimatologyGridNode` / `SiteClimatologyGridMonth`）：
+  - `evaporation_mm_day`、`absorbed_shortwave_w_m2`、`outgoing_longwave_w_m2`、`surface_albedo` 直接对已发布 `GlobalCirculationFields` 对应字段按足迹面积权重（单站点）或测地高斯核权重（网格节点）聚合，不引入第二真值或事后修形。
+- **潜在蒸散 PET (`potential_evapotranspiration_mm_day`)**：
+  - 复用 `src/world/natural/global_circulation.rs` 唯一生产算子 `priestley_taylor_pet_mm_day(air_temperature_c, absorbed_shortwave_w_m2)`（Priestley & Taylor 1972, *Mon. Wea. Rev.* 100, 81–92；饱和水汽压斜率 Bolton 1980；地表净辐射分配 Wild et al. 2015），逐格求值后按面积/高斯核加权平均（方法标识 `priestley_taylor_1972_wild_2015_surface_net_rad_cell_mean_v1`）。
+- **沿海海表温度与表层洋流 (`sea_surface_temperature_c`、`surface_ocean_current_en_m_s`、`ocean_fraction`)**：
+  - 严格限定**仅对 `SurfaceWaterKind::Ocean` 海洋格**按海洋子权重归一化聚合（方法标识 `ocean_cells_only_weighted_mean_v1`），避免陆地格的占位温度或零洋流稀释、污染沿海读数；
+  - 纯内陆足迹或核支持内无海洋格的网格节点显式输出 `null`，同时在 `capabilities` 中新增 `coastal_ocean` 条目（有海洋格时为 `available`，纯内陆时为 `evaluated_not_applicable` 并附原因 `no_ocean_in_footprint`）。
+- **生态与季风气候摘要 (`SiteClimateSummary`)**（同时发布于顶层 `climate_summary` 与每个 `spatial_grid.nodes[i].climate_summary`）：
+  - `koppen_geiger_key`：复用 `src/world/natural/biome.rs` SSOT `classify_koppen_peel_2007` 与 `koppen_key`（Peel, Finlayson & McMahon 2007, *Hydrol. Earth Syst. Sci.* 11, 1633–1644, Table 1；方法标识 `peel_finlayson_mcmahon_2007_table1_v1`），纯海洋输出 `"ocean"`；
+  - `potential_vegetation_key` / `potential_vegetation_extrapolated`：复用 `biome.rs` SSOT `classify_potential_vegetation`（Whittaker 1975 / Ricklefs 2008 / Navarro et al. 2025；方法标识 `whittaker_ricklefs_navarro_2025_v1`），无干陆地（`land_fraction == 0`）时输出 `null`；
+  - `monsoon_wind_reversal_m_s`：采用与 `circulation_monsoon_reversal_m_s` 同源的 7 月减 1 月近地面风矢量模长 `|u_Jul - u_Jan|`（m/s，方法标识 `near_surface_wind_jul_minus_jan_norm_v1`）。
+
+### 15.2 UI 接入与用户验收步骤
+
+- 入口：`src/app/site_climatology.rs`（全部文案与分类名复用 `src/ui/field/localization.rs` SSOT，不另写中文对照表）。
+- 面板变化：
+  - 导出格式切换标明「V4 单站点 / V4 空间网格」；
+  - 区域摘要新增静态反照率、柯本气候带、潜在植被带、季风反转幅度、年均蒸发/PET、年均 ASR/OLR，以及沿海足迹时的沿海年均 SST/表层洋流均速；
+  - 能力降级提示显式区分「不适用」（如内陆足迹的沿海海洋能力）与「不可得」；
+  - 12 月份表格提供「基础气象与风场 / 蒸散·辐射·沿海」双页签切换；V4 空间网格摘要额外展示覆盖柯本气候类数与沿海节点数。
+- 用户验证步骤：
+  1. `cargo run --release --bin sekai`，生成默认 Civ Atlas 世界。
+  2. 打开左侧「站点气候」面板，先点「推荐锚点 → 使用」（内陆锚点）：
+     - 核对摘要中出现反照率、柯本气候、潜在植被带、季风反转、年均蒸发/PET、ASR/OLR；
+     - 核对能力列表显示「沿海海表温度与洋流：不适用（足迹内无海洋格）」；
+     - 切至「蒸散·辐射·沿海」页签，确认 12 个月蒸发、PET、ASR、OLR 有物理数值，沿海 SST 与洋流显示 `—`。
+  3. 在地图上点选一个海岸单元并点「以选中单元为锚点」，确认摘要出现「沿海年均 SST / 表层洋流均速」，且「蒸散·辐射·沿海」页签显示 12 个月沿海 SST 与洋流速率。
+  4. 切换为「V4 空间网格」并点击「导出」，确认写入 JSON 中 `schema_version` 为 `4`，顶层与 `spatial_grid.nodes[*]` 均包含 `climate_summary`、`surface_albedo` 及各月蒸散/PET/ASR/OLR/沿海字段。

@@ -32,6 +32,15 @@ const KOPPEN_KEYS: [&str; 15] = [
     "ocean", "af", "am", "aw", "bwh", "bwk", "bs", "cs", "cw", "cf", "ds", "dw", "df", "et", "ef",
 ];
 
+/// Canonical string key for a Peel, Finlayson & McMahon (2007) Köppen–Geiger
+/// category (`0` = `"ocean"`, `1..=14` = `"af"`..`"ef"`).
+pub(crate) fn koppen_key(category: u32) -> &'static str {
+    KOPPEN_KEYS
+        .get(category as usize)
+        .copied()
+        .expect("validated Köppen–Geiger category index")
+}
+
 /// Category labels for Peel, Finlayson & McMahon (2007) Köppen–Geiger climate
 /// classes (0 = ocean, 1..=14 = Af..EF).
 pub(super) fn koppen_category_labels() -> BTreeMap<u32, String> {
@@ -252,6 +261,17 @@ pub(crate) fn classify_whittaker_lut(temp_c: f32, precip_mm: f32) -> u32 {
     let index = rain * WHITTAKER_LUT_SIZE + temp;
     let word = whittaker_lut_packed()[index / 16][index / 4 % 4] as u32;
     (word >> (4 * (index % 4))) & 15
+}
+
+/// Classifies annual mean air temperature (°C) and annual precipitation (mm/yr)
+/// into Whittaker–Ricklefs potential dry-land vegetation (Navarro et al. 2025),
+/// returning `(biome_key, extrapolated)`.
+pub(crate) fn classify_potential_vegetation(
+    annual_mean_temp_c: f64,
+    annual_precip_mm: f64,
+) -> (&'static str, bool) {
+    let (id, extrapolated) = classify_whittaker(annual_mean_temp_c, annual_precip_mm);
+    (POLYGONS[id as usize].key, extrapolated)
 }
 
 /// One candidate per source cell; only a dry fine-bed sample realizes the candidate.

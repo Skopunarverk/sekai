@@ -193,8 +193,8 @@ pub(crate) const SITE_HEADING_LABEL: &str = "朝向（+X 自东顺时针，°）
 pub(crate) const SITE_SCALE_LABEL: &str = "尺度（行星米 / 游戏米）";
 pub(crate) const SITE_HALF_EXTENT_LABEL: &str = "游戏世界半边长（m）";
 pub(crate) const SITE_EXPORT_MODE_LABEL: &str = "导出格式";
-pub(crate) const SITE_EXPORT_MODE_SINGLE_LABEL: &str = "V2 单站点";
-pub(crate) const SITE_EXPORT_MODE_GRID_LABEL: &str = "V3 空间网格";
+pub(crate) const SITE_EXPORT_MODE_SINGLE_LABEL: &str = "V4 单站点";
+pub(crate) const SITE_EXPORT_MODE_GRID_LABEL: &str = "V4 空间网格";
 pub(crate) const SITE_GRID_NX_LABEL: &str = "网格东西节点数（nx）";
 pub(crate) const SITE_GRID_NZ_LABEL: &str = "网格南北节点数（nz）";
 pub(crate) const SITE_GRID_SUBGRID_HINT: &str =
@@ -208,6 +208,9 @@ pub(crate) const SITE_NO_ANCHOR_HINT: &str = "在地图或球体上点击一个�
 pub(crate) const SITE_FORMATION_ONLY_HINT: &str = "该来源尚未提供当前 C2 站点气候";
 pub(crate) const SITE_NO_CANDIDATE_HINT: &str = "没有满足全部条件的锚点";
 pub(crate) const SITE_UNAVAILABLE_LABEL: &str = "不可得";
+pub(crate) const SITE_NOT_APPLICABLE_LABEL: &str = "不适用";
+pub(crate) const SITE_MONTH_TAB_METEO_LABEL: &str = "基础气象与风场";
+pub(crate) const SITE_MONTH_TAB_ENERGY_LABEL: &str = "蒸散·辐射·沿海";
 pub(crate) const SITE_MONTH_COLUMNS: [&str; 9] = [
     "月",
     "气温 °C",
@@ -218,6 +221,15 @@ pub(crate) const SITE_MONTH_COLUMNS: [&str; 9] = [
     "去向 °",
     "Eady /日",
     "湿日比例",
+];
+pub(crate) const SITE_ENERGY_MONTH_COLUMNS: [&str; 7] = [
+    "月",
+    "蒸发 mm/日",
+    "PET mm/日",
+    "ASR W/m²",
+    "OLR W/m²",
+    "沿海 SST °C",
+    "洋流 m/s",
 ];
 
 /// Product label of an exported site-climatology capability.
@@ -236,6 +248,7 @@ pub(crate) const fn site_capability_label(
         Id::WindVariability => "风速分布与风向稳定度",
         Id::CloudCover => "云量",
         Id::TropicalCycloneClimatology => "热带气旋气候学",
+        Id::CoastalOcean => "沿海海表温度与洋流",
     }
 }
 
@@ -252,6 +265,7 @@ pub(crate) const fn site_capability_reason_label(
         Reason::NoTransientStatistics => "P4 只发布月均矢量，没有瞬变方差",
         Reason::CloudsNotImplemented => "云与地表能量（P6）尚未实现",
         Reason::P4CapabilityUnavailable => "P4 能力清单标为不可得",
+        Reason::NoOceanInFootprint => "足迹内无海洋格",
     }
 }
 

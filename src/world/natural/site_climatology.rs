@@ -12,10 +12,12 @@ use crate::world::natural::{ClimateModelProfile, NaturalQualityProfile};
 use crate::world::CellId;
 
 /// The single-site export schema written by `sample_site_climatology`.
-pub const SITE_CLIMATOLOGY_SCHEMA_VERSION: u16 = 2;
+pub const SITE_CLIMATOLOGY_SCHEMA_VERSION: u16 = 4;
 
 /// The spatial-grid export schema written by `sample_site_climatology_grid`.
-pub const SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION: u16 = 3;
+/// Unified with [`SITE_CLIMATOLOGY_SCHEMA_VERSION`]; single-site exports omit
+/// `spatial_grid`, while spatial-grid exports populate it.
+pub const SITE_CLIMATOLOGY_GRID_SCHEMA_VERSION: u16 = SITE_CLIMATOLOGY_SCHEMA_VERSION;
 
 /// Minimum supported grid dimension per axis for spatial climate exports.
 /// Two nodes per axis are required so `min..=max` spans both endpoints without
@@ -203,6 +205,8 @@ pub struct SiteRegionSummary {
     pub land_fraction: f64,
     /// Area-weighted fraction of source cells classified as lakes.
     pub lake_fraction: f64,
+    /// Area-weighted mean static surface albedo in `[0, 1]`.
+    pub surface_albedo: f64,
     /// Elevation statistics of sampled cells.
     pub elevation_m: SiteElevationSummary,
 }
@@ -260,6 +264,7 @@ pub enum SiteCapabilityId {
     WindVariability,
     CloudCover,
     TropicalCycloneClimatology,
+    CoastalOcean,
 }
 
 /// Stable machine reasons for a non-available capability.
@@ -280,6 +285,8 @@ pub enum SiteCapabilityReason {
     CloudsNotImplemented,
     /// Recorded verbatim from the P4 capability inventory.
     P4CapabilityUnavailable,
+    /// Sampled footprint contains no published ocean cell.
+    NoOceanInFootprint,
 }
 
 /// Substitute source used in place of an unavailable capability.
@@ -298,6 +305,21 @@ pub struct SiteCapabilityStatus {
     pub substitute: Option<SiteSubstitute>,
 }
 
+/// Derived ecological and seasonal regime summary for a site footprint or grid node.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteClimateSummary {
+    /// Peel, Finlayson & McMahon (2007) Köppen–Geiger key (`"ocean"`, `"af"`..`"ef"`).
+    pub koppen_geiger_key: &'static str,
+    /// Whittaker–Ricklefs (Navarro et al. 2025) potential dry-land vegetation key;
+    /// `None` when the sampled footprint or node has zero dry-land fraction.
+    pub potential_vegetation_key: Option<&'static str>,
+    /// `true` when the Whittaker–Ricklefs lookup fell outside the source chart polygons
+    /// and snapped to the nearest biome; `false` when `potential_vegetation_key` is `None`.
+    pub potential_vegetation_extrapolated: bool,
+    /// Seasonal monsoon near-surface wind reversal magnitude `|u_Jul - u_Jan|`, m/s.
+    pub monsoon_wind_reversal_m_s: f64,
+}
+
 /// One month of sampled and derived climatology.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SiteClimatologyMonth {
@@ -306,6 +328,15 @@ pub struct SiteClimatologyMonth {
     pub air_temperature_c: f64,
     pub precipitation_mm_day: f64,
     pub orographic_precipitation_mm_day: f64,
+    /// Area-weighted mean surface evaporation rate, mm/day.
+    pub evaporation_mm_day: f64,
+    /// Area-weighted mean Priestley–Taylor (1972) equilibrium potential
+    /// evapotranspiration, mm/day.
+    pub potential_evapotranspiration_mm_day: f64,
+    /// Area-weighted mean absorbed shortwave radiation (TOA), W/m².
+    pub absorbed_shortwave_w_m2: f64,
+    /// Area-weighted mean outgoing longwave radiation (TOA), W/m².
+    pub outgoing_longwave_w_m2: f64,
     pub specific_humidity_kg_kg: f64,
     pub relative_humidity: f64,
     /// Near-surface wind `[east, north]` at the anchor, m/s.
@@ -319,6 +350,12 @@ pub struct SiteClimatologyMonth {
     pub steering_flow_toward_bearing_deg: f64,
     /// Maximum Eady growth rate, per day; null when unavailable.
     pub eady_growth_rate_per_day: Option<f64>,
+    /// Ocean-cells-only area-weighted mean sea-surface temperature, °C;
+    /// `None` when the footprint contains no ocean cell.
+    pub sea_surface_temperature_c: Option<f64>,
+    /// Ocean-cells-only area-weighted mean surface ocean current `[east, north]`
+    /// in the anchor basis, m/s; `None` when the footprint contains no ocean cell.
+    pub surface_ocean_current_en_m_s: Option<[f64; 2]>,
     /// Wet-day statistics; null while `wet_day_statistics` is unavailable.
     pub wet_day_fraction: Option<f64>,
     pub p_wet_given_dry: Option<f64>,
@@ -332,8 +369,13 @@ pub struct SiteMethods {
     pub aggregation: &'static str,
     pub wind_projection: &'static str,
     pub relative_humidity: &'static str,
+    pub potential_evapotranspiration: &'static str,
+    pub coastal_ocean: &'static str,
     pub steering_flow_bearing: &'static str,
     pub eady_growth_rate: &'static str,
+    pub koppen_geiger: &'static str,
+    pub potential_vegetation: &'static str,
+    pub monsoon_reversal: &'static str,
     pub wet_day_threshold: &'static str,
 }
 
@@ -346,6 +388,14 @@ pub struct SiteClimatologyGridMonth {
     pub air_temperature_c: f64,
     /// Kernel-weighted monthly mean precipitation rate, mm/day.
     pub precipitation_mm_day: f64,
+    /// Kernel-weighted monthly mean surface evaporation rate, mm/day.
+    pub evaporation_mm_day: f64,
+    /// Kernel-weighted monthly mean Priestley–Taylor (1972) equilibrium PET, mm/day.
+    pub potential_evapotranspiration_mm_day: f64,
+    /// Kernel-weighted monthly mean absorbed shortwave radiation (TOA), W/m².
+    pub absorbed_shortwave_w_m2: f64,
+    /// Kernel-weighted monthly mean outgoing longwave radiation (TOA), W/m².
+    pub outgoing_longwave_w_m2: f64,
     /// Kernel-weighted relative humidity in `[0, 1]` using the P4 Bolton saturation definition.
     pub relative_humidity: f64,
     /// Near-surface wind `[east, north]` projected onto the node's local geographic basis, m/s.
@@ -357,6 +407,12 @@ pub struct SiteClimatologyGridMonth {
     /// derived from `steering_wind_en_m_s` when available, or `near_surface_wind_en_m_s` when
     /// top-level `capabilities` reports `SteeringFlow` as `available_with_substitute`.
     pub steering_flow_toward_bearing_deg: f64,
+    /// Ocean-cells-only kernel-weighted mean sea-surface temperature, °C;
+    /// `None` when no ocean cell lies in the node's kernel support.
+    pub sea_surface_temperature_c: Option<f64>,
+    /// Ocean-cells-only kernel-weighted mean surface ocean current `[east, north]` in the
+    /// node's local geographic basis, m/s; `None` when no ocean cell lies in kernel support.
+    pub surface_ocean_current_en_m_s: Option<[f64; 2]>,
 }
 
 /// One node of the regular game-frame spatial climate grid.
@@ -378,6 +434,12 @@ pub struct SiteClimatologyGridNode {
     pub elevation_m: f64,
     /// Kernel-weighted dry-land fraction at this node in `[0, 1]`.
     pub land_fraction: f64,
+    /// Kernel-weighted ocean fraction at this node in `[0, 1]`.
+    pub ocean_fraction: f64,
+    /// Kernel-weighted mean static surface albedo at this node in `[0, 1]`.
+    pub surface_albedo: f64,
+    /// Ecological and seasonal climate regime summary for this node.
+    pub climate_summary: SiteClimateSummary,
     /// Twelve monthly climate entries for this node.
     pub months: Vec<SiteClimatologyGridMonth>,
 }
@@ -420,6 +482,7 @@ pub struct SiteClimatology {
     pub source: SiteClimatologySource,
     pub region: SiteRegionSummary,
     pub anchor_assessment: AnchorAssessment,
+    pub climate_summary: SiteClimateSummary,
     pub wet_day_threshold_mm: f64,
     pub capabilities: Vec<SiteCapabilityStatus>,
     pub months: Vec<SiteClimatologyMonth>,
