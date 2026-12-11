@@ -77,7 +77,8 @@ pub(crate) use palette::{
     mineral_backdrop_land_linear, mineral_backdrop_ocean_linear, mineral_category_rgb,
     mineral_category_shape, mineral_grade_marker_scale, mineral_province_swatch_linear,
     place_label_colors, sample_mineral_species_heatmap_linear, sample_mineral_species_heatmap_srgb,
-    terrain_water_color, MineralMarkerShape, ELEVATION_CONTOUR_LEVELS_M, ELEVATION_CONTOUR_LINEAR,
+    terrain_water_color, MineralMarkerShape, BASE_MAP_LAKE_LINEAR, BASE_MAP_LAND_LINEAR,
+    BASE_MAP_OCEAN_LINEAR, ELEVATION_CONTOUR_LEVELS_M, ELEVATION_CONTOUR_LINEAR,
     ELEVATION_CONTOUR_WIDTH_PX, FRONTIER_BORDER_LINEAR, FROST_ISOLINE_LINEAR,
     FROST_ISOLINE_WIDTH_PX, MINERAL_BACKDROP_HEATMAP_ALPHA, MINERAL_BACKDROP_LAKE_LINEAR,
     MINERAL_BACKDROP_MARKERS_ALPHA, MINERAL_DISPLAY_MIN_SUITABILITY, MINERAL_LABEL_FG_RGBA,
@@ -115,8 +116,8 @@ pub(crate) use spherical_mesh::{
 pub use spherical_mesh::{
     project_amplified_map, project_unit_direction, river_width_vectors, AmplifiedMapVertex,
     AmplifiedSurfaceMesh, GlobeVertex, PreparedGlobeMesh, PreparedProjectedMap,
-    ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment, RiverWidthVectors,
-    SphericalMeshBudgets, SphericalMeshError,
+    ProjectedAmplifiedMap, ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment,
+    RiverWidthVectors, SphericalMeshBudgets, SphericalMeshError,
 };
 pub use spherical_picking::{
     intersect_unit_sphere, RayError, RaySphereHit, SphericalEntityLocator, SphericalPickingError,

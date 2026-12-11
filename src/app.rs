@@ -65,14 +65,15 @@ use crate::{
             P4_WATER_FLUX_UNIT,
         },
         spherical::{
-            apply_spherical_canvas_action, derived_pick_rows,
+            apply_spherical_canvas_action, derived_pick_rows, format_bottom_hover_summary,
             interact_spherical_canvas_with_minerals, paint_mineral_deposits,
             paint_resource_trade_overlay, paint_spherical_attribution_badge,
-            paint_spherical_canvas_legend, paint_spherical_graticule, paint_spherical_place_labels,
+            paint_spherical_canvas_legend, paint_spherical_graticule,
+            paint_spherical_pinned_marker, paint_spherical_place_labels,
             queue_spherical_canvas_callback, show_resource_trade_inspector_section,
             show_spherical_controls, show_spherical_derived_pick, show_spherical_hover_panel,
-            show_spherical_inspector, SphericalCanvasAction, SphericalCanvasState,
-            SphericalDerivedPick, SphericalInspectorCache,
+            show_spherical_inspector, HoverPanelOutcome, SphericalCanvasAction,
+            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -461,9 +462,8 @@ struct DetailPoll {
 /// UI thread only rebases and uploads.
 struct AmplifiedDetailPayload {
     mesh: crate::view::AmplifiedSurfaceMesh,
-    map_vertices: Vec<crate::view::AmplifiedMapVertex>,
-    map_indices: Vec<u32>,
-    /// The map projection used to build `map_vertices`; verified on install so
+    map_projected: crate::view::ProjectedAmplifiedMap,
+    /// The map projection used to build `map_projected`; verified on install so
     /// a concurrent projection switch never overwrites the screen with stale vertices.
     projection: crate::view::SphericalProjection,
     rivers: Vec<crate::view::RiverPolylineSegment>,
@@ -607,7 +607,7 @@ fn execute_detail_rebuild(
             return DetailRebuildAnswer::Failed("细节网格装配失败".to_owned());
         };
         let projection = request.view.projection();
-        let (map_vertices, map_indices) = crate::view::project_amplified_map(&mesh, projection);
+        let map_projected = crate::view::project_amplified_map(&mesh, projection);
         log::debug!(
             "detail rebuild #{}: zoom {:.0}, canvas {:?}, {} leaves, selection {:016x}, {:.0} ms",
             request.serial,
@@ -618,8 +618,7 @@ fn execute_detail_rebuild(
             started.elapsed().as_secs_f64() * 1e3
         );
         DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
-            map_vertices,
-            map_indices,
+            map_projected,
             projection,
             rivers: amplified_mesh::build_river_polylines(context, &selection),
             selection_hash: selection.hash,
@@ -726,17 +725,18 @@ mod amplified_detail_engine_tests {
             vec![0, 1, 2],
         )
         .expect("one triangle is a valid amplified mesh");
+        let projection = crate::view::SphericalProjection::new(
+            crate::view::SphericalProjectionKind::EqualEarth,
+            0.0,
+        )
+        .expect("equal earth at 0 rad is valid");
+        let map_projected = crate::view::project_amplified_map(&mesh, projection);
         DetailRebuildResult {
             world_identity: (0, None),
             answer: DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
                 mesh,
-                map_vertices: Vec::new(),
-                map_indices: Vec::new(),
-                projection: crate::view::SphericalProjection::new(
-                    crate::view::SphericalProjectionKind::EqualEarth,
-                    0.0,
-                )
-                .expect("equal earth at 0 rad is valid"),
+                map_projected,
+                projection,
                 rivers: Vec::new(),
                 selection_hash,
                 pick_batches: Vec::new(),
@@ -928,6 +928,15 @@ fn hover_derived_pick(
     derived_pick_for_direction(state, cell, direction, pick_geometry, presentation)
 }
 
+fn live_hover_derived_pick(
+    state: &SphericalCanvasState,
+    pick_geometry: Option<InstalledDetailPick<'_>>,
+    presentation: &crate::app::PublishedSphericalPresentation,
+) -> Option<SphericalDerivedPick> {
+    let (cell, direction) = state.live_hovered_cell()?;
+    derived_pick_for_direction(state, cell, direction, pick_geometry, presentation)
+}
+
 /// One successful open's one-shot rebuild intent; never persisted.
 #[derive(Debug, Clone, Copy)]
 struct PendingOpenBuild {
@@ -945,7 +954,6 @@ struct PreparedWorldPublication {
     expected_packet: Option<Arc<crate::gpu::spherical::SphericalGpuPacket>>,
     stage_cache: MemoryStageCache,
     amplified: Option<AmplifiedDisplayBundle>,
-    projected: Option<Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     graph: AppRuntimeGraph,
     stage_ids: Vec<String>,
 }
@@ -1080,10 +1088,6 @@ pub struct TemplateApp {
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
     river_radius_m: Option<f64>,
-    /// The active mesh's pre-projected map geometry (worker-produced;
-    /// recomputed on the UI thread only when the projection changes).
-    amplified_map_projected:
-        Option<std::sync::Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     world_build: Option<PendingWorldBuild>,
     pending_open_build: Option<PendingOpenBuild>,
     pending_rebuild: Option<BuildStamp>,
@@ -1265,7 +1269,6 @@ impl Default for TemplateApp {
             amplified_mesh: None,
             amplified_pick_batches: None,
             amplified_context: None,
-            amplified_map_projected: None,
             amplified_detail: None,
             river_polylines: None,
             river_radius_m: None,
@@ -1519,7 +1522,8 @@ impl TemplateApp {
         // GPU or validation step must leave no mesh, rivers or detail engine
         // behind (and no engine that could overwrite the install error).
         self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(&mut renderer, render_state);
+        self.upload_amplified_display(&mut renderer, render_state, None)
+            .map_err(SphericalPresentationError::from)?;
 
         render_state
             .renderer
@@ -1550,7 +1554,6 @@ impl TemplateApp {
                 self.amplified_mesh = Some(std::sync::Arc::new(bundle.mesh));
                 self.amplified_pick_batches = Some(bundle.pick_batches);
                 self.amplified_context = Some(std::sync::Arc::clone(&bundle.detail));
-                self.amplified_map_projected = None;
                 self.river_polylines = Some(std::sync::Arc::new(bundle.rivers));
                 self.river_radius_m = Some(bundle.river_radius_m);
                 self.amplified_detail = Some(spawn_amplified_detail_engine(
@@ -1566,7 +1569,6 @@ impl TemplateApp {
                 self.amplified_mesh = None;
                 self.amplified_pick_batches = None;
                 self.amplified_context = None;
-                self.amplified_map_projected = None;
                 self.amplified_detail = None;
                 self.river_polylines = None;
                 self.river_radius_m = None;
@@ -1608,27 +1610,36 @@ impl TemplateApp {
                 .projection();
             // Guard against a projection switch that landed while the worker was
             // projecting the old map view: re-project the fresh 3D mesh cleanly.
-            let (map_vertices, map_indices) = if payload.projection == current_projection {
-                (payload.map_vertices, payload.map_indices)
+            let map_projected = if payload.projection == current_projection {
+                payload.map_projected
             } else {
                 crate::view::project_amplified_map(&payload.mesh, current_projection)
             };
             self.amplified_mesh = Some(std::sync::Arc::new(payload.mesh));
             self.amplified_pick_batches = Some(payload.pick_batches);
-            self.amplified_map_projected = Some(std::sync::Arc::new((map_vertices, map_indices)));
             self.river_polylines = Some(std::sync::Arc::new(payload.rivers));
             let mut uploaded = false;
+            let mut upload_error = None;
             if let Some(render_state) = self.render_state.clone() {
                 let mut egui_renderer = render_state.renderer.write();
                 if let Some(renderer) = egui_renderer
                     .callback_resources
                     .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
                 {
-                    self.upload_amplified_display(renderer, &render_state);
-                    uploaded = true;
+                    match self.upload_amplified_display(
+                        renderer,
+                        &render_state,
+                        Some(&map_projected),
+                    ) {
+                        Ok(()) => uploaded = true,
+                        Err(error) => upload_error = Some(error.to_string()),
+                    }
                 }
             }
-            if let Some(engine) = &mut self.amplified_detail {
+            drop(map_projected);
+            if let Some(error) = upload_error {
+                self.spherical_runtime_error = Some(error);
+            } else if let Some(engine) = &mut self.amplified_detail {
                 log::debug!(
                     "detail installed {:016x} (answered #{} of #{}, uploaded {})",
                     selection_hash,
@@ -1768,47 +1779,49 @@ impl TemplateApp {
     }
 
     /// Uploads (or clears) the amplified meshes and river polylines.
+    ///
+    /// Uses `preprojected` when supplied by the detail worker, otherwise
+    /// projects on demand and drops the temporary projection immediately after
+    /// the GPU upload completes.
     fn upload_amplified_display(
         &self,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
+        preprojected: Option<&crate::view::ProjectedAmplifiedMap>,
+    ) -> Result<(), crate::gpu::spherical::SphericalRenderError> {
         match self.amplified_mesh.as_deref() {
             Some(mesh) => {
                 let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-                // The worker pre-projects each fresh mesh; only meshes
-                // installed without a worker payload (world install,
-                // renderer recreation) project here.
                 let computed;
-                let (vertices, indices): (&[crate::view::AmplifiedMapVertex], &[u32]) =
-                    match self.amplified_map_projected.as_deref() {
-                        Some((vertices, indices)) => (vertices, indices),
-                        None => {
-                            let projection = self
-                                .spherical_canvas_state
-                                .presentation_view_state()
-                                .projection();
-                            computed = crate::view::project_amplified_map(mesh, projection);
-                            (&computed.0, &computed.1)
-                        }
-                    };
+                let projected = match preprojected {
+                    Some(projected) => projected,
+                    None => {
+                        let projection = self
+                            .spherical_canvas_state
+                            .presentation_view_state()
+                            .projection();
+                        computed = crate::view::project_amplified_map(mesh, projection);
+                        &computed
+                    }
+                };
                 renderer.set_amplified_map_mesh(
                     &render_state.device,
                     &render_state.queue,
-                    vertices,
-                    indices,
+                    mesh,
+                    projected,
                     map_origin,
-                );
+                )?;
                 renderer.set_amplified_globe_mesh(
                     &render_state.device,
                     &render_state.queue,
                     mesh,
                     globe_anchor,
-                );
+                )?;
             }
             None => renderer.clear_amplified_meshes(),
         }
         self.upload_river_segments(renderer, render_state);
+        Ok(())
     }
 
     /// Uploads (or clears) both presenters' river polyline instances.
@@ -2038,8 +2051,11 @@ impl TemplateApp {
                     },
                 )
             });
+            let clean_base_map =
+                !self.spherical_canvas_state.thematic_fill_active() && !mute_mineral_backdrop;
             if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
                 presentation,
+                clean_base_map,
                 &active_layers,
                 opacity,
                 selected_month,
@@ -2820,33 +2836,34 @@ impl TemplateApp {
                 &mut gpu,
             )
         })?;
-        let projected = completion.amplified.as_ref().map(|bundle| {
-            let projected = Arc::new(crate::view::project_amplified_map(
-                &bundle.mesh,
-                view.projection(),
-            ));
+        if let Some(bundle) = completion.amplified.as_ref() {
+            let projected = crate::view::project_amplified_map(&bundle.mesh, view.projection());
             let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-            renderer.set_amplified_map_mesh(
-                &render_state.device,
-                &render_state.queue,
-                &projected.0,
-                &projected.1,
-                map_origin,
-            );
-            renderer.set_amplified_globe_mesh(
-                &render_state.device,
-                &render_state.queue,
-                &bundle.mesh,
-                globe_anchor,
-            );
+            renderer
+                .set_amplified_map_mesh(
+                    &render_state.device,
+                    &render_state.queue,
+                    &bundle.mesh,
+                    &projected,
+                    map_origin,
+                )
+                .map_err(SphericalPresentationError::from)?;
+            drop(projected);
+            renderer
+                .set_amplified_globe_mesh(
+                    &render_state.device,
+                    &render_state.queue,
+                    &bundle.mesh,
+                    globe_anchor,
+                )
+                .map_err(SphericalPresentationError::from)?;
             Self::upload_river_segments_for_view(
                 Some((&bundle.rivers, bundle.river_radius_m)),
                 view.projection(),
                 &mut renderer,
                 render_state,
             );
-            projected
-        });
+        }
         Self::upload_coastline_segments(&published, &mut renderer, render_state);
         Self::upload_human_markers(&published, &mut renderer, render_state);
         Ok(PreparedWorldPublication {
@@ -2857,7 +2874,6 @@ impl TemplateApp {
             expected_packet,
             stage_cache: completion.stage_cache,
             amplified: completion.amplified,
-            projected,
             graph: match self.authoring.draft().world_pipeline {
                 WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
                 WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
@@ -2911,7 +2927,6 @@ impl TemplateApp {
             .with_resource(|current| *current = Some(prepared.published));
         self.published_world_token = Some(prepared.token);
         self.store_amplified_bundle(prepared.amplified);
-        self.amplified_map_projected = prepared.projected;
         self.stage_cache = prepared.stage_cache;
         self.spherical_inspector_cache = SphericalInspectorCache::default();
         self.active_runtime_graph = Some(prepared.graph);
@@ -3314,7 +3329,8 @@ impl TemplateApp {
             Ok::<_, AppRuntimeError>(current.state().clone())
         })?;
         self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(renderer, render_state);
+        self.upload_amplified_display(renderer, render_state, None)
+            .map_err(SphericalPresentationError::from)?;
         drop(egui_renderer);
         self.spherical_canvas_state
             .replace_field_state(reconciled_state);
@@ -3363,6 +3379,7 @@ impl TemplateApp {
         });
         match result {
             Ok(invalidation) => {
+                let mut runtime_error = None;
                 // The amplified map mesh is projection-bound; re-project it
                 // whenever the cell map geometry was replaced so both display
                 // modes stay valid after a projection or meridian change.
@@ -3373,19 +3390,16 @@ impl TemplateApp {
                             .presentation_view_state()
                             .projection();
                         let (map_origin, _) = self.amplified_detail_anchors();
-                        let (vertices, indices) =
-                            crate::view::project_amplified_map(&mesh, projection);
-                        renderer.set_amplified_map_mesh(
+                        let projected = crate::view::project_amplified_map(&mesh, projection);
+                        if let Err(error) = renderer.set_amplified_map_mesh(
                             &render_state.device,
                             &render_state.queue,
-                            &vertices,
-                            &indices,
+                            &mesh,
+                            &projected,
                             map_origin,
-                        );
-                        // Keep the stored projection in step with the
-                        // new map geometry for later re-uploads.
-                        self.amplified_map_projected =
-                            Some(std::sync::Arc::new((vertices, indices)));
+                        ) {
+                            runtime_error = Some(error.to_string());
+                        }
                     }
                     self.upload_river_segments(renderer, &render_state);
                     self.spherical_presentation.read_resource(|current| {
@@ -3394,11 +3408,11 @@ impl TemplateApp {
                             Self::upload_human_markers(published, renderer, &render_state);
                         }
                     });
-                    self.spherical_canvas_state.mark_composite_dirty();
+                    self.spherical_canvas_state.mark_overlay_dirty();
                 } else if invalidation.field_layers() {
-                    self.spherical_canvas_state.mark_composite_dirty();
+                    self.spherical_canvas_state.mark_overlay_dirty();
                 }
-                self.spherical_runtime_error = None;
+                self.spherical_runtime_error = runtime_error;
             }
             Err(error) => self.spherical_runtime_error = Some(error),
         }
@@ -3443,6 +3457,7 @@ impl TemplateApp {
         if self.spherical_canvas_state.show_hover_panel()
             && self.spherical_presentation.read_resource(Option::is_some)
         {
+            let mut panel_outcome = HoverPanelOutcome::default();
             egui::SidePanel::right("spherical_hover_panel")
                 .frame(crate::ui::theme::side_panel_frame(p))
                 .resizable(true)
@@ -3463,7 +3478,7 @@ impl TemplateApp {
                                 presentation,
                             );
                             let mineral_layer = self.active_mineral_layer_arc();
-                            show_spherical_hover_panel(
+                            panel_outcome = show_spherical_hover_panel(
                                 ui,
                                 presentation,
                                 &self.spherical_canvas_state,
@@ -3474,6 +3489,17 @@ impl TemplateApp {
                         }
                     });
                 });
+            if panel_outcome.unlock_pinned {
+                self.spherical_canvas_state.clear_pinned_probe();
+                ctx.request_repaint();
+            }
+            if panel_outcome.toggle_follow_hover {
+                let next = !self.spherical_canvas_state.inspector_follow_hover();
+                let _ = self
+                    .spherical_canvas_state
+                    .apply(SphericalCanvasAction::SetInspectorFollowHover(next));
+                ctx.request_repaint();
+            }
         }
 
         egui::CentralPanel::default()
@@ -3568,6 +3594,7 @@ impl TemplateApp {
                             &self.spherical_canvas_state,
                             rect,
                         );
+                        paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
                         paint_spherical_canvas_legend(
                             ui,
                             presentation,
@@ -3890,52 +3917,101 @@ impl eframe::App for TemplateApp {
                 });
             });
 
+        let bottom_hover_summary = if self.spherical_canvas_state.live_hovered_cell().is_some() {
+            let mineral_layer = self.active_mineral_layer_arc();
+            self.spherical_presentation.read_resource(|current| {
+                current.as_ref().and_then(|presentation| {
+                    let derived = live_hover_derived_pick(
+                        &self.spherical_canvas_state,
+                        InstalledDetailPick::from_mesh(
+                            self.amplified_context.as_deref(),
+                            self.amplified_pick_batches.as_deref(),
+                            self.amplified_mesh.as_deref(),
+                            self.mineral_composite_active(),
+                        ),
+                        presentation,
+                    );
+                    format_bottom_hover_summary(
+                        presentation,
+                        &self.spherical_canvas_state,
+                        derived.as_ref(),
+                        mineral_layer.as_deref(),
+                        Some(&self.mineral_view),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
         egui::TopBottomPanel::bottom("bottom_panel")
             .frame(crate::ui::theme::bottom_bar_frame(p))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_accent = if has_published_world {
-                        crate::ui::theme::DomainAccent::Ok
-                    } else {
-                        crate::ui::theme::DomainAccent::Warn
-                    };
-                    crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.0);
-                    ui.label(
-                        egui::RichText::new(match self.active_runtime_graph {
-                            Some(AppRuntimeGraph::CivAtlas) => {
-                                crate::ui::field::localization::ATLAS_SUMMARY_LABEL
-                            }
-                            Some(AppRuntimeGraph::SphericalFormation) => {
-                                FORMATION_SLICE_STATUS_TEXT
-                            }
-                            Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
-                                CURRENT_SLICE_STATUS_TEXT
-                            }
-                            None => crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
-                        })
-                        .size(11.0)
-                        .color(crate::ui::theme::rgb(p.ink_secondary)),
-                    );
-                    if detail_rebuilding {
-                        ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::warn_if_debug_build(ui);
+                    if let Some(cells) = published_cell_count {
+                        let mode_text = match self.spherical_canvas_state.view_mode() {
+                            crate::view::SphericalViewMode::Map => "二维投影",
+                            crate::view::SphericalViewMode::Globe => "三维球体",
+                        };
                         ui.label(
-                            egui::RichText::new("细节重建中…")
+                            egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
+                                .monospace()
                                 .size(11.0)
-                                .color(crate::ui::theme::DomainAccent::Primary.color(p)),
+                                .color(crate::ui::theme::rgb(p.ink_muted)),
                         );
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::warn_if_debug_build(ui);
-                        if let Some(cells) = published_cell_count {
-                            let mode_text = match self.spherical_canvas_state.view_mode() {
-                                crate::view::SphericalViewMode::Map => "二维投影",
-                                crate::view::SphericalViewMode::Globe => "三维球体",
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(summary) = bottom_hover_summary.as_deref() {
+                            crate::ui::theme::paint_dot(
+                                ui,
+                                crate::ui::theme::DomainAccent::Primary.color(p),
+                                3.0,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(summary)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            let dot_accent = if has_published_world {
+                                crate::ui::theme::DomainAccent::Ok
+                            } else {
+                                crate::ui::theme::DomainAccent::Warn
                             };
-                            ui.label(
-                                egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
-                                    .monospace()
+                            crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(match self.active_runtime_graph {
+                                        Some(AppRuntimeGraph::CivAtlas) => {
+                                            crate::ui::field::localization::ATLAS_SUMMARY_LABEL
+                                        }
+                                        Some(AppRuntimeGraph::SphericalFormation) => {
+                                            FORMATION_SLICE_STATUS_TEXT
+                                        }
+                                        Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
+                                            CURRENT_SLICE_STATUS_TEXT
+                                        }
+                                        None => {
+                                            crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL
+                                        }
+                                    })
                                     .size(11.0)
-                                    .color(crate::ui::theme::rgb(p.ink_muted)),
+                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if detail_rebuilding {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("细节重建中…")
+                                    .size(11.0)
+                                    .color(crate::ui::theme::DomainAccent::Primary.color(p)),
                             );
                         }
                     });
@@ -4993,8 +5069,10 @@ impl TemplateApp {
                     },
                 )
             });
+            let clean_base_map = !state.thematic_fill_active() && !mute_mineral_backdrop;
             let composite_overlay = composite_overlay::build_composite_overlay_rgba(
                 presentation,
+                clean_base_map,
                 &active_layers,
                 opacity,
                 selected_month,
@@ -6848,10 +6926,6 @@ mod natural_app_tests {
         assert!(
             app.amplified_mesh.is_none(),
             "a failed install must leave no amplified mesh"
-        );
-        assert!(
-            app.amplified_map_projected.is_none(),
-            "a failed install must leave no projected amplified map"
         );
         assert!(
             app.river_polylines.is_none(),
@@ -8962,6 +9036,427 @@ mod natural_app_tests {
             preliminary_mean_air_temperature_c_field_id(),
             surface_elevation_m_field_id()
         );
+    }
+
+    #[test]
+    fn hover_panel_width_stays_fixed_across_cells_overlays_and_fractional_dpi() {
+        let mut app = create_cpu_published_app();
+        for layer in [
+            crate::view::CompositeOverlayLayer::Temperature,
+            crate::view::CompositeOverlayLayer::Precipitation,
+            crate::view::CompositeOverlayLayer::Koppen,
+            crate::view::CompositeOverlayLayer::Biome,
+        ] {
+            app.spherical_canvas_state
+                .apply(SphericalCanvasAction::ToggleCompositeLayer(layer))
+                .unwrap();
+        }
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetSelectedMonth(Some(11)))
+            .unwrap();
+
+        let cells: Vec<(crate::world::CellId, crate::world::spatial::UnitVector3)> =
+            app.spherical_presentation.read_resource(|current| {
+                let surface = current.as_ref().unwrap().document().surface_for_ui();
+                surface
+                    .cells()
+                    .iter()
+                    .enumerate()
+                    .step_by(8)
+                    .take(20)
+                    .map(|(i, c)| (crate::world::CellId::from_raw(i as u32), c.centroid))
+                    .collect()
+            });
+        assert!(cells.len() >= 16);
+
+        for pixels_per_point in [1.0_f32, 1.25_f32, 1.5_f32] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_studio_theme(&ctx);
+            let mut widths = Vec::with_capacity(cells.len());
+
+            for &(cell, dir) in &cells {
+                app.spherical_canvas_state
+                    .set_pinned_probe(Some((cell, dir)));
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(pixels_per_point);
+
+                let mut panel_width = 0.0_f32;
+                let _ = ctx.run(raw, |ctx| {
+                    let p = crate::ui::theme::palette_for_ctx(ctx);
+                    let resp = egui::SidePanel::right("spherical_hover_panel")
+                        .frame(crate::ui::theme::side_panel_frame(p))
+                        .resizable(true)
+                        .default_width(256.0)
+                        .min_width(220.0)
+                        .max_width(380.0)
+                        .show(ctx, |ui| {
+                            app.spherical_presentation.read_resource(|current| {
+                                let presentation = current.as_ref().unwrap();
+                                super::show_spherical_hover_panel(
+                                    ui,
+                                    presentation,
+                                    &app.spherical_canvas_state,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            });
+                        });
+                    panel_width = resp.response.rect.width();
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                });
+                widths.push(panel_width);
+            }
+
+            let baseline = widths[0];
+            assert!(
+                (baseline - 256.0).abs() <= 1.0,
+                "expected baseline width near 256.0 at ppp={pixels_per_point}, got {baseline}"
+            );
+            for (frame_idx, &w) in widths.iter().enumerate() {
+                assert!(
+                    (w - baseline).abs() <= 1e-3,
+                    "hover panel width drifted on frame {frame_idx} at ppp={pixels_per_point}: baseline={baseline}, got={w}, widths={widths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_canvas_locks_hover_panel_and_survives_hover_and_overlay_updates() {
+        use crate::ui::spherical::HoverProbeMode;
+
+        let mut app = create_cpu_published_app();
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+
+        let run_canvas_pass = |app: &mut TemplateApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                ..Default::default()
+            };
+            let mut canvas_rect = egui::Rect::NOTHING;
+            let mut actions = Vec::new();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let canvas_state = &mut app.spherical_canvas_state;
+                        let out = app.spherical_presentation.read_resource(|current| {
+                            super::interact_spherical_canvas_with_minerals(
+                                ui,
+                                current.as_ref().unwrap(),
+                                canvas_state,
+                                None,
+                                None,
+                            )
+                        });
+                        canvas_rect = out.response().rect;
+                        actions = out.into_actions();
+                    });
+            });
+            (canvas_rect, actions)
+        };
+
+        // Warm up layout to obtain the actual canvas rect.
+        let (canvas_rect, _) = run_canvas_pass(&mut app, Vec::new());
+        let pos_a = canvas_rect.center() + egui::vec2(-60.0, -20.0);
+        let pos_b = canvas_rect.center() + egui::vec2(90.0, 35.0);
+
+        // 1. Default Click-to-Inspect: hovering updates the bottom live hover target
+        //    without mutating the right-hand inspector until the user clicks.
+        assert!(!app.spherical_canvas_state.inspector_follow_hover());
+        run_canvas_pass(&mut app, vec![egui::Event::PointerMoved(pos_a)]);
+        let (cell_a, _) = app
+            .spherical_canvas_state
+            .live_hovered_cell()
+            .expect("hovering A updates live hover cell");
+        assert_eq!(app.spherical_canvas_state.probed_cell_with_mode(), None);
+
+        // Opting into follow-hover makes the right panel mirror live hover.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetInspectorFollowHover(true))
+            .unwrap();
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::LiveHover))
+        );
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetInspectorFollowHover(false))
+            .unwrap();
+
+        // 2. Click A -> explicitly pinned + emits SelectEntity(Some(Cell(cell_a))).
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, click_actions) = run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            click_actions.iter().any(|a| matches!(
+                a,
+                SphericalCanvasAction::SelectEntity(Some(crate::view::SelectedSurfaceEntity::Cell(c)))
+                    if *c == cell_a
+            )),
+            "expected SelectEntity for cell A, got {click_actions:?}"
+        );
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::Pinned))
+        );
+
+        // 3. Hovering B while A is locked must NOT displace A in the right panel,
+        //    while the bottom hover readout tracks B live.
+        run_canvas_pass(&mut app, vec![egui::Event::PointerMoved(pos_b)]);
+        assert_eq!(
+            app.spherical_canvas_state
+                .probed_cell_with_mode()
+                .map(|(c, _, m)| (c, m)),
+            Some((cell_a, HoverProbeMode::Pinned))
+        );
+        let (hovered_b, _) = app
+            .spherical_canvas_state
+            .live_hovered_cell()
+            .expect("hovering B updates live bottom probe even while A is pinned");
+        assert_ne!(hovered_b, cell_a);
+
+        // 4. Overlay/field layer refresh must preserve the pinned probe.
+        app.spherical_canvas_state.mark_overlay_dirty();
+        assert_eq!(
+            app.spherical_canvas_state.pinned_probe().map(|(c, _)| c),
+            Some(cell_a)
+        );
+
+        // 5. Clicking B switches the lock cleanly from A to B.
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_b),
+                egui::Event::PointerButton {
+                    pos: pos_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_canvas_pass(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos_b),
+                egui::Event::PointerButton {
+                    pos: pos_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (cell_b, _, mode_b) = app
+            .spherical_canvas_state
+            .probed_cell_with_mode()
+            .expect("clicking B pins B");
+        assert_eq!(mode_b, HoverProbeMode::Pinned);
+        assert_ne!(cell_b, cell_a);
+
+        // 6. Pressing Escape unlocks the pinned cell.
+        run_canvas_pass(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.spherical_canvas_state.pinned_probe(), None);
+
+        // 7. World replacement (`mark_composite_dirty`) clears any pinned probe.
+        app.spherical_canvas_state.set_pinned_probe(Some((
+            cell_b,
+            crate::world::spatial::UnitVector3::new(1.0, 0.0, 0.0).unwrap(),
+        )));
+        app.spherical_canvas_state.mark_composite_dirty();
+        assert_eq!(app.spherical_canvas_state.pinned_probe(), None);
+    }
+
+    #[test]
+    fn bottom_hover_summary_shows_only_enabled_layers_and_defaults_to_clean_base_map() {
+        let mut app = create_cpu_published_app();
+        // Default mode is Azgaar-style clean base map with zero thematic overlay.
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+        assert!(app.spherical_canvas_state.composite_layers().is_empty());
+
+        // Clean base map produces opaque land/ocean/lake slots without any thematic overlay.
+        app.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref().unwrap();
+            let base = super::composite_overlay::build_composite_overlay_rgba(
+                presentation,
+                true,
+                &[],
+                0.48,
+                None,
+                None,
+            )
+            .expect("clean base map emits RGBA slots");
+            assert_eq!(base[0][3], 1.0);
+            assert_eq!(base[1][3], 1.0);
+            assert_eq!(base[2][3], 1.0);
+            assert_eq!(
+                [base[0][0], base[0][1], base[0][2]],
+                crate::view::BASE_MAP_LAND_LINEAR
+            );
+            assert_eq!(
+                [base[1][0], base[1][1], base[1][2]],
+                crate::view::BASE_MAP_OCEAN_LINEAR
+            );
+            assert_eq!(
+                [base[2][0], base[2][1], base[2][2]],
+                crate::view::BASE_MAP_LAKE_LINEAR
+            );
+        });
+
+        // Hover the canvas so live_hovered_cell is populated.
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let mut hover_point = egui::Pos2::ZERO;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = app.spherical_presentation.read_resource(|current| {
+                        super::interact_spherical_canvas_with_minerals(
+                            ui,
+                            current.as_ref().unwrap(),
+                            &mut app.spherical_canvas_state,
+                            None,
+                            None,
+                        )
+                    });
+                    hover_point = out.response().rect.center();
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(hover_point)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.spherical_presentation.read_resource(|current| {
+                        let _ = super::interact_spherical_canvas_with_minerals(
+                            ui,
+                            current.as_ref().unwrap(),
+                            &mut app.spherical_canvas_state,
+                            None,
+                            None,
+                        );
+                    });
+                });
+            },
+        );
+
+        let read_summary = |app: &TemplateApp| {
+            app.spherical_presentation.read_resource(|current| {
+                super::format_bottom_hover_summary(
+                    current.as_ref().unwrap(),
+                    &app.spherical_canvas_state,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+
+        // 1. No overlays active -> only coordinates + surface class (no elevation/temp/rain).
+        let base_summary = read_summary(&app).expect("hovering emits bottom summary");
+        assert!(!base_summary.contains("高程"), "got {base_summary}");
+        assert!(!base_summary.contains("水深"), "got {base_summary}");
+        assert!(!base_summary.contains("气温"), "got {base_summary}");
+        assert!(!base_summary.contains("降水"), "got {base_summary}");
+
+        // 2. Toggle Heightmap composite overlay ON -> elevation/depth appears; temp stays absent.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::ToggleCompositeLayer(
+                crate::view::CompositeOverlayLayer::Heightmap,
+            ))
+            .unwrap();
+        let height_summary = read_summary(&app).expect("summary with heightmap overlay");
+        assert!(
+            height_summary.contains("高程") || height_summary.contains("水深"),
+            "expected elevation/depth in {height_summary}"
+        );
+        assert!(!height_summary.contains("气温"), "got {height_summary}");
+
+        // 3. Toggle Heightmap OFF -> returns to clean no-overlay summary.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::ToggleCompositeLayer(
+                crate::view::CompositeOverlayLayer::Heightmap,
+            ))
+            .unwrap();
+        let back_to_base = read_summary(&app).expect("summary after disabling heightmap");
+        assert_eq!(back_to_base, base_summary);
+
+        // 4. Enable thematic elevation fill -> thematic_fill_active becomes true and shows elevation.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SelectFill(
+                surface_elevation_m_field_id(),
+            ))
+            .unwrap();
+        assert!(app.spherical_canvas_state.thematic_fill_active());
+        let thematic_summary = read_summary(&app).expect("summary with thematic heightmap");
+        assert!(
+            thematic_summary.contains("高程") || thematic_summary.contains("水深"),
+            "expected elevation/depth in {thematic_summary}"
+        );
+
+        // 5. Disable thematic fill -> clean base map restored.
+        app.spherical_canvas_state
+            .apply(SphericalCanvasAction::SetThematicFillActive(false))
+            .unwrap();
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+        assert_eq!(read_summary(&app).as_deref(), Some(base_summary.as_str()));
     }
 }
 

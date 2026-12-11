@@ -216,7 +216,6 @@ impl TemplateApp {
         self.published_world_token = None;
         self.amplified_detail = None;
         self.amplified_mesh = None;
-        self.amplified_map_projected = None;
         self.river_polylines = None;
         self.river_radius_m = None;
         self.formation_geometry = None;

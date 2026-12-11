@@ -1,6 +1,27 @@
 #![warn(clippy::all, rust_2018_idioms)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
+fn wgpu_device_descriptor(
+    adapter: &eframe::wgpu::Adapter,
+) -> eframe::wgpu::DeviceDescriptor<'static> {
+    let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+        eframe::wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        eframe::wgpu::Limits::default()
+    };
+    let adapter_limits = adapter.limits();
+    eframe::wgpu::DeviceDescriptor {
+        label: Some("egui wgpu device"),
+        required_features: eframe::wgpu::Features::default(),
+        required_limits: eframe::wgpu::Limits {
+            max_texture_dimension_2d: 8192.min(adapter_limits.max_texture_dimension_2d),
+            max_buffer_size: adapter_limits.max_buffer_size,
+            ..base_limits
+        },
+        memory_hints: eframe::wgpu::MemoryHints::default(),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_NATIVE_VIEWPORT_INNER_SIZE: [f32; 2] = [1760.0, 990.0];
 #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +105,10 @@ fn main() -> eframe::Result {
                 println!("WGPU error: {e:?}");
                 egui_wgpu::SurfaceErrorAction::SkipFrame
             }),
-            wgpu_setup: egui_wgpu::WgpuSetup::default(),
+            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
+                device_descriptor: Arc::new(wgpu_device_descriptor),
+                ..Default::default()
+            }),
             // wgpu_setup: egui_wgpu::WgpuSetup::CreateNew( {
             //     instance_descriptor: wgpu::InstanceDescriptor {
             //         backends: wgpu::Backends::all(),
@@ -142,6 +166,7 @@ fn main() {
                 backends: eframe::wgpu::Backends::BROWSER_WEBGPU,
                 ..Default::default()
             },
+            device_descriptor: std::sync::Arc::new(wgpu_device_descriptor),
             ..Default::default()
         });
 

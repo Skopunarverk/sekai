@@ -1635,6 +1635,42 @@ pub struct AmplifiedMapVertex {
     pub(crate) seam: AtlasSeamSample,
 }
 
+/// Compact map-projected geometry for an [`AmplifiedSurfaceMesh`].
+///
+/// Base vertices store only their f64 planar positions (1:1 with
+/// `mesh.directions()`), avoiding duplicating per-vertex Atlas attributes and
+/// zero seam stencils across millions of interior vertices. Only triangles
+/// cut across the projection seam or poles append full [`AmplifiedMapVertex`]
+/// entries in `seam_vertices`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedAmplifiedMap {
+    base_positions: Vec<[f64; 2]>,
+    seam_vertices: Vec<AmplifiedMapVertex>,
+    indices: Vec<u32>,
+}
+
+impl ProjectedAmplifiedMap {
+    /// Returns the projected planar positions for the shared direction-domain vertices.
+    pub fn base_positions(&self) -> &[[f64; 2]] {
+        &self.base_positions
+    }
+
+    /// Returns the extra vertices emitted only for seam- and pole-cut triangles.
+    pub fn seam_vertices(&self) -> &[AmplifiedMapVertex] {
+        &self.seam_vertices
+    }
+
+    /// Returns the triangle index list addressing `base_positions` followed by `seam_vertices`.
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
+
+    /// Returns the total vertex count (`base_positions.len() + seam_vertices.len()`).
+    pub fn vertex_count(&self) -> usize {
+        self.base_positions.len() + self.seam_vertices.len()
+    }
+}
+
 /// Projects the amplified mesh for one map view.
 ///
 /// Almost every subdivision triangle projects directly through the shared
@@ -1646,7 +1682,7 @@ pub struct AmplifiedMapVertex {
 pub fn project_amplified_map(
     mesh: &AmplifiedSurfaceMesh,
     projection: SphericalProjection,
-) -> (Vec<AmplifiedMapVertex>, Vec<u32>) {
+) -> ProjectedAmplifiedMap {
     #[cfg(not(target_arch = "wasm32"))]
     use rayon::prelude::*;
 
@@ -1654,77 +1690,117 @@ pub fn project_amplified_map(
     let half_width = (bounds.max_x() - bounds.min_x()) * 0.5 + SPAN_EPSILON;
     let central_meridian = projection.central_meridian();
     #[cfg(not(target_arch = "wasm32"))]
-    let vertex_iter = mesh.directions().par_iter().zip(mesh.colors().par_iter());
-    #[cfg(target_arch = "wasm32")]
-    let vertex_iter = mesh.directions().iter().zip(mesh.colors().iter());
-    let mut vertices: Vec<AmplifiedMapVertex> = vertex_iter
-        .enumerate()
-        .map(|(i, (direction, color))| AmplifiedMapVertex {
-            dry_source: mesh.dry_sources[i],
-            owner_cell: mesh.owner_cells[i],
-            position: project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]),
-            color: *color,
-            atlas: mesh.atlas_vertex(i),
-            seam: AtlasSeamSample::default(),
-        })
+    let base_positions: Vec<[f64; 2]> = mesh
+        .directions()
+        .par_iter()
+        .map(|direction| project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]))
         .collect();
-    // The triangle pass runs in order-preserving parallel chunks: plain
-    // triangles reference the shared vertex table directly, seam cuts
-    // push their fragment vertices into a chunk-local list and mark the
-    // indices with SEAM_LOCAL_FLAG; the sequential merge then appends
-    // each chunk's extras and rewrites the marked indices. Same
-    // triangles, same positions and colors as the sequential pass —
-    // only the appended-vertex order differs.
-    let chunk_triangles = 32_768 * TRIANGLE_VERTEX_COUNT;
-    let process_chunk = |chunk: &[u32]| {
-        let mut local_indices = Vec::with_capacity(chunk.len());
-        let mut extra = Vec::new();
-        for triangle in chunk.chunks_exact(TRIANGLE_VERTEX_COUNT) {
+    #[cfg(target_arch = "wasm32")]
+    let base_positions: Vec<[f64; 2]> = mesh
+        .directions()
+        .iter()
+        .map(|direction| project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]))
+        .collect();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (seam_vertices, indices) = {
+        // The triangle pass runs in order-preserving parallel chunks: plain
+        // triangles reference the shared vertex table directly, seam cuts
+        // push their fragment vertices into a chunk-local list and mark the
+        // indices with SEAM_LOCAL_FLAG; the sequential merge then appends
+        // each chunk's extras and rewrites the marked indices. Same
+        // triangles, same positions and colors as the sequential pass —
+        // only the appended-vertex order differs.
+        let chunk_triangles = 32_768 * TRIANGLE_VERTEX_COUNT;
+        let chunks: Vec<(Vec<u32>, Vec<AmplifiedMapVertex>)> = mesh
+            .indices()
+            .par_chunks(chunk_triangles)
+            .map(|chunk| {
+                let mut local_indices = Vec::with_capacity(chunk.len());
+                let mut extra = Vec::new();
+                for triangle in chunk.chunks_exact(TRIANGLE_VERTEX_COUNT) {
+                    let corners = [triangle[0], triangle[1], triangle[2]];
+                    let positions = corners.map(|index| base_positions[index as usize]);
+                    let directions = corners.map(|index| mesh.directions[index as usize]);
+                    if !needs_seam_cut(positions, directions, half_width) {
+                        local_indices.extend_from_slice(triangle);
+                    } else {
+                        append_seam_cut_triangle(
+                            mesh,
+                            corners,
+                            projection,
+                            central_meridian,
+                            &mut extra,
+                            &mut local_indices,
+                        );
+                    }
+                }
+                (local_indices, extra)
+            })
+            .collect();
+        let total_seam: usize = chunks.iter().map(|(_, extra)| extra.len()).sum();
+        let mut seam_vertices = Vec::with_capacity(total_seam);
+        let mut indices = Vec::with_capacity(mesh.indices().len());
+        for (local_indices, extra) in chunks {
+            let Ok(base) = u32::try_from(base_positions.len() + seam_vertices.len()) else {
+                break;
+            };
+            if u32::try_from(base_positions.len() + seam_vertices.len() + extra.len()).is_err() {
+                break;
+            }
+            indices.extend(local_indices.into_iter().map(|index| {
+                if index & SEAM_LOCAL_FLAG != 0 {
+                    base + (index & !SEAM_LOCAL_FLAG)
+                } else {
+                    index
+                }
+            }));
+            seam_vertices.extend(extra);
+        }
+        (seam_vertices, indices)
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let (seam_vertices, indices) = {
+        // Single pass avoids duplicating the full index buffer in 32-bit WASM linear memory.
+        let mut seam_vertices = Vec::new();
+        let mut indices = Vec::with_capacity(mesh.indices().len());
+        let base_count = u32::try_from(base_positions.len()).ok();
+        for triangle in mesh.indices().chunks_exact(TRIANGLE_VERTEX_COUNT) {
             let corners = [triangle[0], triangle[1], triangle[2]];
-            let positions = corners.map(|index| vertices[index as usize].position);
+            let positions = corners.map(|index| base_positions[index as usize]);
             let directions = corners.map(|index| mesh.directions[index as usize]);
             if !needs_seam_cut(positions, directions, half_width) {
-                local_indices.extend_from_slice(triangle);
-            } else {
+                indices.extend_from_slice(triangle);
+            } else if let Some(base) = base_count {
+                let start = indices.len();
+                let seam_before = seam_vertices.len();
                 append_seam_cut_triangle(
                     mesh,
                     corners,
                     projection,
                     central_meridian,
-                    &mut extra,
-                    &mut local_indices,
+                    &mut seam_vertices,
+                    &mut indices,
                 );
+                if u32::try_from(base_positions.len() + seam_vertices.len()).is_err() {
+                    seam_vertices.truncate(seam_before);
+                    indices.truncate(start);
+                } else {
+                    for index in &mut indices[start..] {
+                        *index = base + (*index & !SEAM_LOCAL_FLAG);
+                    }
+                }
             }
         }
-        (local_indices, extra)
+        (seam_vertices, indices)
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let chunks: Vec<(Vec<u32>, Vec<AmplifiedMapVertex>)> = mesh
-        .indices()
-        .par_chunks(chunk_triangles)
-        .map(process_chunk)
-        .collect();
-    #[cfg(target_arch = "wasm32")]
-    let chunks: Vec<(Vec<u32>, Vec<AmplifiedMapVertex>)> = mesh
-        .indices()
-        .chunks(chunk_triangles)
-        .map(process_chunk)
-        .collect();
-    let mut indices = Vec::with_capacity(mesh.indices().len());
-    for (local_indices, extra) in chunks {
-        let Ok(base) = u32::try_from(vertices.len()) else {
-            return (vertices, indices);
-        };
-        indices.extend(local_indices.into_iter().map(|index| {
-            if index & SEAM_LOCAL_FLAG != 0 {
-                base + (index & !SEAM_LOCAL_FLAG)
-            } else {
-                index
-            }
-        }));
-        vertices.extend(extra);
+
+    ProjectedAmplifiedMap {
+        base_positions,
+        seam_vertices,
+        indices,
     }
-    (vertices, indices)
 }
 
 fn needs_seam_cut(positions: [[f64; 2]; 3], directions: [[f64; 3]; 3], half_width: f64) -> bool {
@@ -2728,5 +2804,44 @@ mod tests {
                 "unexpected {expected} budget result"
             );
         }
+    }
+
+    #[test]
+    fn project_amplified_map_keeps_base_vertices_compact_and_preserves_seam_cuts() {
+        use super::{project_amplified_map, AmplifiedSurfaceMesh};
+
+        let projection =
+            SphericalProjection::new(SphericalProjectionKind::Equirectangular, 0.0).unwrap();
+        let directions = vec![
+            // Interior triangle around lon=0, lat=0
+            direction(0.0, 0.0).components(),
+            direction(0.1, 0.0).components(),
+            direction(0.0, 0.1).components(),
+            // Antimeridian-crossing triangle straddling lon=±π
+            direction(PI - 0.05, 0.0).components(),
+            direction(-PI + 0.05, 0.0).components(),
+            direction(PI - 0.05, 0.1).components(),
+        ];
+        let colors = vec![[10, 20, 30, 255]; 6];
+        let mesh = AmplifiedSurfaceMesh::new(directions, colors, vec![0, 1, 2, 3, 4, 5]).unwrap();
+
+        let projected = project_amplified_map(&mesh, projection);
+
+        assert_eq!(projected.base_positions().len(), 6);
+        assert!(
+            !projected.seam_vertices().is_empty(),
+            "the antimeridian-crossing triangle must emit seam-cut vertices"
+        );
+        assert_eq!(
+            &projected.indices()[..3],
+            &[0, 1, 2],
+            "interior triangles must index base_positions directly without copying"
+        );
+        assert!(
+            projected.indices()[3..]
+                .iter()
+                .all(|&idx| (idx as usize) >= 6 && (idx as usize) < projected.vertex_count()),
+            "seam-cut triangle indices must address seam_vertices past base_positions"
+        );
     }
 }

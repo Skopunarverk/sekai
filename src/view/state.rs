@@ -220,6 +220,8 @@ fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum CompositeOverlayLayer {
+    /// Hypsometric terrain elevation and ocean bathymetry (m).
+    Heightmap,
     /// Air temperature (°C; follows the active month slider when set).
     Temperature,
     /// Precipitation rate (mm/yr; follows the active month slider when set).
@@ -262,7 +264,8 @@ pub enum CompositeOverlayLayer {
 
 impl CompositeOverlayLayer {
     /// Stable UI presentation order for the multi-select translucent overlay bar.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
+        Self::Heightmap,
         Self::Temperature,
         Self::Precipitation,
         Self::Koppen,
@@ -287,6 +290,7 @@ impl CompositeOverlayLayer {
     /// Short Chinese label for toolbar pills and the hover inspector.
     pub const fn short_label(self) -> &'static str {
         match self {
+            Self::Heightmap => "高度图",
             Self::Temperature => "气温",
             Self::Precipitation => "降水",
             Self::Koppen => "柯本气候",

@@ -12,14 +12,15 @@
 
 use crate::app::PublishedSphericalPresentation;
 use crate::view::{
-    built_in_palette, category_color, sample_palette, CompositeOverlayLayer, PaletteId,
-    ARIDITY_INDEX_DISPLAY_MAX, BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR, EADY_STORM_DISPLAY_MAX_PER_DAY,
+    built_in_palette, category_color, sample_palette, terrain_water_color, CompositeOverlayLayer,
+    PaletteId, ARIDITY_INDEX_DISPLAY_MAX, BASE_MAP_LAKE_LINEAR, BASE_MAP_LAND_LINEAR,
+    BASE_MAP_OCEAN_LINEAR, BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR, EADY_STORM_DISPLAY_MAX_PER_DAY,
     ELEVATION_CONTOUR_LEVELS_M, ELEVATION_CONTOUR_LINEAR, ELEVATION_CONTOUR_WIDTH_PX,
-    FROST_ISOLINE_LINEAR, FROST_ISOLINE_WIDTH_PX, MONSOON_REVERSAL_DISPLAY_MAX_M_S,
-    POLITY_ATLAS_PALETTE, POLITY_TRIBAL_FRONTIER_TINT_LINEAR, PRECIPITATION_DISPLAY_MAX_MM_YR,
-    PRESSURE_HEIGHT_DISPLAY_RADIUS_M, SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C,
-    TEMPERATURE_DISPLAY_MAX_C, TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG,
-    WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
+    FROST_ISOLINE_LINEAR, FROST_ISOLINE_WIDTH_PX, HYPSOMETRIC_DISPLAY_RADIUS_M,
+    MONSOON_REVERSAL_DISPLAY_MAX_M_S, POLITY_ATLAS_PALETTE, POLITY_TRIBAL_FRONTIER_TINT_LINEAR,
+    PRECIPITATION_DISPLAY_MAX_MM_YR, PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
+    SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C, TEMPERATURE_DISPLAY_MAX_C,
+    TEMPERATURE_DISPLAY_MIN_C, TERRAIN_SLOPE_DISPLAY_MAX_DEG, WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
 };
 use crate::world::natural::{
     circulation_annual_orographic_precipitation_mm_field_id,
@@ -83,9 +84,10 @@ pub(crate) struct MineralOverlayRequest<'a> {
 /// - `[cell * 4 + 2]` = fine-LOD lake composite (global layers + air-temp lake ice)
 /// - `[cell * 4 + 3]` = coarse fallback cell composite (selected by coarse water class)
 ///
-/// Returns `None` when no translucent layer is active.
+/// Returns `None` when no clean base map, translucent layer, or mineral overlay is active.
 pub(crate) fn build_composite_overlay_rgba(
     presentation: &PublishedSphericalPresentation,
+    clean_base_map: bool,
     active_layers: &[CompositeOverlayLayer],
     layer_opacity: f32,
     selected_month: Option<usize>,
@@ -94,7 +96,7 @@ pub(crate) fn build_composite_overlay_rgba(
     let has_mineral = mineral_overlay
         .as_ref()
         .is_some_and(|m| m.mute_backdrop || m.show_heatmap);
-    if active_layers.is_empty() && !has_mineral {
+    if !clean_base_map && active_layers.is_empty() && !has_mineral {
         return None;
     }
     let surface = presentation.document().surface_for_ui();
@@ -149,6 +151,29 @@ pub(crate) fn build_composite_overlay_rgba(
 
     // 4-slot premultiplied accumulator: [DryLand, Ocean, Lake, CoarseFallback].
     let mut accum = vec![[0.0_f32; 4]; n * COMPOSITE_SLOTS_PER_CELL];
+    if clean_base_map {
+        for i in 0..n {
+            let base = i * COMPOSITE_SLOTS_PER_CELL;
+            accum[base] = [
+                BASE_MAP_LAND_LINEAR[0],
+                BASE_MAP_LAND_LINEAR[1],
+                BASE_MAP_LAND_LINEAR[2],
+                1.0,
+            ];
+            accum[base + 1] = [
+                BASE_MAP_OCEAN_LINEAR[0],
+                BASE_MAP_OCEAN_LINEAR[1],
+                BASE_MAP_OCEAN_LINEAR[2],
+                1.0,
+            ];
+            accum[base + 2] = [
+                BASE_MAP_LAKE_LINEAR[0],
+                BASE_MAP_LAKE_LINEAR[1],
+                BASE_MAP_LAKE_LINEAR[2],
+                1.0,
+            ];
+        }
+    }
     let opacity = layer_opacity.clamp(0.10, 0.95);
 
     let scalar_slice = |id| {
@@ -174,6 +199,27 @@ pub(crate) fn build_composite_overlay_rgba(
 
     for &layer in active_layers {
         match layer {
+            CompositeOverlayLayer::Heightmap => {
+                if let Some(vals) = elevation {
+                    let radius = f64::from(HYPSOMETRIC_DISPLAY_RADIUS_M);
+                    for (i, &val) in vals.iter().enumerate().take(n) {
+                        let base = i * COMPOSITE_SLOTS_PER_CELL;
+                        let land = terrain_water_color(val, 0.0, radius, SurfaceWaterKind::DryLand)
+                            .components();
+                        let ocean = terrain_water_color(val, 0.0, radius, SurfaceWaterKind::Ocean)
+                            .components();
+                        let lake = terrain_water_color(val, 0.0, radius, SurfaceWaterKind::Lake)
+                            .components();
+                        composite_over(&mut accum[base], [land[0], land[1], land[2]], opacity);
+                        composite_over(
+                            &mut accum[base + 1],
+                            [ocean[0], ocean[1], ocean[2]],
+                            opacity,
+                        );
+                        composite_over(&mut accum[base + 2], [lake[0], lake[1], lake[2]], opacity);
+                    }
+                }
+            }
             CompositeOverlayLayer::Temperature => {
                 let pal = built_in_palette(PaletteId::Temperature);
                 if let (Some(m), Some(clim)) = (month_idx, climate) {
